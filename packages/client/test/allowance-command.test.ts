@@ -275,6 +275,86 @@ describe("stint allowance (spec §10.1)", () => {
       expect(h.printed).toContain(`already closed: session ${gone}`);
     });
 
+    it("reports a session that another close ended between the read and the send as closed, not as a failure", async () => {
+      const owner = await ownerFile();
+      const agent = (await generateKeyPairSigner()).address;
+      const session = (await generateKeyPairSigner()).address;
+      const accounts = new Map([[session, await sessionAccount({ authority: agent, refundOwner: owner.address as Address })]]);
+      const h = harness(DEVNET_GENESIS_HASH, accounts);
+      const deps = {
+        ...h.deps(owner.json),
+        send: async () => {
+          accounts.delete(session);
+          throw new Error("Transaction simulation failed: AccountNotFound");
+        },
+      };
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", session], deps);
+      expect(code).toBe(0);
+      expect(h.printed).toContain(`already closed: session ${session}`);
+      expect(h.printed.join("\n")).not.toMatch(/revoke|Transaction simulation failed/);
+    });
+
+    it("still reports a failed send as a failure while the session exists", async () => {
+      const { owner, agent, mine1, h } = await setUp();
+      const deps = {
+        ...h.deps(owner.json),
+        send: async () => {
+          throw new Error("Transaction simulation failed");
+        },
+      };
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", mine1], deps);
+      expect(code).toBe(1);
+      expect(h.printed.join("\n")).toMatch(/Transaction simulation failed/);
+      expect(h.printed.join("\n")).not.toMatch(/already closed/);
+    });
+
+    it("keeps the original failure when the second read of the session fails too", async () => {
+      const { owner, agent, mine1, h } = await setUp();
+      let reads = 0;
+      const base = h.deps(owner.json).rpc;
+      const flaky = {
+        ...base,
+        getAccountInfo: (...args: Parameters<typeof base.getAccountInfo>) => {
+          reads += 1;
+          if (reads > 1) return { send: async () => { throw new Error("node unreachable"); } };
+          return base.getAccountInfo(...args);
+        },
+      } as unknown as Rpc<SolanaRpcApi>;
+      const deps = {
+        ...h.deps(owner.json),
+        rpc: flaky,
+        send: async () => {
+          throw new Error("Transaction simulation failed");
+        },
+      };
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", mine1], deps);
+      expect(code).toBe(1);
+      expect(h.printed.join("\n")).toMatch(/Transaction simulation failed/);
+    });
+
+    it("refuses any network but devnet for close, sending and listing nothing", async () => {
+      const { owner, agent, accounts } = await (async () => {
+        const o = await ownerFile();
+        const a = (await generateKeyPairSigner()).address;
+        return { owner: o, agent: a, accounts: new Map([[(await generateKeyPairSigner()).address, await sessionAccount({ authority: a, refundOwner: o.address as Address })]]) };
+      })();
+      const h = harness("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d", accounts);
+      let listed = 0;
+      const base = h.deps(owner.json).rpc;
+      const spying = {
+        ...base,
+        getProgramAccounts: (...args: Parameters<typeof base.getProgramAccounts>) => {
+          listed += 1;
+          return (base.getProgramAccounts as (...a: unknown[]) => unknown)(...args);
+        },
+      } as unknown as Rpc<SolanaRpcApi>;
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent], { ...h.deps(owner.json), rpc: spying });
+      expect(code).toBe(1);
+      expect(h.sent).toHaveLength(0);
+      expect(listed).toBe(0);
+      expect(h.printed.join("\n")).toBe("The node reports genesis hash 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d, which is not devnet's: nothing is sent");
+    });
+
     it("says what to do when the node will not list the program's accounts", async () => {
       const owner = await ownerFile();
       const agent = (await generateKeyPairSigner()).address;

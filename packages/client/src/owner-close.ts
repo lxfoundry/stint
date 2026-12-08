@@ -4,6 +4,7 @@ import {
   type Address,
   type Base58EncodedBytes,
   type Instruction,
+  type MaybeEncodedAccount,
   type ReadonlyUint8Array,
   type Rpc,
   type SolanaRpcApi,
@@ -49,6 +50,19 @@ function isSessionData(data: ReadonlyUint8Array): boolean {
 }
 
 /**
+ * Whether `account` is an open session. Anyone can send lamports to a closed session's address (S12): only an account of
+ * the program holding a session's bytes is a session.
+ */
+function isOpenSession(account: MaybeEncodedAccount): account is Extract<MaybeEncodedAccount, { readonly exists: true }> {
+  return account.exists && account.programAddress === STINT_PROGRAM_ADDRESS && isSessionData(account.data);
+}
+
+/** Whether `session` is still an open session, read at `confirmed`: false once a close has ended it. */
+export async function isSessionOpen(rpc: Rpc<SolanaRpcApi>, session: Address): Promise<boolean> {
+  return isOpenSession(await fetchEncodedAccount(rpc, session, { commitment: "confirmed" }));
+}
+
+/**
  * The open sessions whose authority is `agent` and whose refund owner is `owner`: with an allowance, the agent's sessions
  * that the owner funds (spec §10.2). Read at `confirmed`, from the program's accounts, which some providers' free tiers
  * refuse to list.
@@ -62,6 +76,7 @@ export async function findOwnerSessions(
     .getProgramAccounts(STINT_PROGRAM_ADDRESS, {
       commitment: "confirmed",
       encoding: "base64",
+      // Four filters: the most a node accepts in one request.
       filters: [
         { dataSize: BigInt(getSessionSize()) },
         { memcmp: { offset: 0n, bytes: base58(getBase58Decoder().decode(SESSION_DISCRIMINATOR)), encoding: "base58" } },
@@ -85,9 +100,7 @@ export async function ownerCloseInstruction(
 ): Promise<Instruction> {
   const { owner, session, agent } = options;
   const account = await fetchEncodedAccount(rpc, session, { commitment: "confirmed" });
-  // Anyone can send lamports to a closed session's address (S12): only an account of the program holding a session's
-  // bytes is a session.
-  if (!account.exists || account.programAddress !== STINT_PROGRAM_ADDRESS || !isSessionData(account.data)) {
+  if (!isOpenSession(account)) {
     throw new OwnerCloseError(`no open session at ${session}`, "closed");
   }
   const stored = decodeSession(account).data;

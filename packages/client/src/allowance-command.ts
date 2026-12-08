@@ -17,7 +17,7 @@ import {
 import { USDC_DEVNET, redactUrls } from "@lxfoundry/stint-x402";
 import { readAllowance } from "./allowance.js";
 import { parseKeyFile } from "./keypair.js";
-import { OwnerCloseError, findOwnerSessions, ownerCloseInstruction } from "./owner-close.js";
+import { OwnerCloseError, findOwnerSessions, isSessionOpen, ownerCloseInstruction } from "./owner-close.js";
 
 /** Devnet's genesis hash: the command sends nothing to any other network. */
 export const DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
@@ -197,6 +197,15 @@ export async function runAllowanceCommand(argv: readonly string[], deps: Command
   }
 }
 
+/** Whether `session` is gone now. A read that fails says nothing, so the caller keeps the failure it has. */
+async function closedMeanwhile(rpc: Rpc<SolanaRpcApi>, session: Address): Promise<boolean> {
+  try {
+    return !(await isSessionOpen(rpc, session));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * `stint allowance close`: ends the agent's sessions that the owner funds, before their paid time runs out (spec §4.3,
  * §10.1). Each is a `Standard` close signed by the owner as refund owner, in its own transaction, whose fee the owner
@@ -231,6 +240,11 @@ async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Add
     } catch (error) {
       // Another close came first (the gate's, the sweeper's or the agent's): nothing is left to do.
       if (error instanceof OwnerCloseError && error.reason === "closed") {
+        deps.print(`already closed: session ${target}`);
+        continue;
+      }
+      // A close that lands between the read and the send leaves the send failing on a session that is gone.
+      if (!(error instanceof OwnerCloseError) && (await closedMeanwhile(deps.rpc, target))) {
         deps.print(`already closed: session ${target}`);
         continue;
       }

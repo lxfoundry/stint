@@ -39,6 +39,7 @@ describe("the refund owner's close (spec §4.3, §10.1)", () => {
     const rpc = accountsRpc(new Map([[session, await sessionAccount({ authority: await newAddress(), refundOwner: await newAddress() })]]));
     await expect(ownerCloseInstruction(rpc, { owner, session })).rejects.toThrow(OwnerCloseError);
     await expect(ownerCloseInstruction(rpc, { owner, session })).rejects.toThrow(/refunds .*, not /);
+    await expect(ownerCloseInstruction(rpc, { owner, session })).rejects.toMatchObject({ reason: "not-owner" });
   });
 
   it("refuses a session of another agent, when an agent is named", async () => {
@@ -46,6 +47,7 @@ describe("the refund owner's close (spec §4.3, §10.1)", () => {
     const session = await newAddress();
     const rpc = accountsRpc(new Map([[session, await sessionAccount({ authority: await newAddress(), refundOwner: owner.address })]]));
     await expect(ownerCloseInstruction(rpc, { owner, session, agent: await newAddress() })).rejects.toThrow(/belongs to/);
+    await expect(ownerCloseInstruction(rpc, { owner, session, agent: await newAddress() })).rejects.toMatchObject({ reason: "other-agent" });
   });
 
   it("refuses an address that holds no session of the program, as already closed", async () => {
