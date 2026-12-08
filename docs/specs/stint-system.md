@@ -1310,6 +1310,10 @@ const receipt = await session.close();
 `allowance: { owner, nonce? }` funds every payment from that owner's allowance (section 10); `stint.funding` says which,
 and `stint.allowance()` reads it with `rpc`.
 
+`findOwnerSessions(rpc, { owner, agent })` and `ownerCloseInstruction(rpc, { owner, session, agent? })` let an
+allowance's owner list its agent's sessions and close one (section 10.1); `sendInstructions(rpc, payer, instructions)`
+sends a transaction whose fee `payer` pays.
+
 ### 9.5 Tools
 
 Exported with strict schemas, for any tool-calling agent. They share one runtime with the MCP
@@ -1372,6 +1376,7 @@ Foundation's Subscriptions & Allowances program (`De1egAFMkMWZSN5rYXRj9CAdheBamo
 stint allowance grant  --keypair <owner keypair file> --agent <address> --per-period <base units> --period <seconds> --expires <ISO 8601 date> [--nonce <n>]
 stint allowance revoke --keypair <owner keypair file> --agent <address> [--nonce <n>] [--close-authority]
 stint allowance status --owner <address> --agent <address> [--nonce <n>]
+stint allowance close  --keypair <owner keypair file> --agent <address> [--session <address>]
 ```
 
 The grant is one transaction, signed by the owner, who pays its fee and the rent of the accounts it creates: the owner's
@@ -1384,6 +1389,16 @@ associated token account for the mint, so `--close-authority` closes it with `re
 program's instruction 14), which first removes that approval from the token account and then closes the authority; the
 token account is left with no delegate and a delegated amount of 0, and its one delegate slot is free. Closing the
 authority alone (`closeSubscriptionAuthority`) would leave the approval in place.
+
+`close` ends the agent's sessions that the owner funds:
+- the one `--session` names, or every session whose authority is the agent and whose `refund_owner` is the owner, still
+  open when it lists them;
+- each as a `Standard` close, signed by the owner as closer, in its own transaction whose fee the owner pays;
+- the seller is paid `max(min_seconds, elapsed)` and the remainder returns to the owner, and the gate drops the
+  session's connections (`4410` before `paid_until`, `4402` from it on);
+- a session that another close ended first is reported as already closed, not as a failure;
+- without `--session` it needs a listing of the program's accounts, which a provider's free tier may refuse;
+  `--session` needs none.
 
 The command reads its node from `STINT_RPC_URL`, never from its arguments, since an RPC URL may carry an API key, and it
 prints none of the URL's user info, path, query or fragment: an error may still name its scheme and host. It sends to
@@ -1434,7 +1449,9 @@ Facilitator checks:
 - **Refunds return to the owner** but do not restore the period's allowance, so the cap bounds
   what can be **locked** per period. The client reports, per period, the cap, what has been pulled (a refund does not
   lower it), what is left, and when the period ends (`stint_allowance`).
-- **Revoking** stops new sessions and top-ups. Running sessions continue until they close.
+- **Revoking** stops new sessions and top-ups. Running sessions continue until they close; the owner can close them
+  itself (`stint allowance close`). To stop an agent, revoke first, then close: a session the agent opens after the
+  close and before the revoke would keep running.
 - **Exposure:** a compromised agent key can pull up to the period's cap, to any destination, until
   the delegation is revoked or expires.
 - **Without an `rpc`,** an exhausted allowance surfaces as a refused payment
