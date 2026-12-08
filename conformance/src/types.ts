@@ -138,7 +138,7 @@ export interface FacilitatorApi {
 
 /** A recurring delegation that the harness granted for a scenario (spec §10). */
 export interface AllowanceGrant {
-  /** The owner: its USDC account funds the sessions and receives their refunds. It holds what its grant's fee and rent cost, in SOL. */
+  /** The owner: its USDC account funds the sessions and receives their refunds. It holds, in SOL, what its grant costs and the fees of a close and a revoke. */
   readonly owner: Buyer;
   /** The agent: the delegation's delegatee, and the authority of the sessions it opens. It holds nothing. */
   readonly agent: KeyPairSigner;
