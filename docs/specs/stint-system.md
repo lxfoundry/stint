@@ -62,7 +62,7 @@ Everyone shares **one deployed Stint program**, the **`elapsed` scheme specifica
 | **Receiver** | The seller. `payTo` is its wallet, the final payment recipient; `receiver_token` is the associated token account of `payTo` for the payment mint |
 | **Receiver authorizer** | A hot key of the seller's gate, one per resource. It may close a session before its end and waive the minimum charge. It cannot redirect funds |
 | **Rent payer** | A facilitator key that funds the session's accounts and gets the rent back when they are closed |
-| **Closer** | The key that signs a `close`: the authority, the receiver authorizer, or, after `paid_until`, any key |
+| **Closer** | The key that signs a `close`: the authority, the receiver authorizer, the refund owner, or, after `paid_until`, any key |
 | **Gate** | The seller's component in front of the resource: it serves the 402, authenticates connections and enforces the session's end |
 | **Facilitator** | The x402 service that verifies and settles session transactions, with Kora as fee payer |
 | **Paid until** | The moment the session's deposit runs out at its rate |
@@ -469,7 +469,7 @@ instruction that credits it succeed or fail together.
 
   | `kind` | Who may sign as `closer` | Charged | Extra check |
   |---|---|---|---|
-  | `Standard` | Before `paid_until`: `authority` or `receiver_authorizer`. From `paid_until` on: anyone | `max(min_seconds, elapsed)` | None |
+  | `Standard` | Before `paid_until`: `authority`, `receiver_authorizer` or `refund_owner`. From `paid_until` on: anyone | `max(min_seconds, elapsed)` | None |
   | `AtExpiry` | Anyone | `elapsed` (equal to `covered`) | `now ≥ paid_until`, else `NotExpired` |
   | `WaiveMinimum` | `receiver_authorizer` only | `elapsed` | None |
 
@@ -548,6 +548,11 @@ refunded.
   key is the allowance's delegate. If it is compromised, it can pull up to the period's cap to any
   destination, not only point refunds elsewhere. The cap and the delegation's expiry bound that
   exposure.
+  - Before `paid_until`, `refund_owner` may close the session too (section 4.3). The receiver is paid what any
+    `Standard` close pays, and the remainder goes to `refund_owner`. With an allowance, that lets the owner stop its
+    agent's session.
+  - The program does not check `refund_owner` against the funding source. A session opened directly on-chain can
+    therefore name any wallet, which may then close it early. Only the opener is affected, since it chose that wallet.
 - **Frozen accounts.** USDC's mint has a freeze authority (S10).
   - If it freezes `receiver_token` or `refund_to`, a close that pays that account (section 4.3)
     fails (S13) until the account is thawed. A close that pays it nothing still settles.

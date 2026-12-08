@@ -56,7 +56,7 @@ export async function closeAfterPaidUntil(context: ScenarioContext): Promise<voi
   }
   const paidUntilMs = Number(opened.paidUntil) * 1_000;
 
-  // Before paid_until only the authority and the receiver authorizer may close (spec §4.3).
+  // Before paid_until only the authority, the receiver authorizer and the refund owner may close (spec §4.3): not this stranger.
   const stranger = await direct.newKey();
   expectTrue(Date.now() < paidUntilMs - 2_000, "the early close is tried at least 2 s before paid_until: the open took too long");
   expectTrue(await isRefusedWith(direct.close(opened, stranger), STINT_ERROR__UNAUTHORIZED), "a close by an unrelated key before paid_until is refused with Unauthorized");
