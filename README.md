@@ -149,7 +149,9 @@ the [Production release](https://github.com/lxfoundry/stint/milestone/1) milesto
 | Production | A settlement store that survives restarts and is shared by facilitator instances | — | [#40](https://github.com/lxfoundry/stint/issues/40) |
 | Production | The facilitator's limits: per API key, rate limits, seller allowlist, sponsorship policy | — | [#41](https://github.com/lxfoundry/stint/issues/41) |
 | Production | Mainnet: upgrade authority, configuration, and an independent security review | — | [#42](https://github.com/lxfoundry/stint/issues/42) |
-| Production | Packaging: the gate as a proxy, the facilitator's Compose stack, published packages | — | [#43](https://github.com/lxfoundry/stint/issues/43) |
+| Production | The gate as a proxy: a Docker image with assertions, a JWKS and signed webhooks | — | [#52](https://github.com/lxfoundry/stint/issues/52) |
+| Production | The facilitator's Docker Compose stack, with Kora and a configuration template | — | [#53](https://github.com/lxfoundry/stint/issues/53) |
+| Production | Publish the packages to a registry | — | [#54](https://github.com/lxfoundry/stint/issues/54) |
 
 Scenarios 28 and 31 need controls that only a local network offers, a mint's freeze authority and moving the network's
 time, so the devnet run reports them as not applicable. Out of scope, as section 13 of the specification states: a
