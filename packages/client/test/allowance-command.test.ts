@@ -15,9 +15,11 @@ import {
   identifySubscriptionsInstruction,
   parseRevokeSubscriptionAuthorityInstruction,
 } from "@lxfoundry/stint-subscriptions-client";
+import { parseCloseInstruction } from "@lxfoundry/stint-program-client";
 import { USDC_DEVNET } from "@lxfoundry/stint-x402";
 import { DEVNET_GENESIS_HASH, runAllowanceCommand } from "../src/allowance-command.js";
 import { accountsRpc } from "./accounts-rpc.js";
+import { sessionAccount } from "./sessions.js";
 
 /** An expiry the command accepts whenever the test runs: it refuses one in the past. */
 const inAYear = (): string => new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
@@ -28,10 +30,10 @@ async function ownerFile(): Promise<{ readonly json: string; readonly address: s
   return { json: JSON.stringify([...seed, ...getAddressEncoder().encode(signer.address)]), address: signer.address };
 }
 
-function harness(genesis = DEVNET_GENESIS_HASH) {
+function harness(genesis = DEVNET_GENESIS_HASH, accounts: ReadonlyMap<Address, { readonly owner: Address; readonly data: Uint8Array }> = new Map()) {
   const sent: Instruction[][] = [];
   const printed: string[] = [];
-  const rpc = accountsRpc(new Map(), { genesis });
+  const rpc = accountsRpc(accounts, { genesis });
   return {
     sent,
     printed,
@@ -195,5 +197,117 @@ describe("stint allowance (spec §10.1)", () => {
     expect(out).toContain("connect to https://node.example");
     expect(out).toContain("Program log: via https://node.example");
     expect(out).not.toContain("SECRET");
+  });
+
+  describe("close", () => {
+    async function setUp() {
+      const owner = await ownerFile();
+      const agent = (await generateKeyPairSigner()).address;
+      const other = async () => (await generateKeyPairSigner()).address;
+      const [mine1, mine2, notMine] = [await other(), await other(), await other()];
+      const accounts = new Map([
+        [mine1, await sessionAccount({ authority: agent, refundOwner: owner.address as Address })],
+        [mine2, await sessionAccount({ authority: agent, refundOwner: owner.address as Address })],
+        [notMine, await sessionAccount({ authority: agent, refundOwner: await other() })],
+      ]);
+      return { owner, agent, mine1, mine2, notMine, h: harness(DEVNET_GENESIS_HASH, accounts) };
+    }
+    const closerOf = (instructions: readonly Instruction[]) => parseCloseInstruction(instructions[0] as never).accounts.closer.address;
+
+    it("closes every open session of the agent that the owner funds, each in its own transaction signed by the owner", async () => {
+      const { owner, agent, h } = await setUp();
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent], h.deps(owner.json));
+      expect(code).toBe(0);
+      expect(h.sent).toHaveLength(2);
+      for (const instructions of h.sent) {
+        expect(instructions).toHaveLength(1);
+        expect(closerOf(instructions)).toBe(owner.address);
+      }
+      expect(h.printed.filter((line) => line.startsWith("closed: session "))).toHaveLength(2);
+      expect(h.printed.join("\n")).toMatch(/revoke/);
+    });
+
+    it("closes only the session named by --session", async () => {
+      const { owner, agent, mine2, h } = await setUp();
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", mine2], h.deps(owner.json));
+      expect(code).toBe(0);
+      expect(h.sent).toHaveLength(1);
+      expect(parseCloseInstruction(h.sent[0]![0] as never).accounts.session.address).toBe(mine2);
+    });
+
+    it("refuses a session the owner does not fund, sending nothing", async () => {
+      const { owner, agent, notMine, h } = await setUp();
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", notMine], h.deps(owner.json));
+      expect(code).toBe(1);
+      expect(h.sent).toHaveLength(0);
+      expect(h.printed.join("\n")).toMatch(/only its refund owner may close it/);
+    });
+
+    it("says when the agent has no open session that the owner funds", async () => {
+      const owner = await ownerFile();
+      const agent = (await generateKeyPairSigner()).address;
+      const h = harness();
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent], h.deps(owner.json));
+      expect(code).toBe(0);
+      expect(h.sent).toHaveLength(0);
+      expect(h.printed).toContain(`no open session of agent ${agent} refunds this owner`);
+    });
+
+    it("needs --keypair and --agent, and refuses a malformed --session", async () => {
+      const owner = await ownerFile();
+      const h = harness();
+      expect(await runAllowanceCommand(["close", "--session", "not-an-address"], h.deps(owner.json))).toBe(2);
+      const printed = h.printed.join("\n");
+      expect(printed).toMatch(/--agent must be an address/);
+      expect(printed).toMatch(/--keypair is required/);
+      expect(printed).toMatch(/--session must be an address/);
+      expect(h.sent).toHaveLength(0);
+    });
+
+    it("reports a session that is already gone as closed, not as a failure", async () => {
+      const owner = await ownerFile();
+      const agent = (await generateKeyPairSigner()).address;
+      const gone = (await generateKeyPairSigner()).address;
+      const h = harness();
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", gone], h.deps(owner.json));
+      expect(code).toBe(0);
+      expect(h.sent).toHaveLength(0);
+      expect(h.printed).toContain(`already closed: session ${gone}`);
+    });
+
+    it("says what to do when the node will not list the program's accounts", async () => {
+      const owner = await ownerFile();
+      const agent = (await generateKeyPairSigner()).address;
+      const h = harness();
+      const refusing = {
+        ...accountsRpc(new Map()),
+        getProgramAccounts: () => ({
+          send: async () => {
+            throw new Error("HTTP error (400): Bad Request");
+          },
+        }),
+      } as unknown as Rpc<SolanaRpcApi>;
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent], { ...h.deps(owner.json), rpc: refusing });
+      expect(code).toBe(1);
+      expect(h.sent).toHaveLength(0);
+      expect(h.printed.join("\n")).toMatch(/give --session, or a node that lists them/);
+    });
+
+    it("goes on after a close that fails, and exits 1", async () => {
+      const { owner, agent, h } = await setUp();
+      let calls = 0;
+      const deps = {
+        ...h.deps(owner.json),
+        send: async () => {
+          calls += 1;
+          if (calls === 1) throw new Error("Transaction simulation failed");
+          return "signature";
+        },
+      };
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent], deps);
+      expect(code).toBe(1);
+      expect(calls).toBe(2);
+      expect(h.printed.filter((line) => line.startsWith("closed: session "))).toHaveLength(1);
+    });
   });
 });

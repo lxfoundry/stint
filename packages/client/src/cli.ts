@@ -5,7 +5,7 @@ import { sendInstructions } from "./send.js";
 
 const [command, ...rest] = process.argv.slice(2);
 if (command !== "allowance") {
-  console.error("Usage: stint allowance grant | revoke | status …");
+  console.error("Usage: stint allowance grant | revoke | status | close …");
   process.exit(2);
 }
 // From the environment, not the command line: an RPC URL may carry an API key, and pnpm echoes the command line.

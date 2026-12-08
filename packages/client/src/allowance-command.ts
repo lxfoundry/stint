@@ -17,6 +17,7 @@ import {
 import { USDC_DEVNET, redactUrls } from "@lxfoundry/stint-x402";
 import { readAllowance } from "./allowance.js";
 import { parseKeyFile } from "./keypair.js";
+import { OwnerCloseError, findOwnerSessions, ownerCloseInstruction } from "./owner-close.js";
 
 /** Devnet's genesis hash: the command sends nothing to any other network. */
 export const DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
@@ -33,6 +34,7 @@ const USAGE = [
   "stint allowance grant  --keypair <owner keypair file> --agent <address> --per-period <base units> --period <seconds> --expires <ISO 8601 date> [--nonce <n>]",
   "stint allowance revoke --keypair <owner keypair file> --agent <address> [--nonce <n>] [--close-authority]",
   "stint allowance status --owner <address> --agent <address> [--nonce <n>]",
+  "stint allowance close  --keypair <owner keypair file> --agent <address> [--session <address>]",
   "The node is STINT_RPC_URL, an http or https URL.",
   "Give the keypair file's absolute path: the command runs in packages/client. The owner's USDC account must exist.",
 ].join("\n");
@@ -77,7 +79,7 @@ function describeFailure(error: unknown): string[] {
 }
 
 /**
- * `stint allowance grant | revoke | status` (spec §10.1). Devnet only: it checks the node's genesis hash before it sends
+ * `stint allowance grant | revoke | status | close` (spec §10.1). Devnet only: it checks the node's genesis hash before it sends
  * anything. The owner signs and pays the fee and the rent of the grant's accounts. Returns the exit code; problems are
  * printed, never a key's contents or the node's URL.
  */
@@ -91,6 +93,7 @@ export async function runAllowanceCommand(argv: readonly string[], deps: Command
         keypair: { type: "string" },
         owner: { type: "string" },
         agent: { type: "string" },
+        session: { type: "string" },
         "per-period": { type: "string" },
         period: { type: "string" },
         expires: { type: "string" },
@@ -119,7 +122,7 @@ export async function runAllowanceCommand(argv: readonly string[], deps: Command
     }
     return BigInt(value);
   };
-  if (!["grant", "revoke", "status"].includes(action ?? "")) {
+  if (!["grant", "revoke", "status", "close"].includes(action ?? "")) {
     deps.print(USAGE);
     return 2;
   }
@@ -138,6 +141,8 @@ export async function runAllowanceCommand(argv: readonly string[], deps: Command
     else expiresAt = BigInt(Math.floor(expires / 1000));
   }
   const ownerAddress = action === "status" ? needAddress("owner") : undefined;
+  const sessionText = text("session");
+  if (action === "close" && sessionText !== undefined && !isAddress(sessionText)) problems.push("--session must be an address");
   if (action !== "status" && text("keypair") === undefined) problems.push("--keypair is required");
   if (problems.length > 0) {
     deps.print(`${problems.join("\n")}\n${USAGE}`);
@@ -158,6 +163,7 @@ export async function runAllowanceCommand(argv: readonly string[], deps: Command
       return 0;
     }
     const owner = await readKeypair(deps, text("keypair")!);
+    if (action === "close") return await closeSessions(deps, owner, agent!, sessionText as Address | undefined);
     const accounts = await allowanceAccounts({ owner: owner.address, agent: agent!, mint, nonce: nonce! });
     if (action === "grant") {
       const authority = await fetchMaybeSubscriptionAuthority(deps.rpc, accounts.subscriptionAuthority, { commitment: "confirmed" });
@@ -189,4 +195,51 @@ export async function runAllowanceCommand(argv: readonly string[], deps: Command
     for (const line of describeFailure(error)) deps.print(redactUrls(line));
     return 1;
   }
+}
+
+/**
+ * `stint allowance close`: ends the agent's sessions that the owner funds, before their paid time runs out (spec §4.3,
+ * §10.1). Each is a `Standard` close signed by the owner as refund owner, in its own transaction, whose fee the owner
+ * pays. A close that fails is reported, and the others still go: the exit code is then 1.
+ */
+async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Address, session: Address | undefined): Promise<number> {
+  let sessions: Address[];
+  if (session !== undefined) {
+    sessions = [session];
+  } else {
+    try {
+      sessions = await findOwnerSessions(deps.rpc, { owner: owner.address, agent });
+    } catch (error) {
+      for (const line of describeFailure(error)) deps.print(redactUrls(line));
+      deps.print("The node did not list the program's accounts, which some providers' free tiers refuse: give --session, or a node that lists them");
+      return 1;
+    }
+  }
+  if (sessions.length === 0) {
+    deps.print(`no open session of agent ${agent} refunds this owner`);
+    return 0;
+  }
+  let closed = 0;
+  let failed = 0;
+  for (const target of sessions) {
+    try {
+      const instruction = await ownerCloseInstruction(deps.rpc, { owner, session: target, agent });
+      const signature = await deps.send(owner, [instruction]);
+      closed += 1;
+      deps.print(`closed: session ${target}`);
+      deps.print(`transaction ${signature}`);
+    } catch (error) {
+      // Another close came first (the gate's, the sweeper's or the agent's): nothing is left to do.
+      if (error instanceof OwnerCloseError && error.reason === "closed") {
+        deps.print(`already closed: session ${target}`);
+        continue;
+      }
+      failed += 1;
+      // A refusal of our own says what it is; anything else is described as the other actions describe theirs.
+      const lines = error instanceof OwnerCloseError ? [error.message] : [`session ${target}:`, ...describeFailure(error)];
+      for (const line of lines) deps.print(redactUrls(line));
+    }
+  }
+  if (closed > 0) deps.print("Closing does not stop the agent from opening new sessions: `stint allowance revoke` does");
+  return failed === 0 ? 0 : 1;
 }
