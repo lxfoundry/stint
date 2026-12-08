@@ -291,7 +291,7 @@ describe("stint allowance (spec §10.1)", () => {
       };
       const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", session], deps);
       expect(code).toBe(0);
-      expect(h.printed).toContain(`closed: session ${session} (the send reported an error, but the session is closed)`);
+      expect(h.printed).toContain(`closed: session ${session} (the close reported an error, but the session is closed)`);
       expect(h.printed.join("\n")).not.toMatch(/already closed|Transaction simulation failed/);
       expect(h.printed.join("\n")).toMatch(/revoke/);
     });

@@ -68,11 +68,11 @@ function isOpenSession(account: ExistingAccount): boolean {
 }
 
 /**
- * Whether `session` is not gone: false only when its address is a closed one (see `isClosedAddress`), read at `confirmed`.
- * An account of anything else is not a session, and is not gone either.
+ * Whether `session` is gone: its address is a closed one (see `isClosedAddress`), read at `confirmed`. An account of
+ * anything else, a session or not, is not gone.
  */
-export async function isSessionOpen(rpc: Rpc<SolanaRpcApi>, session: Address): Promise<boolean> {
-  return !isClosedAddress(await fetchEncodedAccount(rpc, session, { commitment: "confirmed" }));
+export async function isSessionGone(rpc: Rpc<SolanaRpcApi>, session: Address): Promise<boolean> {
+  return isClosedAddress(await fetchEncodedAccount(rpc, session, { commitment: "confirmed" }));
 }
 
 /**
@@ -113,6 +113,7 @@ export async function ownerCloseInstruction(
 ): Promise<Instruction> {
   const { owner, session, agent } = options;
   const account = await fetchEncodedAccount(rpc, session, { commitment: "confirmed" });
+  // `!account.exists` only narrows the type for what follows: `isClosedAddress` covers it.
   if (!account.exists || isClosedAddress(account)) throw new OwnerCloseError(`no open session at ${session}`, "closed");
   if (!isOpenSession(account)) {
     throw new OwnerCloseError(`${session} is not a session: it is an account of ${account.programAddress}`, "not-session");

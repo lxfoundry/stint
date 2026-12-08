@@ -17,7 +17,7 @@ import {
 import { USDC_DEVNET, redactUrls } from "@lxfoundry/stint-x402";
 import { readAllowance } from "./allowance.js";
 import { parseKeyFile } from "./keypair.js";
-import { OwnerCloseError, findOwnerSessions, isSessionOpen, ownerCloseInstruction } from "./owner-close.js";
+import { OwnerCloseError, findOwnerSessions, isSessionGone, ownerCloseInstruction } from "./owner-close.js";
 
 /** Devnet's genesis hash: the command sends nothing to any other network. */
 export const DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
@@ -204,7 +204,7 @@ export async function runAllowanceCommand(argv: readonly string[], deps: Command
 /** Whether `session` is gone now. A read that fails says nothing, so the caller keeps the failure it has. */
 async function closedMeanwhile(rpc: Rpc<SolanaRpcApi>, session: Address): Promise<boolean> {
   try {
-    return !(await isSessionOpen(rpc, session));
+    return await isSessionGone(rpc, session);
   } catch {
     return false;
   }
@@ -248,11 +248,11 @@ async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Add
         deps.print(`already closed: session ${target}`);
         continue;
       }
-      // The send reported an error and the session is gone: this run's own transaction may have landed (a confirmation
+      // The close reported an error and the session is gone: this run's own transaction may have landed (a confirmation
       // timeout, an error while polling), so the close is not attributed to anyone else.
       if (!(error instanceof OwnerCloseError) && (await closedMeanwhile(deps.rpc, target))) {
         closed += 1;
-        deps.print(`closed: session ${target} (the send reported an error, but the session is closed)`);
+        deps.print(`closed: session ${target} (the close reported an error, but the session is closed)`);
         continue;
       }
       failed += 1;

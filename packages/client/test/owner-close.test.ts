@@ -8,7 +8,7 @@ import {
   SESSION_AUTHORITY_OFFSET,
   SESSION_REFUND_OWNER_OFFSET,
   findOwnerSessions,
-  isSessionOpen,
+  isSessionGone,
   ownerCloseInstruction,
 } from "../src/owner-close.js";
 import { accountsRpc } from "./accounts-rpc.js";
@@ -67,7 +67,7 @@ describe("the refund owner's close (spec §4.3, §10.1)", () => {
     const address = await newAddress();
     const rpc = accountsRpc(new Map([[address, { owner: SYSTEM_PROGRAM, data: new Uint8Array(0) }]]));
     await expect(ownerCloseInstruction(rpc, { owner, session: address })).rejects.toMatchObject({ reason: "closed" });
-    expect(await isSessionOpen(rpc, address)).toBe(false);
+    expect(await isSessionGone(rpc, address)).toBe(true);
   });
 
   it("refuses an account of the program that is not a session, without decoding it", async () => {
@@ -78,7 +78,7 @@ describe("the refund owner's close (spec §4.3, §10.1)", () => {
       reason: "not-session",
       message: `${other} is not a session: it is an account of ${STINT_PROGRAM_ADDRESS}`,
     });
-      });
+  });
 
   it("refuses a session-sized account of the program with another discriminator", async () => {
     const owner = await generateKeyPairSigner();
@@ -108,9 +108,9 @@ describe("the refund owner's close (spec §4.3, §10.1)", () => {
       [token, { owner: TOKEN_PROGRAM_ADDRESS, data: new Uint8Array(165) }],
     ]);
     const rpc = accountsRpc(accounts);
-    expect(await isSessionOpen(rpc, session)).toBe(true);
-    expect(await isSessionOpen(rpc, token)).toBe(true);
-    expect(await isSessionOpen(rpc, await newAddress())).toBe(false);
+    expect(await isSessionGone(rpc, session)).toBe(false);
+    expect(await isSessionGone(rpc, token)).toBe(false);
+    expect(await isSessionGone(rpc, await newAddress())).toBe(true);
   });
 
   it("lists the open sessions of the agent that the owner funds, and no other", async () => {
