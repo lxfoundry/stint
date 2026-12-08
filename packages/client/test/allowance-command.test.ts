@@ -8,6 +8,7 @@ import {
   type Rpc,
   type SolanaRpcApi,
 } from "@solana/kit";
+import { TOKEN_PROGRAM_ADDRESS } from "@solana-program/token";
 import { describe, expect, it } from "vitest";
 import {
   SubscriptionsInstruction,
@@ -275,7 +276,7 @@ describe("stint allowance (spec §10.1)", () => {
       expect(h.printed).toContain(`already closed: session ${gone}`);
     });
 
-    it("reports a session that another close ended between the read and the send as closed, not as a failure", async () => {
+    it("reports a session that is gone after a failed send as closed, without saying who closed it", async () => {
       const owner = await ownerFile();
       const agent = (await generateKeyPairSigner()).address;
       const session = (await generateKeyPairSigner()).address;
@@ -290,8 +291,50 @@ describe("stint allowance (spec §10.1)", () => {
       };
       const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", session], deps);
       expect(code).toBe(0);
-      expect(h.printed).toContain(`already closed: session ${session}`);
-      expect(h.printed.join("\n")).not.toMatch(/revoke|Transaction simulation failed/);
+      expect(h.printed).toContain(`closed: session ${session} (the send reported an error, but the session is closed)`);
+      expect(h.printed.join("\n")).not.toMatch(/already closed|Transaction simulation failed/);
+      expect(h.printed.join("\n")).toMatch(/revoke/);
+    });
+
+    it("does not print the revoke reminder when every session was closed before the send", async () => {
+      const owner = await ownerFile();
+      const agent = (await generateKeyPairSigner()).address;
+      const gone = (await generateKeyPairSigner()).address;
+      const h = harness();
+      await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", gone], h.deps(owner.json));
+      expect(h.printed.join("\n")).not.toMatch(/revoke/);
+    });
+
+    it("refuses a token account as --session, sending nothing, and exits 1", async () => {
+      const owner = await ownerFile();
+      const agent = (await generateKeyPairSigner()).address;
+      const token = (await generateKeyPairSigner()).address;
+      const h = harness(DEVNET_GENESIS_HASH, new Map([[token, { owner: TOKEN_PROGRAM_ADDRESS, data: new Uint8Array(165) }]]));
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", token], h.deps(owner.json));
+      expect(code).toBe(1);
+      expect(h.sent).toHaveLength(0);
+      expect(h.printed.join("\n")).toContain(`${token} is not a session`);
+      expect(h.printed.join("\n")).not.toMatch(/already closed/);
+    });
+
+    it("refuses --nonce, which cannot select sessions by grant, listing and sending nothing", async () => {
+      const { owner, agent, h } = await setUp();
+      let listed = 0;
+      const base = h.deps(owner.json).rpc;
+      const spying = {
+        ...base,
+        getProgramAccounts: (...args: Parameters<typeof base.getProgramAccounts>) => {
+          listed += 1;
+          return (base.getProgramAccounts as (...a: unknown[]) => unknown)(...args);
+        },
+      } as unknown as Rpc<SolanaRpcApi>;
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--nonce", "1"], { ...h.deps(owner.json), rpc: spying });
+      expect(code).toBe(2);
+      expect(h.sent).toHaveLength(0);
+      expect(listed).toBe(0);
+      expect(h.printed.join("\n")).toContain(
+        "--nonce does not apply to close: it ends every session of the agent that refunds this owner, whichever grant funded it",
+      );
     });
 
     it("still reports a failed send as a failure while the session exists", async () => {

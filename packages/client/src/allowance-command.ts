@@ -128,6 +128,10 @@ export async function runAllowanceCommand(argv: readonly string[], deps: Command
   }
   const agent = needAddress("agent");
   const nonce = whole("nonce", 0n, 0n);
+  // A session records its authority and its refund owner, not the delegation that funded it: close cannot select by grant.
+  if (action === "close" && text("nonce") !== undefined) {
+    problems.push("--nonce does not apply to close: it ends every session of the agent that refunds this owner, whichever grant funded it");
+  }
   const mint = USDC_DEVNET.mint;
   let perPeriod: bigint | undefined;
   let period: bigint | undefined;
@@ -228,6 +232,7 @@ async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Add
     deps.print(`no open session of agent ${agent} refunds this owner`);
     return 0;
   }
+  // Sessions this run closed, or found closed after its own send: what the revoke reminder is about.
   let closed = 0;
   let failed = 0;
   for (const target of sessions) {
@@ -243,9 +248,11 @@ async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Add
         deps.print(`already closed: session ${target}`);
         continue;
       }
-      // A close that lands between the read and the send leaves the send failing on a session that is gone.
+      // The send reported an error and the session is gone: this run's own transaction may have landed (a confirmation
+      // timeout, an error while polling), so the close is not attributed to anyone else.
       if (!(error instanceof OwnerCloseError) && (await closedMeanwhile(deps.rpc, target))) {
-        deps.print(`already closed: session ${target}`);
+        closed += 1;
+        deps.print(`closed: session ${target} (the send reported an error, but the session is closed)`);
         continue;
       }
       failed += 1;

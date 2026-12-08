@@ -262,7 +262,8 @@ signs; without it, a payment the allowance cannot fund is refused by the facilit
 the client's policy still applies on top of the allowance's cap.
 
 `close` ends the agent's open sessions that the owner funds, before their paid time runs out; `--session <address>`
-closes only that one. The seller is paid for the time used, at least the minimum, and the rest returns to the owner. To
+closes only that one. It ends the sessions from every grant of this owner, since a session records the agent and the
+owner, not the delegation that funded it. The seller is paid for the time used, at least the minimum, and the rest returns to the owner. To
 stop an agent, revoke first, then close: revoking stops new sessions and top-ups, and closing ends the running ones.
 
 What an owner needs to know:

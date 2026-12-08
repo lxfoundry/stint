@@ -1393,10 +1393,18 @@ authority alone (`closeSubscriptionAuthority`) would leave the approval in place
 `close` ends the agent's sessions that the owner funds:
 - the one `--session` names, or every session whose authority is the agent and whose `refund_owner` is the owner, still
   open when it lists them;
+- it covers every grant of this owner: a session records its authority and its refund owner, not the delegation that
+  funded it, so `close` cannot select sessions by grant, and it refuses `--nonce`;
+- an address that holds an account that is not a session (an account of another program, or of this one with another
+  layout) is refused and counts as a failure; an address with no account, or with an empty account of the System
+  Program, which lamports sent to a closed session leave, is a closed session;
 - each as a `Standard` close, signed by the owner as closer, in its own transaction whose fee the owner pays;
 - the seller is paid `max(min_seconds, elapsed)` and the remainder returns to the owner, and the gate drops the
   session's connections (`4410` before `paid_until`, `4402` from it on);
-- a session that another close ended first is reported as already closed, not as a failure;
+- a session that is already closed when `close` reads it is reported as already closed, not as a failure; one that is
+  gone when the send reports an error is reported as closed, without saying whose close ended it, since this
+  command's own transaction may have landed; neither is a failure, and the reminder to revoke is printed when this
+  run closed a session or found one closed after its own send;
 - without `--session` it needs a listing of the program's accounts, which a provider's free tier may refuse;
   `--session` needs none.
 
@@ -1453,7 +1461,9 @@ Facilitator checks:
   itself (`stint allowance close`). To stop an agent, revoke first, then close: a session the agent opens after the
   close and before the revoke would keep running.
 - **Exposure:** a compromised agent key can pull up to the period's cap, to any destination, until
-  the delegation is revoked or expires.
+  the delegation is revoked or expires. A compromised owner key can also close the agent's running sessions before their
+  paid time runs out: the seller is paid for the time used, at least the minimum, and the remainders go to the owner's
+  own token account.
 - **Without an `rpc`,** an exhausted allowance surfaces as a refused payment
   (`simulation_failed`). With an `rpc`, the client checks it before signing.
 - **A refusal by the program** names the cause in the message of the facilitator's `/verify` (the period's cap used up,

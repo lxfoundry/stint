@@ -30,15 +30,15 @@ export const SESSION_AUTHORITY_OFFSET = 10n;
 export const SESSION_REFUND_OWNER_OFFSET = 146n;
 
 /**
- * A session that the refund owner cannot close this way, said before anything is signed. `closed`: no session of the
- * program at the address, which is what a close that came first leaves; `not-owner`: the owner does not fund it;
- * `other-agent`: another key opened it.
+ * A session that the refund owner cannot close this way, said before anything is signed. `closed`: no session at the
+ * address, which is what a close that came first leaves; `not-session`: the address holds an account that is not a session
+ * of the program; `not-owner`: the owner does not fund it; `other-agent`: another key opened it.
  */
 export class OwnerCloseError extends Error {
   override name = "OwnerCloseError";
   constructor(
     message: string,
-    readonly reason: "closed" | "not-owner" | "other-agent",
+    readonly reason: "closed" | "not-session" | "not-owner" | "other-agent",
   ) {
     super(message);
   }
@@ -49,17 +49,30 @@ function isSessionData(data: ReadonlyUint8Array): boolean {
   return data.length === getSessionSize() && SESSION_DISCRIMINATOR.every((byte, index) => data[index] === byte);
 }
 
+/** The System Program, which owns the account that lamports sent to a closed session's address leave there. */
+const SYSTEM_PROGRAM_ADDRESS = "11111111111111111111111111111111" as Address;
+
+type ExistingAccount = Extract<MaybeEncodedAccount, { readonly exists: true }>;
+
 /**
- * Whether `account` is an open session. Anyone can send lamports to a closed session's address (S12): only an account of
- * the program holding a session's bytes is a session.
+ * Whether `account` is what a close leaves at a session's address: no account, or, once lamports are sent there (S12), an
+ * account of the System Program with no data.
  */
-function isOpenSession(account: MaybeEncodedAccount): account is Extract<MaybeEncodedAccount, { readonly exists: true }> {
-  return account.exists && account.programAddress === STINT_PROGRAM_ADDRESS && isSessionData(account.data);
+function isClosedAddress(account: MaybeEncodedAccount): boolean {
+  return !account.exists || (account.programAddress === SYSTEM_PROGRAM_ADDRESS && account.data.length === 0);
 }
 
-/** Whether `session` is still an open session, read at `confirmed`: false once a close has ended it. */
+/** Whether `account` is an open session: an account of the program that holds a session's bytes. */
+function isOpenSession(account: ExistingAccount): boolean {
+  return account.programAddress === STINT_PROGRAM_ADDRESS && isSessionData(account.data);
+}
+
+/**
+ * Whether `session` is not gone: false only when its address is a closed one (see `isClosedAddress`), read at `confirmed`.
+ * An account of anything else is not a session, and is not gone either.
+ */
 export async function isSessionOpen(rpc: Rpc<SolanaRpcApi>, session: Address): Promise<boolean> {
-  return isOpenSession(await fetchEncodedAccount(rpc, session, { commitment: "confirmed" }));
+  return !isClosedAddress(await fetchEncodedAccount(rpc, session, { commitment: "confirmed" }));
 }
 
 /**
@@ -91,8 +104,8 @@ export async function findOwnerSessions(
 /**
  * A `Standard` close of `session` signed by `owner` as its refund owner (spec §4.3): before `paid_until` the program
  * accepts it from the refund owner, and charges what the authority's close would. Every account is derived from the
- * session as stored. Refuses, with an `OwnerCloseError`, an address that holds no session, a session that `owner` does
- * not fund, and, when `agent` is given, a session another key opened.
+ * session as stored. Refuses, with an `OwnerCloseError`, an address that holds no open session, an account that is not a
+ * session, a session that `owner` does not fund, and, when `agent` is given, a session another key opened.
  */
 export async function ownerCloseInstruction(
   rpc: Rpc<SolanaRpcApi>,
@@ -100,8 +113,9 @@ export async function ownerCloseInstruction(
 ): Promise<Instruction> {
   const { owner, session, agent } = options;
   const account = await fetchEncodedAccount(rpc, session, { commitment: "confirmed" });
+  if (!account.exists || isClosedAddress(account)) throw new OwnerCloseError(`no open session at ${session}`, "closed");
   if (!isOpenSession(account)) {
-    throw new OwnerCloseError(`no open session at ${session}`, "closed");
+    throw new OwnerCloseError(`${session} is not a session: it is an account of ${account.programAddress}`, "not-session");
   }
   const stored = decodeSession(account).data;
   if (stored.refundOwner !== owner.address) {

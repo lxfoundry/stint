@@ -1,4 +1,5 @@
 import { generateKeyPairSigner, getAddressEncoder, type Address } from "@solana/kit";
+import { TOKEN_PROGRAM_ADDRESS } from "@solana-program/token";
 import { describe, expect, it } from "vitest";
 import { CloseKind, STINT_PROGRAM_ADDRESS, parseCloseInstruction } from "@lxfoundry/stint-program-client";
 import { USDC_DEVNET, associatedTokenAddress } from "@lxfoundry/stint-x402";
@@ -7,11 +8,13 @@ import {
   SESSION_AUTHORITY_OFFSET,
   SESSION_REFUND_OWNER_OFFSET,
   findOwnerSessions,
+  isSessionOpen,
   ownerCloseInstruction,
 } from "../src/owner-close.js";
 import { accountsRpc } from "./accounts-rpc.js";
 import { sessionAccount } from "./sessions.js";
 
+const SYSTEM_PROGRAM = "11111111111111111111111111111111" as Address;
 const newAddress = async (): Promise<Address> => (await generateKeyPairSigner()).address;
 
 describe("the refund owner's close (spec §4.3, §10.1)", () => {
@@ -50,7 +53,7 @@ describe("the refund owner's close (spec §4.3, §10.1)", () => {
     await expect(ownerCloseInstruction(rpc, { owner, session, agent: await newAddress() })).rejects.toMatchObject({ reason: "other-agent" });
   });
 
-  it("refuses an address that holds no session of the program, as already closed", async () => {
+  it("refuses an address that holds no account, as already closed", async () => {
     const owner = await generateKeyPairSigner();
     const rpc = accountsRpc(new Map());
     await expect(ownerCloseInstruction(rpc, { owner, session: await newAddress() })).rejects.toMatchObject({
@@ -59,11 +62,55 @@ describe("the refund owner's close (spec §4.3, §10.1)", () => {
     });
   });
 
+  it("refuses a System-owned account with no data, which lamports sent to a closed session leave, as already closed", async () => {
+    const owner = await generateKeyPairSigner();
+    const address = await newAddress();
+    const rpc = accountsRpc(new Map([[address, { owner: SYSTEM_PROGRAM, data: new Uint8Array(0) }]]));
+    await expect(ownerCloseInstruction(rpc, { owner, session: address })).rejects.toMatchObject({ reason: "closed" });
+    expect(await isSessionOpen(rpc, address)).toBe(false);
+  });
+
   it("refuses an account of the program that is not a session, without decoding it", async () => {
     const owner = await generateKeyPairSigner();
     const other = await newAddress();
     const rpc = accountsRpc(new Map([[other, { owner: STINT_PROGRAM_ADDRESS, data: new Uint8Array(16) }]]));
-    await expect(ownerCloseInstruction(rpc, { owner, session: other })).rejects.toMatchObject({ reason: "closed" });
+    await expect(ownerCloseInstruction(rpc, { owner, session: other })).rejects.toMatchObject({
+      reason: "not-session",
+      message: `${other} is not a session: it is an account of ${STINT_PROGRAM_ADDRESS}`,
+    });
+      });
+
+  it("refuses a session-sized account of the program with another discriminator", async () => {
+    const owner = await generateKeyPairSigner();
+    const other = await newAddress();
+    const { data } = await sessionAccount({ authority: await newAddress(), refundOwner: owner.address });
+    const wrong = new Uint8Array(data);
+    wrong[0] = (wrong[0]! + 1) % 256;
+    const rpc = accountsRpc(new Map([[other, { owner: STINT_PROGRAM_ADDRESS, data: wrong }]]));
+    await expect(ownerCloseInstruction(rpc, { owner, session: other })).rejects.toMatchObject({ reason: "not-session" });
+  });
+
+  it("refuses a token account as not a session", async () => {
+    const owner = await generateKeyPairSigner();
+    const token = await newAddress();
+    const rpc = accountsRpc(new Map([[token, { owner: TOKEN_PROGRAM_ADDRESS, data: new Uint8Array(165) }]]));
+    await expect(ownerCloseInstruction(rpc, { owner, session: token })).rejects.toMatchObject({
+      reason: "not-session",
+      message: expect.stringContaining(`it is an account of ${TOKEN_PROGRAM_ADDRESS}`),
+    });
+  });
+
+  it("calls an address gone only when it is a closed one, not when it holds an account that is not a session", async () => {
+    const session = await newAddress();
+    const token = await newAddress();
+    const accounts = new Map<Address, { readonly owner: Address; readonly data: Uint8Array }>([
+      [session, await sessionAccount({ authority: await newAddress(), refundOwner: await newAddress() })],
+      [token, { owner: TOKEN_PROGRAM_ADDRESS, data: new Uint8Array(165) }],
+    ]);
+    const rpc = accountsRpc(accounts);
+    expect(await isSessionOpen(rpc, session)).toBe(true);
+    expect(await isSessionOpen(rpc, token)).toBe(true);
+    expect(await isSessionOpen(rpc, await newAddress())).toBe(false);
   });
 
   it("lists the open sessions of the agent that the owner funds, and no other", async () => {
