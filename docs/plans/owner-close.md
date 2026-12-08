@@ -170,8 +170,8 @@ when given `--allowance`; scenarios 12 and 36 also need the harness to grant an 
 
 - [ ] **Step 5: Run it and watch it pass**
 
-Run: `pnpm --filter @lxfoundry/stint-conformance test catalogue && pnpm typecheck`
-Expected: PASS.
+Run: `pnpm typecheck && pnpm test`
+Expected: PASS. Scenario 36 is only listed: it does not run yet, and no other scenario changes.
 
 - [ ] **Step 6: Commit**
 
@@ -186,6 +186,8 @@ git commit -m "List scenario 36, the allowance owner closes the agent's session,
 
 **Files:**
 - Modify: `programs/stint/src/instructions/close.rs:61-66`
+- Modify: `docs/specs/stint-system.md` (sections 2.1, 4.3, 4.6), `conformance/src/scenarios/16-close-after-paid-until.ts:59`
+  (a comment)
 - Test: `packages/program-client/test/program/close.test.ts`
 
 **Interfaces:**
@@ -246,17 +248,25 @@ signed by the receiver authorizer before paid_until":
       const sent = await fixture.close({ session, closer: await generateKeyPairSigner() });
       expect(sent.errorCode).toBe(STINT_ERROR__UNAUTHORIZED);
     });
+
+    it("gains no other kind of close: its AtExpiry before paid_until still fails with NotExpired", async () => {
+      const owner = await fixture.wallet(0n);
+      const { session } = await openForOwner(owner, 8n);
+      const sent = await fixture.close({ session, closer: owner.signer, kind: CloseKind.AtExpiry });
+      expect(sent.errorCode).toBe(STINT_ERROR__NOT_EXPIRED);
+    });
   });
 ```
 
-`fixture.open` gives each session a random seed, so the two sessions of the third test are distinct. `Wallet` is
-already imported from `./fixture.js`.
+`fixture.open` gives each session a random seed, so the two sessions of the third test are distinct. `Wallet`,
+`CloseKind` and `STINT_ERROR__NOT_EXPIRED` are already imported. A `WaiveMinimum` case is not added here: the program
+refuses that kind from every closer today, and the change that builds it tests it by each signer.
 
 - [ ] **Step 2: Build the current program and watch the tests fail**
 
 Run: `anchor build && pnpm --filter @lxfoundry/stint-program-client test close`
 Expected: FAIL. The first two tests fail with `Unauthorized`, since the program still refuses the refund owner. The
-other two pass.
+other three pass.
 
 - [ ] **Step 3: Accept the refund owner**
 
@@ -276,26 +286,51 @@ In `programs/stint/src/instructions/close.rs`, replace lines 61-66:
     }
 ```
 
-- [ ] **Step 4: Check the change with `program_autofixer`**
+- [ ] **Step 4: Say who may close, in the spec and in scenario 16's comment**
+
+In `docs/specs/stint-system.md`:
+- **§2.1, row "Closer":** "The key that signs a `close`: the authority, the receiver authorizer, the refund owner, or,
+  after `paid_until`, any key".
+- **§4.3, the close table, row `Standard`, column "Who may sign as `closer`":** "Before `paid_until`: `authority`,
+  `receiver_authorizer` or `refund_owner`. From `paid_until` on: anyone".
+- **§4.6, the bullet "`refund_owner` is supplied by the client":** after its last sentence, add:
+  - "Before `paid_until`, `refund_owner` may close the session too (section 4.3). The receiver is paid what any
+    `Standard` close pays, and the remainder goes to `refund_owner`. With an allowance, that lets the owner stop its
+    agent's session.
+  - The program does not check `refund_owner` against the funding source. A session opened directly on-chain can
+    therefore name any wallet, which may then close it early. Only the opener is affected, since it chose that wallet."
+
+In `conformance/src/scenarios/16-close-after-paid-until.ts`, line 59, the comment becomes:
+`// Before paid_until only the authority, the receiver authorizer and the refund owner may close (spec §4.3): not this stranger.`
+
+- [ ] **Step 5: Check the change with `program_autofixer`**
 
 Run the Solana docs MCP's `program_autofixer` on `programs/stint/src/instructions/close.rs` (framework: Anchor).
 Expected: no critical or high finding about this change. Record any medium or low finding in the PR's description
 rather than acting on it here.
 
-- [ ] **Step 5: Build, and run the program's tests**
+- [ ] **Step 6: Build, and run the commit level**
 
-Run: `anchor build && cargo test -p stint && pnpm --filter @lxfoundry/stint-program-client test`
-Expected: PASS, the four new tests included.
+Run:
 
-- [ ] **Step 6: Check that the generated clients do not change**
+```bash
+anchor build && cargo test -p stint
+pnpm typecheck && pnpm test
+pnpm e2e:local --only=1,2,7,15,16,35
+```
+
+Expected: PASS, the five new program tests included. Every scenario that closes a session in the shared group still
+passes on the new program; scenario 16 still sees `Unauthorized` for its stranger.
+
+- [ ] **Step 7: Check that the generated clients do not change**
 
 Run: `pnpm generate:client && git status --porcelain packages/program-client/src/generated`
 Expected: no output. Only the handler changed, and the IDL does not describe it.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
-git add programs/stint/src/instructions/close.rs packages/program-client/test/program/close.test.ts
+git add programs/stint/src/instructions/close.rs packages/program-client/test/program/close.test.ts docs/specs/stint-system.md conformance/src/scenarios/16-close-after-paid-until.ts
 git commit -m "Accept the refund owner as a closer of a Standard close before paid_until"
 ```
 
@@ -314,8 +349,9 @@ git commit -m "Accept the refund owner as a closer of a Standard close before pa
   - `sendInstructions(rpc: Rpc<SolanaRpcApi>, payer: TransactionSigner, instructions: readonly Instruction[]): Promise<string>`
   - `findOwnerSessions(rpc: Rpc<SolanaRpcApi>, options: { readonly owner: Address; readonly agent: Address }): Promise<Address[]>`
   - `ownerCloseInstruction(rpc: Rpc<SolanaRpcApi>, options: { readonly owner: TransactionSigner; readonly session: Address; readonly agent?: Address }): Promise<Instruction>`
-  - `class OwnerCloseError extends Error`
-  - `SESSION_AUTHORITY_OFFSET = 10n`, `SESSION_REFUND_OWNER_OFFSET = 146n`
+  - `class OwnerCloseError extends Error`, with `reason: "closed" | "not-owner" | "other-agent"`
+  - `SESSION_AUTHORITY_OFFSET = 10n`, `SESSION_REFUND_OWNER_OFFSET = 146n`, exported from the module only, not from the
+    package's index
   - test helper `sessionAccount(fields: { readonly authority: Address; readonly refundOwner: Address }): Promise<{ owner: Address; data: Uint8Array; receiver: Address; rentPayer: Address }>`
 
 - [ ] **Step 1: Move the send helper**
@@ -369,11 +405,12 @@ export async function sendInstructions(rpc: Rpc<SolanaRpcApi>, payer: Transactio
 In `packages/client/src/cli.ts`:
 - delete the function `send` and the `@solana/kit` import (nothing else in the file uses it);
 - add `import { sendInstructions } from "./send.js";`;
-- change the `send` dependency to `send: (payer, instructions) => sendInstructions(rpc, payer, instructions),`;
-- change the usage line to `"Usage: stint allowance grant | revoke | status | close …"`.
+- change the `send` dependency to `send: (payer, instructions) => sendInstructions(rpc, payer, instructions),`.
+
+The usage line does not change here: `close` arrives in Task 4.
 
 Run: `pnpm --filter @lxfoundry/stint-client typecheck && pnpm --filter @lxfoundry/stint-client test`
-Expected: PASS. Nothing has changed in behaviour.
+Expected: PASS. Nothing has changed in behaviour. (The commit level runs at the end of the task.)
 
 - [ ] **Step 2: Let the fake node list program accounts**
 
@@ -472,7 +509,7 @@ Create `packages/client/test/owner-close.test.ts`:
 ```ts
 import { generateKeyPairSigner, getAddressEncoder, type Address } from "@solana/kit";
 import { describe, expect, it } from "vitest";
-import { CloseKind, parseCloseInstruction } from "@lxfoundry/stint-program-client";
+import { CloseKind, STINT_PROGRAM_ADDRESS, parseCloseInstruction } from "@lxfoundry/stint-program-client";
 import { USDC_DEVNET, associatedTokenAddress } from "@lxfoundry/stint-x402";
 import {
   OwnerCloseError,
@@ -520,10 +557,20 @@ describe("the refund owner's close (spec §4.3, §10.1)", () => {
     await expect(ownerCloseInstruction(rpc, { owner, session, agent: await newAddress() })).rejects.toThrow(/belongs to/);
   });
 
-  it("refuses an address that holds no session of the program", async () => {
+  it("refuses an address that holds no session of the program, as already closed", async () => {
     const owner = await generateKeyPairSigner();
     const rpc = accountsRpc(new Map());
-    await expect(ownerCloseInstruction(rpc, { owner, session: await newAddress() })).rejects.toThrow(/no open session at/);
+    await expect(ownerCloseInstruction(rpc, { owner, session: await newAddress() })).rejects.toMatchObject({
+      reason: "closed",
+      message: expect.stringMatching(/no open session at/),
+    });
+  });
+
+  it("refuses an account of the program that is not a session, without decoding it", async () => {
+    const owner = await generateKeyPairSigner();
+    const other = await newAddress();
+    const rpc = accountsRpc(new Map([[other, { owner: STINT_PROGRAM_ADDRESS, data: new Uint8Array(16) }]]));
+    await expect(ownerCloseInstruction(rpc, { owner, session: other })).rejects.toMatchObject({ reason: "closed" });
   });
 
   it("lists the open sessions of the agent that the owner funds, and no other", async () => {
@@ -555,7 +602,7 @@ describe("the refund owner's close (spec §4.3, §10.1)", () => {
 - [ ] **Step 4: Run them and watch them fail**
 
 Run: `pnpm --filter @lxfoundry/stint-client test owner-close`
-Expected: FAIL, "Cannot find module '../src/owner-close.js'".
+Expected: FAIL: the module `../src/owner-close.js` cannot be found or loaded.
 
 - [ ] **Step 5: Implement the module**
 
@@ -568,6 +615,7 @@ import {
   type Address,
   type Base58EncodedBytes,
   type Instruction,
+  type ReadonlyUint8Array,
   type Rpc,
   type SolanaRpcApi,
   type TransactionSigner,
@@ -591,9 +639,24 @@ import { associatedTokenAddress } from "@lxfoundry/stint-x402";
 export const SESSION_AUTHORITY_OFFSET = 10n;
 export const SESSION_REFUND_OWNER_OFFSET = 146n;
 
-/** A session that the refund owner cannot close this way, said before anything is signed. */
+/**
+ * A session that the refund owner cannot close this way, said before anything is signed. `closed`: no session of the
+ * program at the address, which is what a close that came first leaves; `not-owner`: the owner does not fund it;
+ * `other-agent`: another key opened it.
+ */
 export class OwnerCloseError extends Error {
   override name = "OwnerCloseError";
+  constructor(
+    message: string,
+    readonly reason: "closed" | "not-owner" | "other-agent",
+  ) {
+    super(message);
+  }
+}
+
+/** Whether `data` is a session account's: its size and its discriminator. */
+function isSessionData(data: ReadonlyUint8Array): boolean {
+  return data.length === getSessionSize() && SESSION_DISCRIMINATOR.every((byte, index) => data[index] === byte);
 }
 
 /**
@@ -633,14 +696,17 @@ export async function ownerCloseInstruction(
 ): Promise<Instruction> {
   const { owner, session, agent } = options;
   const account = await fetchEncodedAccount(rpc, session, { commitment: "confirmed" });
-  // Anyone can send lamports to a closed session's address (S12): only an account of the program is a session.
-  if (!account.exists || account.programAddress !== STINT_PROGRAM_ADDRESS) throw new OwnerCloseError(`no open session at ${session}`);
+  // Anyone can send lamports to a closed session's address (S12): only an account of the program holding a session's
+  // bytes is a session.
+  if (!account.exists || account.programAddress !== STINT_PROGRAM_ADDRESS || !isSessionData(account.data)) {
+    throw new OwnerCloseError(`no open session at ${session}`, "closed");
+  }
   const stored = decodeSession(account).data;
   if (stored.refundOwner !== owner.address) {
-    throw new OwnerCloseError(`session ${session} refunds ${stored.refundOwner}, not ${owner.address}: only its refund owner may close it`);
+    throw new OwnerCloseError(`session ${session} refunds ${stored.refundOwner}, not ${owner.address}: only its refund owner may close it`, "not-owner");
   }
   if (agent !== undefined && stored.authority !== agent) {
-    throw new OwnerCloseError(`session ${session} belongs to ${stored.authority}, not to the agent ${agent}`);
+    throw new OwnerCloseError(`session ${session} belongs to ${stored.authority}, not to the agent ${agent}`, "other-agent");
   }
   return getCloseInstruction({
     closer: owner,
@@ -658,21 +724,23 @@ export async function ownerCloseInstruction(
 In `packages/client/src/index.ts`, add:
 
 ```ts
-export {
-  OwnerCloseError,
-  SESSION_AUTHORITY_OFFSET,
-  SESSION_REFUND_OWNER_OFFSET,
-  findOwnerSessions,
-  ownerCloseInstruction,
-} from "./owner-close.js";
+export { OwnerCloseError, findOwnerSessions, ownerCloseInstruction } from "./owner-close.js";
 export { sendInstructions } from "./send.js";
 ```
 
+The two offsets stay exports of the module, for its tests: they describe the program's layout, not the client's API.
+
 - [ ] **Step 6: Run the tests and watch them pass**
 
-Run: `pnpm --filter @lxfoundry/stint-client typecheck && pnpm --filter @lxfoundry/stint-client test`
-Expected: PASS, the six new tests included, and every existing client test still passing (the fake node's change
-included).
+Run:
+
+```bash
+pnpm typecheck && pnpm test
+pnpm e2e:local --only=12
+```
+
+Expected: PASS, the seven new tests included, and every existing test still passing, the fake node's change included.
+Scenario 12 covers the allowance path of the client, whose index and CLI changed.
 
 - [ ] **Step 7: Commit**
 
@@ -686,7 +754,7 @@ git commit -m "Add the refund owner's close and the lookup of an agent's session
 ### Task 4: `stint allowance close`
 
 **Files:**
-- Modify: `packages/client/src/allowance-command.ts`
+- Modify: `packages/client/src/allowance-command.ts`, `packages/client/src/cli.ts` (its usage line)
 - Test: `packages/client/test/allowance-command.test.ts`
 
 **Interfaces:**
@@ -700,7 +768,11 @@ git commit -m "Add the refund owner's close and the lookup of an agent's session
 - Each close is its own transaction, whose fee the owner pays, and prints `closed: session <address>`, then
   `transaction <signature>`.
 - With no session to close, it prints `no open session of agent <address> refunds this owner` and exits 0.
+- A session that is gone by the time the owner's close is built prints `already closed: session <address>` and is not a
+  failure: the gate's close, the sweeper's or the agent's came first.
 - A close that fails prints why and does not stop the others. The command then exits 1.
+- A node that refuses to list the program's accounts gets a hint: give `--session`, or a node that lists them. Exit 1.
+- After a close, it reminds the owner that closing does not stop the agent from opening new sessions: revoking does.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -742,6 +814,7 @@ Then add, inside `describe("stint allowance (spec §10.1)", …)`:
         expect(closerOf(instructions)).toBe(owner.address);
       }
       expect(h.printed.filter((line) => line.startsWith("closed: session "))).toHaveLength(2);
+      expect(h.printed.join("\n")).toMatch(/revoke/);
     });
 
     it("closes only the session named by --session", async () => {
@@ -781,6 +854,35 @@ Then add, inside `describe("stint allowance (spec §10.1)", …)`:
       expect(h.sent).toHaveLength(0);
     });
 
+    it("reports a session that is already gone as closed, not as a failure", async () => {
+      const owner = await ownerFile();
+      const agent = (await generateKeyPairSigner()).address;
+      const gone = (await generateKeyPairSigner()).address;
+      const h = harness();
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", gone], h.deps(owner.json));
+      expect(code).toBe(0);
+      expect(h.sent).toHaveLength(0);
+      expect(h.printed).toContain(`already closed: session ${gone}`);
+    });
+
+    it("says what to do when the node will not list the program's accounts", async () => {
+      const owner = await ownerFile();
+      const agent = (await generateKeyPairSigner()).address;
+      const h = harness();
+      const refusing = {
+        ...accountsRpc(new Map()),
+        getProgramAccounts: () => ({
+          send: async () => {
+            throw new Error("HTTP error (400): Bad Request");
+          },
+        }),
+      } as unknown as Rpc<SolanaRpcApi>;
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent], { ...h.deps(owner.json), rpc: refusing });
+      expect(code).toBe(1);
+      expect(h.sent).toHaveLength(0);
+      expect(h.printed.join("\n")).toMatch(/give --session, or a node that lists them/);
+    });
+
     it("goes on after a close that fails, and exits 1", async () => {
       const { owner, agent, h } = await setUp();
       let calls = 0;
@@ -810,6 +912,7 @@ Expected: FAIL. `close` is not an action yet, so the command prints its usage an
 In `packages/client/src/allowance-command.ts`:
 
 1. Imports: add `import { OwnerCloseError, findOwnerSessions, ownerCloseInstruction } from "./owner-close.js";`.
+   In `packages/client/src/cli.ts`, the usage line becomes `"Usage: stint allowance grant | revoke | status | close …"`.
 2. `USAGE`: after the `status` line, add
    `"stint allowance close  --keypair <owner keypair file> --agent <address> [--session <address>]",`.
 3. Doc comment of `runAllowanceCommand`: `` `stint allowance grant | revoke | status | close` (spec §10.1) ``.
@@ -838,36 +941,61 @@ In `packages/client/src/allowance-command.ts`:
  * pays. A close that fails is reported, and the others still go: the exit code is then 1.
  */
 async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Address, session: Address | undefined): Promise<number> {
-  const sessions = session !== undefined ? [session] : await findOwnerSessions(deps.rpc, { owner: owner.address, agent });
+  let sessions: Address[];
+  if (session !== undefined) {
+    sessions = [session];
+  } else {
+    try {
+      sessions = await findOwnerSessions(deps.rpc, { owner: owner.address, agent });
+    } catch (error) {
+      for (const line of describeFailure(error)) deps.print(redactUrls(line));
+      deps.print("The node did not list the program's accounts, which some providers' free tiers refuse: give --session, or a node that lists them");
+      return 1;
+    }
+  }
   if (sessions.length === 0) {
     deps.print(`no open session of agent ${agent} refunds this owner`);
     return 0;
   }
+  let closed = 0;
   let failed = 0;
   for (const target of sessions) {
     try {
       const instruction = await ownerCloseInstruction(deps.rpc, { owner, session: target, agent });
       const signature = await deps.send(owner, [instruction]);
+      closed += 1;
       deps.print(`closed: session ${target}`);
       deps.print(`transaction ${signature}`);
     } catch (error) {
+      // Another close came first (the gate's, the sweeper's or the agent's): nothing is left to do.
+      if (error instanceof OwnerCloseError && error.reason === "closed") {
+        deps.print(`already closed: session ${target}`);
+        continue;
+      }
       failed += 1;
       // A refusal of our own says what it is; anything else is described as the other actions describe theirs.
       const lines = error instanceof OwnerCloseError ? [error.message] : [`session ${target}:`, ...describeFailure(error)];
       for (const line of lines) deps.print(redactUrls(line));
     }
   }
+  if (closed > 0) deps.print("Closing does not stop the agent from opening new sessions: `stint allowance revoke` does");
   return failed === 0 ? 0 : 1;
 }
 ```
 
-The `catch` at the end of `runAllowanceCommand` still reports a failure of `findOwnerSessions`, for example a node that
-refuses to list the program's accounts, with exit code 1.
+`close` accepts the command's other options (`--nonce`, `--owner`, `--close-authority`) and ignores them, as the other
+actions ignore the options they do not use.
 
 - [ ] **Step 4: Run the tests and watch them pass**
 
-Run: `pnpm --filter @lxfoundry/stint-client typecheck && pnpm --filter @lxfoundry/stint-client test`
-Expected: PASS, the existing tests of the command included.
+Run:
+
+```bash
+pnpm typecheck && pnpm test
+pnpm e2e:local --only=12
+```
+
+Expected: PASS, the eight new tests and the existing tests of the command included.
 
 - [ ] **Step 5: Commit**
 
@@ -883,19 +1011,12 @@ git commit -m "Add stint allowance close: the owner ends its agent's sessions"
 **Files:**
 - Modify: `docs/specs/stint-system.md`, `README.md`, `docs/plans/README.md`
 
+The spec's sections on who may close (2.1, 4.3, 4.6) changed with the program, in Task 2. This task describes the client
+and the command.
+
 - [ ] **Step 1: Amend the spec**
 
 In `docs/specs/stint-system.md`:
-- **§2.1, row "Closer":** "The key that signs a `close`: the authority, the receiver authorizer, the refund owner, or,
-  after `paid_until`, any key".
-- **§4.3, the close table, row `Standard`, column "Who may sign":** "Before `paid_until`: `authority`,
-  `receiver_authorizer` or `refund_owner`. From `paid_until` on: anyone".
-- **§4.6, the bullet "`refund_owner` is supplied by the client":** after its last sentence, add:
-  - "Before `paid_until`, `refund_owner` may close the session too (section 4.3), for the charge the authority's
-    close would make. With an allowance, that lets the owner stop its agent's session.
-  - The program does not check `refund_owner` against the funding source. A session opened directly on-chain can
-    therefore name any wallet, which may then close it early. Only the opener is affected, since it chose that wallet,
-    and the remainder goes to that same wallet."
 - **§9.4:** after the paragraph on `allowance`, add: "`findOwnerSessions(rpc, { owner, agent })` and
   `ownerCloseInstruction(rpc, { owner, session, agent? })` let an allowance's owner list its agent's sessions and close
   one (section 10.1); `sendInstructions(rpc, payer, instructions)` sends a transaction whose fee `payer` pays."
@@ -903,41 +1024,39 @@ In `docs/specs/stint-system.md`:
   - In the command block, add after `status`:
     `stint allowance close  --keypair <owner keypair file> --agent <address> [--session <address>]`
   - After the paragraph on `revoke`, add a paragraph on `close`, saying that it:
-    - ends the agent's sessions that the owner funds: the one `--session` names, or every open session whose authority
-      is the agent and whose `refund_owner` is the owner;
+    - ends the agent's sessions that the owner funds: the one `--session` names, or every session whose authority is
+      the agent and whose `refund_owner` is the owner, still open when it lists them;
     - sends each as a `Standard` close, signed by the owner as closer, in its own transaction whose fee the owner pays;
     - pays the seller `max(min_seconds, elapsed)` and returns the remainder to the owner, and the gate drops the
-      session's connections (`4410`);
+      session's connections (`4410` before `paid_until`, `4402` from it on);
+    - reports a session that another close ended first as already closed, not as a failure;
     - needs a listing of the program's accounts without `--session`, which a provider's free tier may refuse;
       `--session` needs none.
 - **§10.3, bullet "Revoking":** "Revoking stops new sessions and top-ups. Running sessions continue until they close;
-  the owner can close them itself (`stint allowance close`)."
+  the owner can close them itself (`stint allowance close`). To stop an agent, revoke first, then close: a session the
+  agent opens after the close and before the revoke would keep running."
 
 Keep every other sentence as it is. Cite nothing outside this repository.
 
 - [ ] **Step 2: The README**
 
 In `README.md`:
+- In "Working today", the end of the sentence on allowances becomes: "…which `pnpm stint allowance` grants, checks and
+  revokes, and with which the owner can close its agent's sessions."
 - In the commands block, replace `pnpm stint allowance grant|status|revoke` with
   `pnpm stint allowance grant|status|revoke|close`.
 - In "Allowance funding", the sentence "The owner grants, checks and revokes with `pnpm stint allowance`" becomes "The
-  owner grants, checks, revokes, and closes its agent's sessions with `pnpm stint allowance`". Add, after the `revoke`
-  example:
+  owner grants, checks and revokes, and closes its agent's sessions, with `pnpm stint allowance`". Add, after the
+  `revoke` example:
 
 ```bash
     pnpm stint allowance close --keypair "$HOME/.config/stint/owner.json" --agent <agent address>
 ```
 
-- After the examples, add: "`close` ends the agent's open sessions that the owner funds, before their paid time runs
-  out. Add `--session <address>` to close only that one. The seller is paid for the time used, at least the minimum,
-  and the rest returns to the owner. Revoking stops new sessions; closing stops running ones."
-- In "Before a production release", replace the `#43` row with these three rows:
-
-```markdown
-| Production | The gate as a proxy: a Docker image with assertions, a JWKS and signed webhooks | — | [#52](https://github.com/lxfoundry/stint/issues/52) |
-| Production | The facilitator's Docker Compose stack, with Kora and a configuration template | — | [#53](https://github.com/lxfoundry/stint/issues/53) |
-| Production | Publish the packages to a registry | — | [#54](https://github.com/lxfoundry/stint/issues/54) |
-```
+- After the paragraph on `status`, add: "`close` ends the agent's open sessions that the owner funds, before their
+  paid time runs out; `--session <address>` closes only that one. The seller is paid for the time used, at least the
+  minimum, and the rest returns to the owner. To stop an agent, revoke first, then close: revoking stops new sessions
+  and top-ups, and closing ends the running ones."
 
 In `docs/plans/README.md`:
 - The sentence "All 35 scenarios exist from stage 0 as `pending`, …" becomes "The 35 scenarios of the first
@@ -945,19 +1064,38 @@ In `docs/plans/README.md`:
 - After the paragraph on `claude-demo-allowance.md`, add: "[owner-close.md](owner-close.md) is not a stage either: it
   lets a session's refund owner close it before `paid_until`, in the program, the session client and the owner's
   command, and adds scenario 36."
-- In "How the program grows", add the row `| owner close | `close` (`Standard`): the refund owner as closer before `paid_until` |`.
+- In "How the program grows", add this row at the end of the table:
+
+```markdown
+| [owner-close.md](owner-close.md) | `close` (`Standard`): the refund owner as a closer before `paid_until` |
+```
 
 - [ ] **Step 3: Check**
 
-Run: `pnpm typecheck`
-Expected: PASS. No code changed in this task. Read the diff once: every changed sentence describes what the system
-does.
+Run: `pnpm typecheck && pnpm test`
+Expected: PASS. Read the diff once: every changed sentence describes what the system does.
 
 - [ ] **Step 4: Commit**
 
 ```bash
 git add docs README.md
-git commit -m "Document the refund owner's close: the program, the client and stint allowance close"
+git commit -m "Document the refund owner's close in the client and stint allowance close"
+```
+
+- [ ] **Step 5: Point the README's roadmap at the issues that replace #43**
+
+This is outside the owner close, so it is a commit of its own. In `README.md`, "Before a production release", replace
+the `#43` row with:
+
+```markdown
+| Production | The gate as a proxy: a Docker image with assertions, a JWKS and signed webhooks | — | [#52](https://github.com/lxfoundry/stint/issues/52) |
+| Production | The facilitator's Docker Compose stack, with Kora and a configuration template | — | [#53](https://github.com/lxfoundry/stint/issues/53) |
+| Production | Publish the packages to a registry | — | [#54](https://github.com/lxfoundry/stint/issues/54) |
+```
+
+```bash
+git add README.md
+git commit -m "List the issues that replace #43 in the README's roadmap"
 ```
 
 ---
@@ -966,7 +1104,8 @@ git commit -m "Document the refund owner's close: the program, the client and st
 
 **Files:**
 - Create: `conformance/src/scenarios/36-owner-close.ts`
-- Modify: `conformance/src/catalogue.ts`, `conformance/test/catalogue.test.ts`
+- Modify: `conformance/src/catalogue.ts`, `conformance/test/catalogue.test.ts`, `conformance/src/types.ts:141` and
+  `e2e/src/fixtures/allowance.ts:9` (comments on the owner's SOL)
 
 **Interfaces:**
 - Consumes: `ownerCloseInstruction`, `sendInstructions` (Task 3); `readOpenedSession`, `expectRefunded`
@@ -1068,6 +1207,11 @@ Run: `pnpm e2e:local --only=36`
 Expected: PASS. If the gate does not drop the connection, or the amounts differ, find out why before going on: do not
 commit a required scenario that fails.
 
+The owner now pays a close fee too. `GRANT_LAMPORTS` (5,000,000) still covers it: the grant takes about 3,993,080, and
+what is left stays above the rent-exempt minimum after a close fee and the revoke's. Say so in the two comments:
+- `e2e/src/fixtures/allowance.ts:9`: `/** What an owner needs in SOL: 3,993,080 lamports were measured for its grant (two accounts' rent and the fee), then the fees of a close (scenario 36) and of its revoke. */`
+- `conformance/src/types.ts:141`: `/** The owner: its USDC account funds the sessions and receives their refunds. It holds, in SOL, what its grant costs and the fees of a close and a revoke. */`
+
 - [ ] **Step 3: Run the commit level**
 
 Run:
@@ -1083,7 +1227,7 @@ Expected: PASS. Scenario 36 is required and passes; 7, 12 and 16, which touch cl
 - [ ] **Step 4: Commit**
 
 ```bash
-git add conformance
+git add conformance e2e/src/fixtures/allowance.ts
 git commit -m "Make scenario 36 required: the allowance owner closes the agent's session"
 ```
 
@@ -1092,7 +1236,7 @@ git commit -m "Make scenario 36 required: the allowance owner closes the agent's
 ### Task 7: The branch level, and devnet
 
 **Files:**
-- Modify: `README.md` (the devnet line)
+- Modify: `README.md` (the deployed program's size and hash, and the devnet line)
 
 - [ ] **Step 1: The branch level**
 
@@ -1113,6 +1257,11 @@ every run passes.
 The change only widens who may sign a `Standard` close before `paid_until`. The account layout, the IDL and every
 other path are unchanged, so deployed clients and sellers keep working through the upgrade without a change.
 
+Upgrade from the commit that will be merged: after the branch has been reviewed as a whole, and after any change that
+review brings to `programs/`. A later change to the program means building, upgrading and verifying again. No devnet
+run may be in progress, from this checkout or any other: the program cannot be invoked for the rest of the slot in
+which the upgrade lands.
+
 ```bash
 anchor build --verifiable
 scripts/deploy-devnet.sh --payer <payer keypair> --upgrade-authority <upgrade authority keypair> --program target/verifiable/stint.so --dry-run
@@ -1121,7 +1270,7 @@ scripts/verify-deployment.sh target/verifiable/stint.so
 ```
 
 Expected: the dry run prints the upgrade it would send; the upgrade confirms; the verification exits 0, the deployed
-bytes equal the verifiable build's.
+bytes equal the verifiable build's. Note the size and the sha256 it prints.
 
 - [ ] **Step 3: Devnet runs (the operator, with the devnet seed)**
 
@@ -1138,18 +1287,27 @@ export STINT_RPC_URL=https://api.devnet.solana.com
 pnpm stint allowance close --keypair "$HOME/owner.json" --agent <the agent address>
 ```
 
-Expected: one `closed: session …` line and its transaction per open session; a second run prints
-`no open session of agent … refunds this owner`.
+Expected: one `closed: session …` line and its transaction per open session, then the reminder to revoke. Wait a few
+seconds, then run it again: it prints `no open session of agent … refunds this owner`. (A node that lags may still list
+a session just closed; the command then prints `already closed: session …` for it.) Then revoke the throwaway grant:
+
+```bash
+pnpm stint allowance revoke --keypair "$HOME/owner.json" --agent <the agent address> --close-authority
+```
 
 - [ ] **Step 4: Record the devnet runs**
 
-In `README.md`, the line "Scenarios 1, 2, … 34 and 35 pass on devnet." becomes "Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9,
-12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 25, 26, 32, 34, 35 and 36 pass on devnet." Put the two reports' counts and
-the upgrade's transaction in the PR's description.
+In `README.md`:
+- In the paragraph on the devnet program, replace "197,624 bytes, sha256 `0412176d…`" with the size and the sha256
+  that `scripts/verify-deployment.sh` printed in Step 2.
+- The line "Scenarios 1, 2, … 34 and 35 pass on devnet." becomes "Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15,
+  16, 17, 18, 19, 20, 22, 24, 25, 26, 32, 34, 35 and 36 pass on devnet."
+
+Put the two reports' counts and the upgrade's transaction in the PR's description.
 
 ```bash
 git add README.md
-git commit -m "Record the devnet runs with scenario 36"
+git commit -m "Record the upgraded devnet program and the devnet runs with scenario 36"
 ```
 
 ## Done when
@@ -1158,7 +1316,8 @@ git commit -m "Record the devnet runs with scenario 36"
       other key with `Unauthorized`; the LiteSVM tests cover both.
 - [ ] `stint allowance close` and the client's `ownerCloseInstruction` and `findOwnerSessions` exist, with unit tests.
 - [ ] Scenario 36 is `required` and passes on `local`, five runs in a row, with every earlier required scenario.
-- [ ] The program is upgraded on devnet, the deployed bytes verified against the verifiable build, and `pnpm
-      e2e:devnet` passes twice with scenario 36.
-- [ ] The spec (sections 2.1, 4.3, 4.6, 9.4, 10.1, 10.3, 12.2, 12.7) and the README describe what was built.
+- [ ] The program is upgraded on devnet from the reviewed commit, the deployed bytes verified against the verifiable
+      build and recorded in the README, and `pnpm e2e:devnet` passes twice with scenario 36.
+- [ ] The spec (sections 2.1, 4.3, 4.6, 9.4, 10.1, 10.3, 12.2, 12.7) and the README describe what was built, including
+      that an owner who wants to stop an agent revokes first, then closes.
 - [ ] `pnpm typecheck`, `pnpm test` and CI are green on the branch; the PR is reviewed and merged, closing #51.
