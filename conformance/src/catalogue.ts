@@ -25,7 +25,7 @@ import { topUpWhileClosingAtExpiry } from "./scenarios/34-top-up-while-closing.j
 import { adoptedSession } from "./scenarios/35-adopted-session.js";
 import type { Capability, IsolationGroup, Scenario } from "./types.js";
 
-/** The scenarios of spec section 12.7. Each is pending until a stage builds it. */
+/** The scenarios of spec section 12.7. Each is pending until a change builds it. */
 function pending(
   id: number,
   title: string,
@@ -82,4 +82,5 @@ export const catalogue: readonly Scenario[] = [
   pending(33, "A settlement reply lost after the transaction lands", ["stack"], "ownStack"),
   required(34, "A top-up lands while the gate is closing at expiry", topUpWhileClosingAtExpiry, ["stack"], "ownStack"),
   required(35, "A session opened on-chain with the gate's terms is adopted", adoptedSession),
+  pending(36, "The allowance owner closes the agent's session", ["allowance"]),
 ];

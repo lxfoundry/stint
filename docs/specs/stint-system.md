@@ -1514,7 +1514,7 @@ run is repeatable.
 - **Allowance:** the facilitator accepts an allowance pull as the funding instruction (section
   10), an optional mode. The `local` and `devnet` targets have it: the harness grants an allowance from a new owner
   to a new agent key, and revokes it after. On `external`, `stint-conformance` assumes it only when given `--allowance`;
-  scenario 12 also needs the harness to grant an allowance (`ScenarioContext.allowance`), with an owner key it can fund.
+  scenarios 12 and 36 also need the harness to grant an allowance (`ScenarioContext.allowance`), with an owner key it can fund.
 
 A scenario states the capabilities it needs (section 12.7). On a target that lacks one, it is
 reported as not applicable, not as failed.
@@ -1749,6 +1749,7 @@ section 12.2.
 | 33 | The reply to an open's settlement is lost after the transaction lands: a proxy run by the harness, between the stack and the network, forwards the transaction and drops the reply | Stack | Exactly one session on-chain, charged once; the client ends up with that session, from a retried settlement (section 5.5) or by polling after `settlement_pending` (section 9.3) |
 | 34 | A top-up lands while the gate is closing at expiry: the gate's session clock runs 5 s ahead, so its `AtExpiry` close fails with `NotExpired`, and the authority tops up on-chain meanwhile | Stack | The gate resumes forwarding and resets its end timer; the session continues to the new `paidUntil`, and the top-up counts |
 | 35 | A session opened directly on-chain with the gate's terms, mint and receiver authorizer, and a harness key as rent payer, then a connect (the valid counterpart of scenario 20) | — | The connection is accepted and the gate adopts the session; the buyer's close through the gate settles it, refunded as in scenario 1, with the rent returned to the harness's rent payer |
+| 36 | The allowance owner closes the agent's session: a session funded by an allowance, with a connection open, closed by the allowance's owner before `paid_until` | Allowance | The close is a `Standard` close signed by the owner: the receiver is paid `max(min_seconds, elapsed)`, and the owner is refunded the rest. The connection is dropped (`4410`) within 5 s |
 
 ## 13. Not built
 
