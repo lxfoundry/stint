@@ -685,6 +685,11 @@ export function createStintClient(options: ClientOptions): StintClient {
           undo();
           throw new StintError(`The gate refused the top-up: ${describeBody(answer.body)}${refusalHint(answer.body)}`, answer.status, answer.body);
         }
+        // A session in outage is refused before the payment settles: nothing was spent.
+        if (answer.status === 503 && (answer.body as { error?: unknown } | undefined)?.error === "resource_unavailable") {
+          undo();
+          throw new StintError(`The resource is unavailable: the gate refused the top-up before it settled: ${describeBody(answer.body)}`, 503, answer.body);
+        }
         if (answer.status !== 200) {
           throw new StintError(`The top-up is not confirmed (HTTP ${answer.status}); the payment may still land`, answer.status, answer.body);
         }

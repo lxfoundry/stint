@@ -271,6 +271,7 @@ describe("session tools (spec §9.5)", () => {
   const ENDED: [number, string][] = [
     [4402, "The session has ended: the paid time ran out (4402)"],
     [4410, "The session was closed (4410)"],
+    [4503, "The resource is unavailable: the session was closed without the minimum charge (4503)"],
   ];
 
   /** Opens a session and connects it. `dropWith` closes the connection from the gate's side, as the gate does when it ends a session. */

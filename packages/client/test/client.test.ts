@@ -168,6 +168,30 @@ describe("session client (spec §9.3, §9.4)", () => {
     expect(client.remainingBudget()).toBe(10_000n);
   });
 
+  it("releases the reservation and says the resource is unavailable when the gate refuses a top-up with 503 resource_unavailable", async () => {
+    const client = createStintClient({ signer: buyer, policy });
+    const session = await client.open(gate.url, { seconds: 30 });
+    const before = session.paidUntil;
+    const realFetch = globalThis.fetch;
+    // What the gate answers a top-up payment while the session is in outage: refused before any settlement.
+    vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) =>
+      String(input).includes("/top-up") && init?.method === "POST" && init.headers && "PAYMENT-SIGNATURE" in init.headers
+        ? Promise.resolve(Response.json({ error: "resource_unavailable", session: session.id, closing: true }, { status: 503 }))
+        : realFetch(input, init),
+    );
+    try {
+      const refused = session.topUp({ seconds: 5 });
+      await expect(refused).rejects.toMatchObject({ status: 503, body: { error: "resource_unavailable" } });
+      await expect(refused).rejects.toThrow(/unavailable/);
+      await expect(refused).rejects.not.toThrow(/may still land/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(client.remainingBudget()).toBe(10_000n);
+    expect(session.cost).toBe(30_000n);
+    expect(session.paidUntil).toBe(before);
+  });
+
   describe("when the resource cannot start (spec §7.3, §9.3)", () => {
     it("reports that the session was closed without the minimum, and keeps only what it paid locked", async () => {
       gate.provisionFails = true;

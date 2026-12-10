@@ -133,6 +133,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 const ENDED_BY_GATE: ReadonlyMap<number, string> = new Map([
   [4402, "The session has ended: the paid time ran out (4402)"],
   [4410, "The session was closed (4410)"],
+  [4503, "The resource is unavailable: the session was closed without the minimum charge (4503)"],
 ]);
 
 /** The session tools of spec §9.5, sharing one runtime. */
