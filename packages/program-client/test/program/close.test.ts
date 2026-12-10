@@ -373,7 +373,7 @@ describe("close (WaiveMinimum)", () => {
     });
   });
 
-  it("charges nothing in the second of the open, and skips the receiver's transfer of zero", async () => {
+  it("charges nothing in the second of the open", async () => {
     const { session } = await openAndWait(0n);
     const buyerBefore = fixture.tokenAmount(buyer.token)!;
     const sent = await waive(session);
