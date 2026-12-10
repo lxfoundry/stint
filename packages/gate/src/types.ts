@@ -16,7 +16,17 @@ export interface SessionInfo {
 export type EndReason = "closed" | "expired" | "idle" | "outage" | "admin" | "closedElsewhere";
 
 /** The close codes the gate sends on a connection it drops (spec §7.4). */
-export const CLOSE_CODES = { PAID_TIME_ENDED: 4402, SESSION_CLOSED: 4410 } as const;
+export const CLOSE_CODES = { PAID_TIME_ENDED: 4402, SESSION_CLOSED: 4410, RESOURCE_UNAVAILABLE: 4503 } as const;
+
+/**
+ * What `Gate.reportOutage` did (spec §7.3, §7.5, §7.6):
+ * - `closed`: the session has ended, by the outage close or by a close that was already in flight;
+ * - `closing`: the session is in outage, its connections are dropped, and its close did not confirm: the gate tries it
+ *   again until the session ends;
+ * - `ignored`: `closeOnOutage` is false, and nothing changed;
+ * - `unknown`: this gate does not track the session, the session has ended, or the gate has stopped.
+ */
+export type OutageOutcome = "closed" | "closing" | "ignored" | "unknown";
 
 /** The timers the gate arms (spec §12.4). A test replaces them to fire one on demand. */
 export interface Timers {
@@ -31,6 +41,10 @@ export interface Timers {
  * `socket.send` at send time are dropped, so an adapter that captured `send` earlier is not muted. The buyer's
  * frames are withheld from the socket's `message` listeners while the session is muted, dropped and not queued; the
  * socket's other events, its `close` included, are delivered as usual. Both come back if the session continues.
+ *
+ * A `provision` that throws is a resource outage (spec §7.3): the gate tracks the session all the same and closes it,
+ * waiving the minimum charge, and `teardown` still runs once, with `outage`, so a resource that started halfway can be
+ * cleaned up.
  */
 export interface ResourceAdapter<U = unknown> {
   provision(session: SessionInfo): Promise<U>;
@@ -57,7 +71,11 @@ export interface GateConfig<U = unknown> {
    * open settles, before the buyer has had time to connect, and as soon as its last connection drops. Announced in offers.
    */
   readonly idleCloseSeconds?: number;
-  /** Default true (spec §7.5). Announced in offers. The gate does not act on it: no close follows a failure of the resource. */
+  /**
+   * Default true (spec §7.5). Announced in offers. When true, `Gate.reportOutage` drops the session's connections with
+   * `4503` and closes it, waiving the minimum charge; when false, a reported outage changes nothing. A `provision()` that
+   * fails closes the session waiving the minimum whatever this says: nothing was served.
+   */
   readonly closeOnOutage?: boolean;
   /** Default 60. At most the time an offer's blockhash has left (spec §5.1). */
   readonly maxTimeoutSeconds?: number;

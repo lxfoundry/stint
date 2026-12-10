@@ -1,9 +1,9 @@
 import { once } from "node:events";
-import { CloseKind, STINT_PROGRAM_ADDRESS, parseCloseInstruction } from "@lxfoundry/stint-program-client";
-import { inspectTransaction, readElapsedPayload, type PaymentPayload } from "@lxfoundry/stint-x402";
+import { CloseKind } from "@lxfoundry/stint-program-client";
+import { inspectTransaction, readElapsedPayload } from "@lxfoundry/stint-x402";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { WebSocket } from "ws";
-import { NOW_MS, helpers, startHarness, type FakeTimer, type Harness } from "./harness.js";
+import { NOW_MS, closeKindOf, helpers, startHarness, type FakeTimer, type Harness } from "./harness.js";
 
 /** The harness's `idleCloseSeconds`. */
 const IDLE_MS = 10_000;
@@ -11,13 +11,6 @@ const IDLE_DUE = NOW_MS + IDLE_MS;
 /** What a deposit of 30,000 at 1,000 per second lasts, in the harness's sessions. */
 const PAID_MS = 30_000;
 const END_DUE = NOW_MS + PAID_MS;
-
-/** The `CloseKind` of the `stint.close` in a close payload, read from the transaction's instruction data. */
-function closeKindOf(payload: PaymentPayload): CloseKind {
-  const tx = inspectTransaction(readElapsedPayload(payload)!.transaction)!;
-  const close = tx.instructions.find((instruction) => instruction.programAddress === STINT_PROGRAM_ADDRESS)!;
-  return parseCloseInstruction(close as Parameters<typeof parseCloseInstruction>[0]).data.kind;
-}
 
 /** Closes the buyer's socket and waits until the gate's side of it has closed too. */
 async function drop(client: WebSocket, server: WebSocket): Promise<void> {
