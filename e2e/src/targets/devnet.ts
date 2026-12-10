@@ -201,6 +201,7 @@ export async function startDevnetStack(options: DevnetStackOptions): Promise<Dev
     startGate: (options) => services.startGate(options),
     stopFacilitator: () => services.stopFacilitator(),
     startFacilitator: () => services.startFacilitator(),
+    reportOutage: (session) => services.stream.gate.reportOutage(session),
   };
   const sellerWallet = keys.stack.seller.signer.address;
   const direct = createDirectChain({

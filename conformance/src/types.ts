@@ -33,7 +33,15 @@ export interface GateStartOptions {
    * that much early, while the chain's clock still decides every amount (scenario 34). Default 0.
    */
   readonly sessionClockAheadMs?: number;
+  /**
+   * The resource cannot start: every `provision()` throws, so the gate closes each session it opens, waiving the minimum
+   * charge, and answers the open `503 resource_unavailable` (spec §7.3, scenario 10). Default false.
+   */
+  readonly provisionFails?: boolean;
 }
+
+/** What the gate did with an outage reported to it (spec §7.6): the session ended, is being closed, the gate ignores outages, or it does not track the session. */
+export type OutageReport = "closed" | "closing" | "ignored" | "unknown";
 
 /** What a scenario may do to the services that the target runs (spec §12.2). */
 export interface StackControl {
@@ -50,6 +58,11 @@ export interface StackControl {
   stopFacilitator(): Promise<void>;
   /** Starts the facilitator again on the port it had, with the same keys, so that the `closeUrl` in the gate's offers stays valid. */
   startFacilitator(): Promise<void>;
+  /**
+   * Reports to the gate that is running that its resource has failed for `session` (spec §7.3, §7.6). With the gate's
+   * default `closeOnOutage`, it drops the session's connections with 4503 and closes it, waiving the minimum charge.
+   */
+  reportOutage(session: Address): Promise<OutageReport>;
 }
 
 /** A session opened straight on the program, with no gate and no facilitator: nothing of the stack holds it. */
