@@ -1755,7 +1755,7 @@ section 12.2.
 | 7 | Unilateral on-chain close | — | Connection dropped (`4410`) within 5 s |
 | 8 | Token: expired, wrong `aud`, wrong `purpose`, replayed | — | `401` each time |
 | 9 | Disconnect past the grace period; reconnect within it; never connect | — | Closed and refunded; kept; closed and refunded |
-| 10 | Resource outage | Stack | Closed; only the time served is charged |
+| 10 | Resource outage: an outage reported to the gate while a connection is open; then an open on a gate whose resource cannot start | Stack | The connection is dropped (`4503`) within 5 s. Each session is closed with `WaiveMinimum` by the receiver authorizer: the receiver is paid `rate × elapsed` alone and the buyer refunded the rest. The open is answered `503 resource_unavailable` with the close's `paid`, `refunded` and `transaction` |
 | 11 | Two gate instances, reconnecting elsewhere | Stack | Not closed |
 | 12 | Allowance funding | Allowance | Pulled from the owner; refunded to the owner; refused over the cap |
 | 13 | Payment whose `accepted` differs from the offer by one byte; `x402Version` 1 | — | Refused (`invalid_payment_requirements`; `invalid_x402_version`); no session |
