@@ -20,7 +20,7 @@ export const CLOSE_CODES = { PAID_TIME_ENDED: 4402, SESSION_CLOSED: 4410, RESOUR
 
 /**
  * What `Gate.reportOutage` did (spec §7.3, §7.5, §7.6):
- * - `closed`: the session has ended, by the outage close or by a close that was already in flight;
+ * - `closed`: the session has ended, by the outage close, by a close that was already in flight, or by another party's close;
  * - `closing`: the session is in outage, its connections are dropped, and its close did not confirm: the gate tries it
  *   again until the session ends;
  * - `ignored`: `closeOnOutage` is false, and nothing changed;

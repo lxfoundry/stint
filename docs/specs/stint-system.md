@@ -956,7 +956,7 @@ sessions it opens with itself. The API key and the limits per key bound that.
 
 | Endpoint | Purpose | Responses |
 |---|---|---|
-| `POST /sessions?seconds=N` | Open | `402` (offers); `201 {session, paidUntil, wsUrl}`; `202 {session, transaction}` while the settlement is pending; `503 already_processed` (the payment may have landed: below); `503 resource_unavailable {session, paid, refunded, transaction}` or `{session, closing: true}` (the payment settled, but the resource could not start: below); `400 invalid_duration` |
+| `POST /sessions?seconds=N` | Open | `402` (offers); `201 {session, paidUntil, wsUrl}`; `202 {session, transaction}` while the settlement is pending; `503 already_processed` (the payment may have landed: below); `503 resource_unavailable {session, paid, refunded, transaction}`, `{session, transaction}` (the close is confirmed but its `Closed` event cannot be read) or `{session, closing: true}` (the payment settled, but the resource could not start: below); `400 invalid_duration` |
 | `POST /sessions/:id/top-up?seconds=N` | Top up | `402` (offers for this session; once the end timer has fired, or when the facilitator answers `session_expired`, the reason `session_expired` with offers for a new session); `200 {paidUntil}`; `202 {transaction}` while the settlement is pending; `503 already_processed` (the payment may have landed: below); `400 invalid_duration` (for a request that carries a payment, the duration is checked only against 1…`maxSeconds`, not against the deposit: a payment sent again after it landed is already in the deposit, and is answered from the facilitator's record, and the facilitator refuses a new one that does not fit with `invalid_amount`. A refused payment is answered `400` too, with the deposit's bounds, as the request for offers is, when none of the durations the request names fits the deposit, its `seconds` or else the seller's menu, which leaves nothing to offer); `404` for a session this gate does not track, and after a top-up settled when the session, read once the chain shows its transaction, is gone or holds another session (section 7.3); `503 resource_unavailable` (the resource has failed and the session is closing: section 7.3); `502` after a top-up settled when the node does not show its transaction within the gate's reads (section 7.3) |
 | `POST /sessions/:id/close` | Normal close, with a `close` token | `200 {paid, refunded, transaction}`, or `200 {transaction}` when the close is confirmed but its `Closed` event cannot be read; `202 {transaction}` while the settlement is pending (the client polls the status until `404`, for at most `closeWaitSeconds`: section 9.3); `401`; `404`; `409 refund_account_closed` (the buyer's `refund_to` is closed and the close would pay it) |
 | `GET /sessions/:id` | Status from the chain, public like the chain. Body: `session`, `paidUntil`, `startedAt`, `deposited`, `claimed`, `rate`, `minSeconds`, `maxSeconds`, a fresh `blockhash` with its `lastValidBlockHeight`, and, as estimates at the gate's session clock (section 7.3), `timeLeft`, `earned` (section 4.2), `due` (what a close then charges in total) and `refundable` (`deposited - max(claimed, due)`). `u64` values are decimal strings. The chain's clock decides the amounts (section 4.2). It works for a session the gate does not track yet. It reads the chain on every call and is not authenticated: a deployment rate-limits it like any public route | `200`; `404` for an address that holds no session, or a session with other terms (section 4.6) |
@@ -982,7 +982,7 @@ sessions it opens with itself. The API key and the limits per key bound that.
   but `provision()` failed, so the gate closed the session with `WaiveMinimum` before answering
   (section 7.3). The body names the `session`, and, once the close is confirmed, its `paid`,
   `refunded` and `transaction`, as a close answers. If the close has not confirmed, it holds
-  `closing: true`, and the gate keeps trying. The answer carries `PAYMENT-RESPONSE`. The client
+  `closing: true`, and the gate keeps trying while it runs. The answer carries `PAYMENT-RESPONSE`. The client
   does not poll (section 9.3).
 - Every check on a WebSocket connect runs before the upgrade and fails with an HTTP status. Close
   codes (section 7.4) apply only to connections already open.
@@ -1096,7 +1096,8 @@ Both are on by default and announced in the offer's `extra`:
   With `closeOnOutage` off, a reported outage changes nothing, and the session runs on under its
   other rules. A `provision()` that fails closes the session waiving the minimum either way. The
   charge runs to the close that lands: if the facilitator cannot settle the first try, the time
-  until a later try lands is charged too.
+  until a later try lands is charged too. A gate that is stopped during an outage closes nothing: the
+  session is left to the sweeper, which settles it at its end.
 
 ### 7.6 Resource adapters
 

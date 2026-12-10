@@ -233,6 +233,25 @@ describe("a resource outage (spec §7.3, §7.5)", () => {
     expect(h.calls.teardown).toEqual(["closed"]);
   });
 
+  it("keeps the kind a close was started with when the outage is reported before its transaction is built", async () => {
+    const { session } = await open();
+    // The close has started (`closing` is set) but waits for the latest blockhash, before it builds its transaction.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const latest = h.chain.latestBlockhash.bind(h.chain);
+    h.chain.latestBlockhash = async () => (await held, latest());
+    const buyerClose = closeWith(session);
+    await settleDown();
+
+    const reported = h.gate.reportOutage(session);
+    await settleDown();
+    release();
+
+    expect((await buyerClose).status).toBe(200);
+    expect(await reported).toBe("closed");
+    expect(closes().map(closeKindOf)).toEqual([CloseKind.Standard]);
+  });
+
   describe("a provision() that fails (spec §7.3)", () => {
     it("closes the session waiving the minimum, then answers the open 503 with the close's amounts", async () => {
       h.fail.provision = true;
@@ -284,6 +303,23 @@ describe("a resource outage (spec §7.3, §7.5)", () => {
       h.fail.settleClose = false;
       h.timers.fire(outageTimers()[0]!);
       await expect.poll(() => h.calls.teardown).toEqual(["outage"]);
+    });
+
+    it("answers a report on a session already in outage from its close, even when closeOnOutage is false", async () => {
+      await stop(h);
+      h = await startHarness({ closeOnOutage: false });
+      h.fail.provision = true;
+      h.fail.settleClose = true;
+      const { session, status, body } = await open();
+      expect(status).toBe(503);
+      expect(body).toEqual({ error: "resource_unavailable", session, closing: true });
+
+      expect(await h.gate.reportOutage(session)).toBe("closing");
+
+      h.fail.settleClose = false;
+      h.timers.fire(outageTimers()[0]!);
+      await expect.poll(() => h.calls.teardown).toEqual(["outage"]);
+      expect(await h.gate.reportOutage(session)).toBe("unknown");
     });
 
     it("answers a retried open with the same 503 while it closes, and 404 once the session has ended", async () => {

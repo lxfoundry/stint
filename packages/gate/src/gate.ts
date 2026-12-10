@@ -322,7 +322,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
   /**
    * The open settled, but the resource failed (spec §7.1, §7.3): `503 resource_unavailable`, once the outage close has
    * confirmed (with what a close answers: `paid`, `refunded`, `transaction`) or failed (`closing: true`: the gate tries
-   * it again). The payment settled, so the answer carries `PAYMENT-RESPONSE`. The client takes the answer as final.
+   * it again while it runs). The payment settled, so the answer carries `PAYMENT-RESPONSE`. The client takes the answer as final.
    */
   async function resourceUnavailable(response: ServerResponse, tracked: Tracked<U>, headers: Record<string, string>): Promise<void> {
     const outcome = await tracked.outage;
@@ -950,6 +950,8 @@ export function createGate<U>(config: GateConfig<U>): Gate {
 
   async function performClose(tracked: Tracked<U>, plan: ClosePlan): Promise<CloseOutcome> {
     const session = tracked.info.session;
+    // Read before any await: an outage reported while the close waits does not change the kind it was started with.
+    const kind = closeKind(tracked, plan);
     const base = await offerBase();
     const transaction = await buildCloseTransaction({
       session,
@@ -957,7 +959,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
       closer: config.receiverAuthorizer,
       feePayer: address(base.facilitator.feePayer),
       lifetime: base.lifetime,
-      kind: closeKind(tracked, plan),
+      kind,
     });
     const requirements = buildCloseRequirements({ ...base, session });
     const payload: PaymentPayload = {
@@ -1166,7 +1168,8 @@ export function createGate<U>(config: GateConfig<U>): Gate {
       // A stopped gate closes nothing: the sweeper settles the session at its end.
       if (stopped || !tracked || tracked.ended || tracked.endingElsewhere) return "unknown";
       log({ event: "outage", session });
-      if (!(config.closeOnOutage ?? true)) return "ignored";
+      // A session already in outage (a failed provision() closes it whatever closeOnOutage says) answers from its close.
+      if (!tracked.outage && !(config.closeOnOutage ?? true)) return "ignored";
       await startOutage(tracked);
       return tracked.ended ? "closed" : "closing";
     },
