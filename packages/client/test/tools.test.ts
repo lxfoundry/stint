@@ -337,6 +337,29 @@ describe("session tools (spec §9.5)", () => {
     expect(session.settlements()).toBe(before + 1);
   });
 
+  it("neither closes nor fails a session the gate dropped with 4503 and had already closed, when its own close finds the session gone", async () => {
+    const session = await connected();
+    await session.dropWith(OUTAGE[0]);
+    // The gate's outage close confirmed: the gate no longer answers a close, and the facilitator's node shows no session.
+    gate!.gateDown = true;
+    gate!.sessionOpen = false;
+
+    expect(await session.closeAll()).toEqual({ closed: [], failed: [] });
+  });
+
+  it("still reports as failed a session the gate dropped with 4503 when its close fails for another reason", async () => {
+    const session = await connected();
+    await session.dropWith(OUTAGE[0]);
+    gate!.gateDown = true;
+    gate!.facilitatorDown = true;
+
+    const outcome = await session.closeAll();
+
+    expect(outcome.closed).toEqual([]);
+    expect(outcome.failed).toHaveLength(1);
+    expect(outcome.failed[0]?.sessionId).toBe(session.sessionId);
+  });
+
   it("still closes a session the gate dropped with 4503 when asked to", async () => {
     const session = await connected();
     const before = session.settlements();
