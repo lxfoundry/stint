@@ -45,9 +45,6 @@ pub struct Close<'info> {
 }
 
 pub fn close_handler(ctx: Context<Close>, kind: CloseKind) -> Result<()> {
-    // `WaiveMinimum` is not supported yet: it is refused rather than guessed at.
-    require!(kind != CloseKind::WaiveMinimum, StintError::InvalidTerms);
-
     let now = Clock::get()?.unix_timestamp;
     let session = &ctx.accounts.session;
     let paid_until = maths::paid_until(session.started_at, session.deposited, session.rate)?;
@@ -57,6 +54,11 @@ pub fn close_handler(ctx: Context<Close>, kind: CloseKind) -> Result<()> {
     // ending an extended session.
     if kind == CloseKind::AtExpiry {
         require!(now >= paid_until, StintError::NotExpired);
+    }
+    // `WaiveMinimum` charges the elapsed time alone, at any moment, so only the receiver authorizer, which acts for the
+    // receiver, may give up the minimum charge (spec section 4.3). The gate sends it when its resource fails.
+    if kind == CloseKind::WaiveMinimum {
+        require!(closer == session.receiver_authorizer, StintError::Unauthorized);
     }
     // Before `paid_until`, the authority, the receiver authorizer or the refund owner may close (spec section 4.3). When an
     // allowance funds the session, the refund owner is the allowance's owner (spec section 10.2), which can then end its
@@ -76,8 +78,9 @@ pub fn close_handler(ctx: Context<Close>, kind: CloseKind) -> Result<()> {
     // whatever its lamports (S12): anyone can send lamports to a closed address, so a balance check
     // would let them block the redirect.
     let refund_account_gone = *ctx.accounts.refund_to.owner == System::id();
-    // `AtExpiry` charges the elapsed time alone: from `paid_until` on, that is the whole covered time.
-    let waive_minimum = kind == CloseKind::AtExpiry;
+    // `AtExpiry` charges the elapsed time alone: from `paid_until` on, that is the whole covered time. `WaiveMinimum`
+    // charges it at any moment.
+    let waive_minimum = kind == CloseKind::AtExpiry || kind == CloseKind::WaiveMinimum;
     let maths::CloseAmounts { owed, refunded, redirected } =
         maths::close_amounts(session, ctx.accounts.vault.amount, now, waive_minimum, refund_account_gone)?;
     let to_receiver = owed

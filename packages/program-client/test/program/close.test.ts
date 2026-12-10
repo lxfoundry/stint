@@ -1,10 +1,9 @@
-import { generateKeyPairSigner, lamports } from "@solana/kit";
+import { type Address, generateKeyPairSigner, lamports } from "@solana/kit";
 import { getTransferCheckedInstruction } from "@solana-program/token";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   CloseKind,
   STINT_ERROR__ACCOUNT_MISMATCH,
-  STINT_ERROR__INVALID_TERMS,
   STINT_ERROR__NOT_EXPIRED,
   STINT_ERROR__UNAUTHORIZED,
   findClosedEvent,
@@ -318,11 +317,104 @@ describe("close (Standard)", () => {
       expect(sent.errorCode).toBe(STINT_ERROR__ACCOUNT_MISMATCH);
     },
   );
+});
 
-  it.each([8n, 30n])("refuses kind WaiveMinimum with InvalidTerms, %s s after the start", async (seconds) => {
-    const { session } = await openAndWait(seconds);
-    const sent = await fixture.close({ session, closer: fixture.receiverAuthorizer, kind: CloseKind.WaiveMinimum });
-    expect(sent.errorCode).toBe(STINT_ERROR__INVALID_TERMS);
+describe("close (WaiveMinimum)", () => {
+  let fixture: Fixture;
+  let buyer: Wallet;
+  let startedAt: bigint;
+
+  beforeEach(async () => {
+    fixture = await Fixture.create();
+    buyer = await fixture.wallet(1_000_000n);
+    startedAt = fixture.now();
+  });
+
+  /** Opens 30 s at 1,000 per second (minimum 5 s), then moves the clock `seconds` forward. */
+  async function openAndWait(seconds: bigint, refundOwner?: Wallet) {
+    const opened = await fixture.open({
+      authority: buyer,
+      deposit: 30_000n,
+      ...(refundOwner ? { refundOwner: refundOwner.signer.address } : {}),
+    });
+    expect(opened.sent.ok, opened.sent.logs.join("\n")).toBe(true);
+    fixture.setNow(startedAt + seconds);
+    return opened;
+  }
+
+  const waive = (session: Address, closer = fixture.receiverAuthorizer) =>
+    fixture.close({ session, closer, kind: CloseKind.WaiveMinimum });
+
+  it("by the receiver authorizer before minSeconds: charges the elapsed time alone, refunds the rest, returns the rent", async () => {
+    const { session, vault } = await openAndWait(2n);
+    const buyerBefore = fixture.tokenAmount(buyer.token)!;
+    const rentBefore = fixture.lamportsOf(fixture.rentPayer.address);
+    const deposits = fixture.lamportsOf(session) + fixture.lamportsOf(vault);
+
+    const sent = await waive(session);
+    expect(sent.ok, sent.logs.join("\n")).toBe(true);
+
+    // A Standard close would charge minSeconds: 5,000.
+    expect(fixture.tokenAmount(fixture.seller.token)).toBe(2_000n);
+    expect(fixture.tokenAmount(buyer.token)! - buyerBefore).toBe(28_000n);
+    expect(fixture.exists(session)).toBe(false);
+    expect(fixture.exists(vault)).toBe(false);
+    expect(fixture.lamportsOf(fixture.rentPayer.address) - rentBefore).toBe(deposits);
+    expect(findClosedEvent(sent.inner)).toMatchObject({
+      session,
+      kind: CloseKind.WaiveMinimum,
+      claimed: 0n,
+      owed: 2_000n,
+      refunded: 28_000n,
+      redirected: 0n,
+      closedBy: fixture.receiverAuthorizer.address,
+      paidUntil: startedAt + 30n,
+      at: startedAt + 2n,
+    });
+  });
+
+  it("charges nothing in the second of the open, and skips the receiver's transfer of zero", async () => {
+    const { session } = await openAndWait(0n);
+    const buyerBefore = fixture.tokenAmount(buyer.token)!;
+    const sent = await waive(session);
+    expect(sent.ok, sent.logs.join("\n")).toBe(true);
+    expect(fixture.tokenAmount(fixture.seller.token)).toBe(0n);
+    expect(fixture.tokenAmount(buyer.token)! - buyerBefore).toBe(30_000n);
+    expect(findClosedEvent(sent.inner)).toMatchObject({ kind: CloseKind.WaiveMinimum, owed: 0n, refunded: 30_000n });
+  });
+
+  it("after a claim, pays only the elapsed time not yet claimed", async () => {
+    const { session } = await openAndWait(3n);
+    const claimed = await fixture.claim({ session });
+    expect(claimed.ok, claimed.logs.join("\n")).toBe(true);
+    fixture.setNow(startedAt + 4n);
+
+    const sent = await waive(session);
+    expect(sent.ok, sent.logs.join("\n")).toBe(true);
+
+    // 4 s in all: 3,000 by the claim, 1,000 by the close. A Standard close would bring the total to 5,000.
+    expect(fixture.tokenAmount(fixture.seller.token)).toBe(4_000n);
+    expect(findClosedEvent(sent.inner)).toMatchObject({ kind: CloseKind.WaiveMinimum, claimed: 3_000n, owed: 1_000n, refunded: 26_000n });
+  });
+
+  it("from paid_until on, charges the whole covered time, as AtExpiry does", async () => {
+    const { session } = await openAndWait(40n);
+    const sent = await waive(session);
+    expect(sent.ok, sent.logs.join("\n")).toBe(true);
+    expect(findClosedEvent(sent.inner)).toMatchObject({ kind: CloseKind.WaiveMinimum, owed: 30_000n, refunded: 0n, at: startedAt + 40n });
+  });
+
+  it.each([2n, 40n])("refuses the authority, the refund owner and any other key with Unauthorized, %s s after the start", async (seconds) => {
+    const owner = await fixture.wallet(0n);
+    const { session, vault } = await openAndWait(seconds, owner);
+
+    for (const closer of [buyer.signer, owner.signer, await generateKeyPairSigner()]) {
+      const sent = await waive(session, closer);
+      expect(sent.errorCode).toBe(STINT_ERROR__UNAUTHORIZED);
+    }
+
+    expect(fixture.exists(session)).toBe(true);
+    expect(fixture.tokenAmount(vault)).toBe(30_000n);
   });
 });
 
