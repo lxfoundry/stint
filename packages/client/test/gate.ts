@@ -33,6 +33,8 @@ export interface TestGate {
   readonly escaped: unknown[];
   /** While set, the chain cannot return the `Closed` event of a confirmed close. */
   hideClosedEvent: boolean;
+  /** While set, the resource cannot start: `provision()` throws, and the gate closes the session waiving the minimum. */
+  provisionFails: boolean;
   /** What the facilitator answers `/verify` with. Default `{ isValid: true }`. */
   verifyAnswer: VerifyResponse;
   /** What the facilitator answers the settlement of the gate's close with. Default: confirmed, `sig`. */
@@ -161,7 +163,10 @@ export async function startTestGate(buyer: Address, onAttach: (socket: WebSocket
           : ({ claimed: 0n, owed: 8_000n, refunded: 22_000n, redirected: 0n, kind: CloseKind.Standard } as ClosedEvent),
     },
     adapter: {
-      provision: async () => null,
+      provision: async () => {
+        if (testGate.provisionFails) throw new Error("the resource cannot start");
+        return null;
+      },
       attach: (_, socket) => onAttach(socket),
       teardown: async () => {},
     },
@@ -244,6 +249,7 @@ export async function startTestGate(buyer: Address, onAttach: (socket: WebSocket
     payments,
     escaped,
     hideClosedEvent: false,
+    provisionFails: false,
     verifyAnswer: { isValid: true },
     closeSettlement: { success: true, transaction: "sig", network: NETWORK },
     sessionOpen: true,

@@ -763,6 +763,25 @@ export function createStintClient(options: ClientOptions): StintClient {
         release(); // refused before settlement: nothing was charged
         throw new StintError(`The gate refused the payment: ${describeBody(answer.body)}${refusalHint(answer.body)}`, answer.status, answer.body);
       }
+      // The open settled, but the resource could not start, so the gate closed the session waiving the minimum, or is
+      // closing it (spec §7.1, §7.3). That is final: the client does not poll. Once the close is confirmed with its
+      // amounts, only what it paid stays locked in the period budget. While the gate is still closing the session, or
+      // when it could not read the close's amounts, the deposit does.
+      const failed = (answer.body ?? {}) as { error?: unknown; session?: unknown; paid?: unknown; refunded?: unknown; transaction?: unknown; closing?: unknown };
+      if (answer.status === 503 && failed.error === "resource_unavailable" && failed.session === built.session) {
+        const paid = typeof failed.paid === "string" && /^\d+$/.test(failed.paid) ? BigInt(failed.paid) : undefined;
+        if (paid !== undefined) {
+          release();
+          reserve(paid);
+        }
+        const outcome =
+          paid !== undefined
+            ? `closed without the minimum charge (paid ${paid}, refunded ${String(failed.refunded)})`
+            : failed.closing === true
+              ? "the gate is closing it without the minimum charge"
+              : `closed without the minimum charge in transaction ${String(failed.transaction)}`;
+        throw new StintError(`The resource is unavailable: session ${built.session} was opened, then ${outcome}`, 503, answer.body);
+      }
       if (answer.status !== 201) {
         throw new StintError(`The open is not confirmed (HTTP ${answer.status}); the payment may still land`, answer.status, answer.body);
       }
