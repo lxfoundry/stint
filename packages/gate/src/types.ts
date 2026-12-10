@@ -24,7 +24,9 @@ export const CLOSE_CODES = { PAID_TIME_ENDED: 4402, SESSION_CLOSED: 4410, RESOUR
  * - `closing`: the session is in outage, its connections are dropped, and its close did not confirm: the gate tries it
  *   again until the session ends;
  * - `ignored`: `closeOnOutage` is false, and nothing changed;
- * - `unknown`: this gate does not track the session, the session has ended, or the gate has stopped.
+ * - `unknown`: this gate does not track the session, the session has ended, or the gate has stopped; it also covers a
+ *   session whose `provision()` is still running. A resource that fails while it provisions throws from `provision()`
+ *   instead.
  */
 export type OutageOutcome = "closed" | "closing" | "ignored" | "unknown";
 
@@ -43,8 +45,8 @@ export interface Timers {
  * socket's other events, its `close` included, are delivered as usual. Both come back if the session continues.
  *
  * A `provision` that throws is a resource outage (spec §7.3): the gate tracks the session all the same and closes it,
- * waiving the minimum charge, and `teardown` still runs once, with `outage`, so a resource that started halfway can be
- * cleaned up.
+ * waiving the minimum charge, and `teardown` still runs once, when the session ends, so a resource that started halfway
+ * can be cleaned up.
  */
 export interface ResourceAdapter<U = unknown> {
   provision(session: SessionInfo): Promise<U>;
