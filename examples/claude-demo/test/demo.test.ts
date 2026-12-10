@@ -295,6 +295,19 @@ describe("the demo's session", () => {
     expect(state.wallet.usdc).toBe("939000");
   });
 
+  it("marks a session the gate dropped with 4503 as ended, says the resource is unavailable, and finds the close on the chain", async () => {
+    const t = setup();
+    await t.demo.launch();
+    t.advance(20_000);
+    t.closeCodes.set(SESSION, 4503);
+    t.closes.set(SESSION, { signature: CLOSE_TX, at: t.paidUntil() - 80, paidUntil: t.paidUntil(), paid: "20000", refunded: "80000" });
+    t.setBalance(980_000n);
+    const state = await t.demo.state();
+    expect(state.session).toMatchObject({ state: "ended", closeCode: 4503, paid: "20000", refunded: "80000" });
+    expect(t.logs.filter((line) => /resource is unavailable/.test(line))).toHaveLength(1);
+    expect(state.wallet.usdc).toBe("980000");
+  });
+
   it("closes a running session at shutdown, opens none after, and leaves alone one whose paid time is over", async () => {
     const t = setup();
     await t.demo.launch();

@@ -28,7 +28,7 @@ export type DemoAction = "launch" | "top-up" | "close";
 
 /**
  * `closed`: the buyer closed it through this server. `expired`: it ended at or after its `paidUntil`, and the seller was
- * paid the whole deposit. `ended`: another party closed it before its end, such as the gate's idle close (`4410`).
+ * paid the whole deposit. `ended`: another party closed it before its end, such as the gate's idle close (`4410`), or a close the gate makes when the resource becomes unavailable (`4503`).
  */
 export type SessionPhase = "none" | "opening" | "open" | "closing" | "closed" | "expired" | "ended";
 
