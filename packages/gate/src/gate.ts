@@ -69,7 +69,8 @@ interface Tracked<U> {
   /** What the resource is handed. Its `paidUntil` follows the session's, so a connection attached after a top-up gets the new end. */
   info: SessionInfo;
   readonly stored: Session;
-  readonly upstream: U;
+  /** What `provision` returned. Unset when it failed: the session is then in outage and never gets a connection. */
+  upstream?: U;
   readonly connections: Set<WebSocket>;
   /** The close in flight, or finished with the session ended: every close of the session shares it. */
   closing?: Promise<CloseOutcome>;
@@ -316,6 +317,17 @@ export function createGate<U>(config: GateConfig<U>): Gate {
    */
   function mayHaveLanded(response: ServerResponse, body: Record<string, unknown> = {}, headers?: Record<string, string>): void {
     sendJson(response, 503, { error: "already_processed", ...body }, headers);
+  }
+
+  /**
+   * The open settled, but the resource failed (spec §7.1, §7.3): `503 resource_unavailable`, once the outage close has
+   * confirmed (with what a close answers: `paid`, `refunded`, `transaction`) or failed (`closing: true`: the gate tries
+   * it again). The payment settled, so the answer carries `PAYMENT-RESPONSE`. The client takes the answer as final.
+   */
+  async function resourceUnavailable(response: ServerResponse, tracked: Tracked<U>, headers: Record<string, string>): Promise<void> {
+    const outcome = await tracked.outage;
+    const close = outcome?.ended ? (outcome.body as Record<string, unknown>) : { closing: true };
+    sendJson(response, 503, { error: "resource_unavailable", session: tracked.info.session, ...close }, headers);
   }
 
   /** The session the payload's `stint.open` creates, read from the transaction itself. */
@@ -594,15 +606,27 @@ export function createGate<U>(config: GateConfig<U>): Gate {
     }
   }
 
+  /**
+   * Provisions the resource and tracks the session: its end timer, its subscription, and its idle timer. A `provision()`
+   * that fails is a resource outage (spec §7.3): the session is tracked all the same, without its idle timer, and closed
+   * waiving the minimum whatever `closeOnOutage` says, since nothing was served. `open` waits for that close to answer.
+   */
   async function provision(session: Address, stored: Session): Promise<Tracked<U>> {
     const info: SessionInfo = { session, authority: stored.authority, paidUntil: paidUntil(stored) };
-    const resource = await config.adapter.provision(info);
-    const tracked: Tracked<U> = { info, stored, upstream: resource, connections: new Set(), ended: false, paidUntil: info.paidUntil, pending: {} };
+    const tracked: Tracked<U> = { info, stored, connections: new Set(), ended: false, paidUntil: info.paidUntil, pending: {} };
+    let failed = false;
+    try {
+      tracked.upstream = await config.adapter.provision(info);
+    } catch (error) {
+      failed = true;
+      log({ event: "provision_failed", session, error: error instanceof Error ? error.message : String(error) });
+    }
     sessions.set(session, tracked);
-    armIdle(tracked);
     armEnd(tracked);
     // After the timers: the session ends by itself whatever becomes of its subscription.
     follow(tracked);
+    if (failed) void startOutage(tracked);
+    else armIdle(tracked);
     return tracked;
   }
 
@@ -680,6 +704,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
     // session this gate ended. No `await` from here to `track`'s registration.
     if (!stored || hasEnded(session, stored.startedAt)) return sendJson(response, 404, { error: "unknown_session" });
     const tracked = await track(session, stored);
+    if (tracked.outage) return resourceUnavailable(response, tracked, paymentResponse);
     sendJson(response, 201, { session, paidUntil: Number(tracked.paidUntil), wsUrl: wsUrl(session) }, paymentResponse);
   }
 
@@ -1074,7 +1099,8 @@ export function createGate<U>(config: GateConfig<U>): Gate {
       // A protocol violation, such as a message over the limit, is emitted as an error before the close.
       // Without a listener it would be an uncaught exception.
       ws.on("error", (error) => log({ event: "error", error: error.message }));
-      config.adapter.attach(tracked.info, ws, tracked.upstream);
+      // Set: a session without an upstream is in outage, and was refused above.
+      config.adapter.attach(tracked.info, ws, tracked.upstream as U);
     });
   }
 

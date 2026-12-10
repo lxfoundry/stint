@@ -1,6 +1,6 @@
 import { generateKeyPairSigner } from "@solana/kit";
 import { CloseKind } from "@lxfoundry/stint-program-client";
-import { readElapsedPayload } from "@lxfoundry/stint-x402";
+import { encodePaymentSignatureHeader, readElapsedPayload } from "@lxfoundry/stint-x402";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NOW_MS, closeKindOf, helpers, startHarness, type Harness } from "./harness.js";
 
@@ -12,7 +12,7 @@ const END_DUE = NOW_MS + 30_000;
 
 describe("a resource outage (spec §7.3, §7.5)", () => {
   let h: Harness;
-  const { open, closeWith, settleDown, token, connect, topUpOffers } = helpers(() => h);
+  const { open, closeWith, settleDown, token, connect, topUpOffers, prepareOpen, send } = helpers(() => h);
 
   async function stop(harness: Harness): Promise<void> {
     expect(harness.escaped).toEqual([]);
@@ -231,5 +231,103 @@ describe("a resource outage (spec §7.3, §7.5)", () => {
     expect(await reported).toBe("closed");
     expect(closes().map(closeKindOf)).toEqual([CloseKind.Standard]);
     expect(h.calls.teardown).toEqual(["closed"]);
+  });
+
+  describe("a provision() that fails (spec §7.3)", () => {
+    it("closes the session waiving the minimum, then answers the open 503 with the close's amounts", async () => {
+      h.fail.provision = true;
+
+      const { session, status, body } = await open();
+
+      expect(status).toBe(503);
+      expect(body).toEqual({ error: "resource_unavailable", session, paid: "8000", refunded: "22000", transaction: "sig" });
+      expect(closes().map(closeKindOf)).toEqual([CloseKind.WaiveMinimum]);
+      expect(h.calls.teardown).toEqual(["outage"]);
+      expect(h.logs).toContainEqual({ event: "provision_failed", session, error: "adapter broke" });
+      expect(h.timers.pending).toEqual([]);
+    });
+
+    it("carries PAYMENT-RESPONSE: the payment settled", async () => {
+      h.fail.provision = true;
+      const { payload } = await prepareOpen();
+
+      const response = await fetch(`${h.url}/sessions?seconds=30`, {
+        method: "POST",
+        headers: { "PAYMENT-SIGNATURE": encodePaymentSignatureHeader(payload) },
+      });
+
+      expect(response.status).toBe(503);
+      expect(response.headers.get("payment-response")).not.toBeNull();
+    });
+
+    it("waives the minimum even when closeOnOutage is false: nothing was served", async () => {
+      await stop(h);
+      h = await startHarness({ closeOnOutage: false });
+      h.fail.provision = true;
+
+      expect((await open()).status).toBe(503);
+
+      expect(closes().map(closeKindOf)).toEqual([CloseKind.WaiveMinimum]);
+    });
+
+    it("answers closing: true when the close fails, refuses a connect, and tries the close again", async () => {
+      h.fail.provision = true;
+      h.fail.settleClose = true;
+
+      const { session, status, body } = await open();
+
+      expect(status).toBe(503);
+      expect(body).toEqual({ error: "resource_unavailable", session, closing: true });
+      expect(idleTimers()).toEqual([]);
+      expect((await connect(session, await token(session, "connect"))).status).toBe(503);
+      expect(h.calls.attach).toEqual([]);
+      h.fail.settleClose = false;
+      h.timers.fire(outageTimers()[0]!);
+      await expect.poll(() => h.calls.teardown).toEqual(["outage"]);
+    });
+
+    it("answers a retried open with the same 503 while it closes, and 404 once the session has ended", async () => {
+      h.fail.provision = true;
+      h.fail.settleClose = true;
+      const { session, payload } = await prepareOpen();
+
+      expect((await send(payload)).status).toBe(503);
+      expect(await send(payload)).toEqual({ status: 503, body: { error: "resource_unavailable", session, closing: true } });
+      expect(h.calls.provision).toHaveLength(1);
+
+      h.fail.settleClose = false;
+      h.timers.fire(outageTimers()[0]!);
+      await expect.poll(() => h.calls.teardown).toEqual(["outage"]);
+      expect((await send(payload)).status).toBe(404);
+    });
+
+    it("closes nothing when the gate stops while provision() runs: the sweeper settles the session", async () => {
+      h.fail.provision = true;
+      let release!: () => void;
+      h.hold.provision = new Promise<void>((resolve) => (release = resolve));
+      const opening = open();
+      await expect.poll(() => h.calls.provision).toHaveLength(1);
+
+      await h.gate.close();
+      release();
+
+      const { session, status, body } = await opening;
+      expect(status).toBe(503);
+      expect(body).toEqual({ error: "resource_unavailable", session, closing: true });
+      expect(closes()).toEqual([]);
+    });
+
+    it("refuses with 503 a connect that adopts a session whose provision fails, and closes it waiving the minimum", async () => {
+      // On the fake chain, never opened through the gate: the connect adopts it (spec §7.3).
+      const { session } = await prepareOpen();
+      h.fail.provision = true;
+      const release = holdClose();
+
+      expect((await connect(session, await token(session, "connect"))).status).toBe(503);
+
+      release();
+      await expect.poll(() => h.calls.teardown).toEqual(["outage"]);
+      expect(closes().map(closeKindOf)).toEqual([CloseKind.WaiveMinimum]);
+    });
   });
 });
