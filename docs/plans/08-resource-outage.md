@@ -68,7 +68,8 @@ devnet.
   authorizer signs it. The sponsored close (`closeUrl`) keeps refusing `WaiveMinimum`, since the buyer signs it.
 - **`closeOnOutage: false` affects only a reported outage.** A failed `provision()` closes with `WaiveMinimum` whatever
   its value: the buyer paid for a resource that never started.
-- **A stopped gate closes nothing** (`Gate.close()`): a session in outage on a stopped gate is left to the sweeper.
+- **A stopped gate closes nothing** (`Gate.close()`): a session in outage on a stopped gate is left to the sweeper, and
+  an outage reported to a stopped gate is answered `unknown`.
 - Scenario statuses follow the ratchet of spec section 12.2: scenario 10 is already `pending`, becomes `required` in
   the commit where it first passes on `local`, and never goes back.
 - Test first: write the failing test, run it, implement, run it again, commit.
@@ -393,6 +394,8 @@ describe("a resource outage (spec §7.3, §7.5)", () => {
 
   /** The close transactions the gate sent to the facilitator. */
   const closes = () => h.calls.settle.filter((payload) => readElapsedPayload(payload)?.type === "close");
+  /** The pending idle timers: a session in outage has none. */
+  const idleTimers = () => h.timers.pending.filter((timer) => timer.delayMs === IDLE_MS);
   /** The pending timers that are neither the idle timer nor the end timer: the outage close's retries. */
   const outageTimers = () => h.timers.pending.filter((timer) => timer.delayMs !== IDLE_MS && timer.dueMs !== END_DUE);
   /** Makes the fake facilitator's close wait until the returned function is called. */
@@ -443,6 +446,14 @@ describe("a resource outage (spec §7.3, §7.5)", () => {
     expect(closes()).toHaveLength(1);
   });
 
+  it("answers unknown once the gate has stopped, and closes nothing: the sweeper settles the session", async () => {
+    const { session } = await open();
+    await h.gate.close();
+
+    expect(await h.gate.reportOutage(session)).toBe("unknown");
+    expect(closes()).toEqual([]);
+  });
+
   it("changes nothing when closeOnOutage is false", async () => {
     await stop(h);
     h = await startHarness({ closeOnOutage: false });
@@ -464,6 +475,9 @@ describe("a resource outage (spec §7.3, §7.5)", () => {
     expect(await h.gate.reportOutage(session)).toBe("closing");
 
     expect(await closed).toBe(4503);
+    // Once the gate's side has closed too: a drop in outage arms no idle timer.
+    await expect.poll(() => h.attached[0]!.readyState).toBe(h.attached[0]!.CLOSED);
+    expect(idleTimers()).toEqual([]);
     expect((await connect(session, await token(session, "connect"))).status).toBe(503);
     const topUp = await topUpOffers(session);
     expect(topUp.status).toBe(503);
@@ -482,6 +496,8 @@ describe("a resource outage (spec §7.3, §7.5)", () => {
     const { session } = await open();
     h.fail.settleClose = true;
     await h.gate.reportOutage(session);
+    // The session had no connection: the outage stops its idle timer.
+    expect(idleTimers()).toEqual([]);
 
     h.timers.fire(outageTimers()[0]!);
     await expect.poll(() => closes()).toHaveLength(2);
@@ -493,6 +509,52 @@ describe("a resource outage (spec §7.3, §7.5)", () => {
     await expect.poll(() => closes()).toHaveLength(3);
     await expect.poll(() => outageTimers()).toHaveLength(1);
     expect(outageTimers()[0]!.delayMs).toBe(2 * RETRY_MS);
+  });
+
+  it("sends no more outage closes once another party has closed the session", async () => {
+    const { session } = await open();
+    h.fail.settleClose = true;
+    await h.gate.reportOutage(session);
+    const [retry] = outageTimers();
+    let release!: () => void;
+    h.hold.lastClose = new Promise<void>((resolve) => (release = resolve));
+
+    // The buyer's own close lands while the gate's keeps failing: the account is gone.
+    h.watchers.get(session)!.onChange(undefined);
+    h.fail.settleClose = false;
+    h.timers.fire(retry!);
+    await settleDown();
+
+    expect(closes()).toHaveLength(1);
+    release();
+    await expect.poll(() => h.calls.teardown).toEqual(["closedElsewhere"]);
+    expect(h.timers.pending).toEqual([]);
+  });
+
+  it("arms no idle timer when a session in outage, its end timer fired, is paid for longer", async () => {
+    const { session } = await open();
+    h.fail.settleClose = true;
+    await h.gate.reportOutage(session);
+    // The end timer fires, and its close fails too: forwarding stops.
+    h.timers.fire(h.timers.pending.find((timer) => timer.dueMs === END_DUE)!);
+    await settleDown();
+
+    // A top-up made elsewhere lands: the session resumes, paid for 20 s more.
+    const stored = h.sessions.get(session)!;
+    h.watchers.get(session)!.onChange({ ...stored, deposited: stored.deposited + 20_000n });
+
+    expect(idleTimers()).toEqual([]);
+  });
+
+  it("stops trying the outage close when the gate stops", async () => {
+    const { session } = await open();
+    h.fail.settleClose = true;
+    await h.gate.reportOutage(session);
+    expect(outageTimers()).toHaveLength(1);
+
+    await h.gate.close();
+
+    expect(h.timers.pending).toEqual([]);
   });
 
   it("waives the minimum in the buyer's close once the resource has failed", async () => {
@@ -558,14 +620,15 @@ export const CLOSE_CODES = { PAID_TIME_ENDED: 4402, SESSION_CLOSED: 4410, RESOUR
  * - `closing`: the session is in outage, its connections are dropped, and its close did not confirm: the gate tries it
  *   again until the session ends;
  * - `ignored`: `closeOnOutage` is false, and nothing changed;
- * - `unknown`: this gate does not track the session, or it has ended.
+ * - `unknown`: this gate does not track the session, the session has ended, or the gate has stopped.
  */
 export type OutageOutcome = "closed" | "closing" | "ignored" | "unknown";
 ```
 
-In the `ResourceAdapter` doc comment, after its first sentence, add:
+At the end of the `ResourceAdapter` doc comment, before its closing ` */`, add a paragraph:
 
 ```ts
+ *
  * A `provision` that throws is a resource outage (spec §7.3): the gate tracks the session all the same and closes it,
  * waiving the minimum charge, and `teardown` still runs once, with `outage`, so a resource that started halfway can be
  * cleaned up.
@@ -683,10 +746,11 @@ After `startClose`, add:
   /**
    * One attempt at the outage close. A close already in flight (the buyer's, the idle timer's or the end timer's) is
    * joined: it keeps the kind it was sent with. A close that does not end the session is tried again (`retryOutage`),
-   * until the session ends. A stopped gate closes nothing (`close()`): the sweeper settles the session at its end.
+   * until the session ends. A stopped gate closes nothing (`close()`): the sweeper settles the session at its end. Nor
+   * is a session closed that another party has closed: it ends once that close is looked up (`endClosedElsewhere`).
    */
   async function outageClose(tracked: Tracked<U>): Promise<CloseOutcome | undefined> {
-    if (stopped) return undefined;
+    if (stopped || tracked.endingElsewhere) return undefined;
     let outcome: CloseOutcome | undefined;
     try {
       outcome = await (tracked.closing ??= startClose(tracked, OUTAGE_CLOSE));
@@ -743,12 +807,8 @@ In `connect`, after `if (tracked.ended || tracked.endingElsewhere) return refuse
     if (tracked.outage) return refuseUpgrade(socket, 503);
 ```
 
-and make the first statement of the `wss.handleUpgrade` callback:
-
-```ts
-      // The resource failed while the upgrade completed: the connection is dropped as the others were.
-      if (tracked.outage) return ws.close(CLOSE_CODES.RESOURCE_UNAVAILABLE, "resource unavailable");
-```
+Nothing more is needed in the `wss.handleUpgrade` callback: `ws` runs it synchronously, in the same step as this check,
+since the gate gives it no `verifyClient`.
 
 In `topUp`, after the line that answers `404` for an unknown or ended session, add:
 
@@ -767,7 +827,8 @@ In the object `createGate` returns, before `async close()`, add:
 ```ts
     async reportOutage(session) {
       const tracked = sessions.get(session);
-      if (!tracked || tracked.ended || tracked.endingElsewhere) return "unknown";
+      // A stopped gate closes nothing: the sweeper settles the session at its end.
+      if (stopped || !tracked || tracked.ended || tracked.endingElsewhere) return "unknown";
       log({ event: "outage", session });
       if (!(config.closeOnOutage ?? true)) return "ignored";
       await startOutage(tracked);
@@ -858,6 +919,7 @@ add `prepareOpen` and `send` to the helpers taken from `helpers(() => h)`, and a
 
       expect(status).toBe(503);
       expect(body).toEqual({ error: "resource_unavailable", session, closing: true });
+      expect(idleTimers()).toEqual([]);
       expect((await connect(session, await token(session, "connect"))).status).toBe(503);
       expect(h.calls.attach).toEqual([]);
       h.fail.settleClose = false;
@@ -880,6 +942,22 @@ add `prepareOpen` and `send` to the helpers taken from `helpers(() => h)`, and a
       expect((await send(payload)).status).toBe(404);
     });
 
+    it("closes nothing when the gate stops while provision() runs: the sweeper settles the session", async () => {
+      h.fail.provision = true;
+      let release!: () => void;
+      h.hold.provision = new Promise<void>((resolve) => (release = resolve));
+      const opening = open();
+      await expect.poll(() => h.calls.provision).toHaveLength(1);
+
+      await h.gate.close();
+      release();
+
+      const { session, status, body } = await opening;
+      expect(status).toBe(503);
+      expect(body).toEqual({ error: "resource_unavailable", session, closing: true });
+      expect(closes()).toEqual([]);
+    });
+
     it("refuses with 503 a connect that adopts a session whose provision fails, and closes it waiving the minimum", async () => {
       // On the fake chain, never opened through the gate: the connect adopts it (spec §7.3).
       const { session } = await prepareOpen();
@@ -899,7 +977,7 @@ add `prepareOpen` and `send` to the helpers taken from `helpers(() => h)`, and a
 
 Run: `pnpm --filter @lxfoundry/stint-gate test test/outage.test.ts`
 
-Expected: the six new tests FAIL. The open is answered `500 internal`, no close is sent, and the adopting connect is
+Expected: the seven new tests FAIL. The open is answered `500 internal`, no close is sent, and the adopting connect is
 answered `500`.
 
 - [ ] **Step 3: Track the session whether or not `provision()` succeeds**
@@ -1055,6 +1133,17 @@ inside the outer `describe`:
       expect((error as StintError).body).toMatchObject({ error: "resource_unavailable", closing: true });
       expect(client.remainingBudget()).toBe(10_000n);
     });
+
+    it("names the close's transaction when the gate cannot read its amounts, and keeps the whole deposit locked", async () => {
+      gate.provisionFails = true;
+      gate.hideClosedEvent = true;
+      const client = createStintClient({ signer: buyer, policy });
+
+      const error = await client.open(gate.url, { seconds: 30 }).catch((caught: unknown) => caught);
+
+      expect((error as StintError).message).toMatch(/^The resource is unavailable: .*closed without the minimum charge in transaction sig$/);
+      expect(client.remainingBudget()).toBe(10_000n);
+    });
   });
 ```
 
@@ -1064,8 +1153,7 @@ Import `NETWORK` from `./gate.js` with `startTestGate`.
 
 Run: `pnpm --filter @lxfoundry/stint-client test test/client.test.ts`
 
-Expected: the two new tests FAIL: the message is `The open is not confirmed (HTTP 503); the payment may still land`,
-and the remaining budget is 10,000 in the first.
+Expected: the three new tests FAIL: the message is `The open is not confirmed (HTTP 503); the payment may still land`.
 
 - [ ] **Step 4: Implement**
 
@@ -1073,9 +1161,10 @@ In `packages/client/src/client.ts`, in `open`, insert before `if (answer.status 
 
 ```ts
       // The open settled, but the resource could not start, so the gate closed the session waiving the minimum, or is
-      // closing it (spec §7.1, §7.3). That is final: the client does not poll. Once the close is confirmed, only what it
-      // paid stays locked in the period budget; while the gate is still closing the session, the deposit does.
-      const failed = (answer.body ?? {}) as { error?: unknown; session?: unknown; paid?: unknown; refunded?: unknown };
+      // closing it (spec §7.1, §7.3). That is final: the client does not poll. Once the close is confirmed with its
+      // amounts, only what it paid stays locked in the period budget. While the gate is still closing the session, or
+      // when it could not read the close's amounts, the deposit does.
+      const failed = (answer.body ?? {}) as { error?: unknown; session?: unknown; paid?: unknown; refunded?: unknown; transaction?: unknown; closing?: unknown };
       if (answer.status === 503 && failed.error === "resource_unavailable" && failed.session === built.session) {
         const paid = typeof failed.paid === "string" && /^\d+$/.test(failed.paid) ? BigInt(failed.paid) : undefined;
         if (paid !== undefined) {
@@ -1083,9 +1172,11 @@ In `packages/client/src/client.ts`, in `open`, insert before `if (answer.status 
           reserve(paid);
         }
         const outcome =
-          paid === undefined
-            ? "the gate is closing it without the minimum charge"
-            : `closed without the minimum charge (paid ${paid}, refunded ${String(failed.refunded)})`;
+          paid !== undefined
+            ? `closed without the minimum charge (paid ${paid}, refunded ${String(failed.refunded)})`
+            : failed.closing === true
+              ? "the gate is closing it without the minimum charge"
+              : `closed without the minimum charge in transaction ${String(failed.transaction)}`;
         throw new StintError(`The resource is unavailable: session ${built.session} was opened, then ${outcome}`, 503, answer.body);
       }
 ```
@@ -1109,7 +1200,7 @@ git commit -m "Report a 503 resource_unavailable after an open as final"
 
 **Files:**
 - Modify: `examples/solana-stream/src/server.ts`, `examples/solana-stream/test/server.test.ts`,
-  `conformance/src/types.ts`, `conformance/test/expired-session-nobody-closes.test.ts`,
+  `conformance/src/types.ts`, `conformance/test/types.test.ts`, `conformance/test/expired-session-nobody-closes.test.ts`,
   `conformance/test/gate-and-facilitator-unreachable.test.ts`, `e2e/src/targets/services.ts`,
   `e2e/src/targets/local.ts`, `e2e/src/targets/devnet.ts`, `e2e/test/services.test.ts`
 
@@ -1138,6 +1229,15 @@ describe("the gate the stream mounts", () => {
     expect(await stream.gate.reportOutage((await generateKeyPairSigner()).address)).toBe("unknown");
   });
 });
+```
+
+In `conformance/test/types.test.ts`, add `OutageReport` to the import from `../src/index.js`, and add at the end of the
+test "describe the gate's control and a session opened straight on the program":
+
+```ts
+    expectTypeOf<ReturnType<StackControl["reportOutage"]>>().toEqualTypeOf<Promise<OutageReport>>();
+    expectTypeOf<Parameters<StackControl["reportOutage"]>>().toEqualTypeOf<[session: Address]>();
+    expectTypeOf<GateStartOptions["provisionFails"]>().toEqualTypeOf<boolean | undefined>();
 ```
 
 In `e2e/test/services.test.ts`, import `StintError` from `@lxfoundry/stint-client`, and add after the test
@@ -1185,7 +1285,8 @@ anchor build && pnpm --filter @lxfoundry/stint-e2e test test/services.test.ts
 ```
 
 Expected: FAIL: `stream.gate` is undefined, and `provisionFails` is not a known option (a type error under
-`pnpm typecheck`; at run time the gate starts as an ordinary one and the open succeeds).
+`pnpm typecheck`; at run time the gate starts as an ordinary one and the open succeeds). `pnpm typecheck` also fails on
+`conformance/test/types.test.ts`: `reportOutage`, `OutageReport` and `provisionFails` do not exist yet.
 
 - [ ] **Step 3: The example stream's adapter option and gate**
 
@@ -1278,7 +1379,8 @@ function unableToStart(adapter: ResourceAdapter<null>): ResourceAdapter<null> {
 
   The rest of `startGate` is unchanged.
 
-In `e2e/src/targets/local.ts` and `e2e/src/targets/devnet.ts`, add to the `control: StackControl` object:
+In `e2e/src/targets/local.ts` and `e2e/src/targets/devnet.ts`, add to the `control: StackControl` object, after
+`startFacilitator`, with the indentation of its other members:
 
 ```ts
       reportOutage: (session) => services.stream.gate.reportOutage(session),
@@ -1568,11 +1670,41 @@ After the paragraph that begins "`AtExpiry` is how the gate and the sweeper clos
 
 - [ ] **Step 2: Section 7.1**
 
-In the table:
-- the `POST /sessions?seconds=N` row's answers gain, after `503 already_processed (…)`:
-  `; 503 resource_unavailable {session, paid, refunded, transaction}, or {session, closing: true} (the payment settled, but the resource could not start: below)`;
-- the `POST /sessions/:id/top-up` row's answers gain, after its `404`: `; 503 resource_unavailable (the resource has failed and the session is closing: section 7.3)`;
-- the `GET /sessions/:id/ws` row's `503` becomes `503 (the gate is stopping, or the resource has failed)`.
+In the table, in the `POST /sessions?seconds=N` row, replace:
+
+```text
+`503 already_processed` (the payment may have landed: below); `400 invalid_duration` |
+```
+
+with:
+
+```text
+`503 already_processed` (the payment may have landed: below); `503 resource_unavailable {session, paid, refunded, transaction}` or `{session, closing: true}` (the payment settled, but the resource could not start: below); `400 invalid_duration` |
+```
+
+In the `POST /sessions/:id/top-up?seconds=N` row, replace:
+
+```text
+; `502` after a top-up settled when the node
+```
+
+with:
+
+```text
+; `503 resource_unavailable` (the resource has failed and the session is closing: section 7.3); `502` after a top-up settled when the node
+```
+
+In the `GET /sessions/:id/ws` row, replace:
+
+```text
+`502` (the chain cannot be read for a session the gate does not track); `503` |
+```
+
+with:
+
+```text
+`502` (the chain cannot be read for a session the gate does not track); `503` (the gate is stopping, or the resource has failed) |
+```
 
 After the bullet "When the facilitator answers `already_processed`", add:
 
@@ -1620,7 +1752,8 @@ A `provision` that throws is a resource outage (section 7.3): `teardown` still r
 reason `outage`. In middleware mode the gate also offers `reportOutage(session)`, which the
 application calls for each session a failure of the resource affects. It resolves with `closed`
 (the session has ended), `closing` (its close is being tried again), `ignored` (`closeOnOutage` is
-off) or `unknown` (the gate does not track the session, or it has ended).
+off) or `unknown` (the gate does not track the session, the session has ended, or the gate has
+stopped: a stopped gate closes nothing, and the sweeper settles the session at its end).
 ```
 
 - [ ] **Step 5: Sections 9.3 and 12.2**
@@ -1630,14 +1763,25 @@ In 9.3, after the bullet "A timeout or a `5xx` after paying is treated the same 
 ```markdown
 - Except `503 resource_unavailable` to an open, which is final (section 7.1): the client reports
   that the resource is unavailable and the session closed without the minimum charge, with what
-  the close paid and refunded. Only what it paid stays counted in the period budget; while the
-  gate is still closing the session, the whole deposit does.
+  the close paid and refunded. Only what it paid stays counted in the period budget. While the
+  gate is still closing the session, or when the gate could not read the close's amounts and
+  names only its transaction, the whole deposit does.
 ```
 
-In 12.2, in the "Stack control" bullet, replace "and stop the facilitator, its sweeper included, and start it again on
-the same address while Kora keeps running (scenario 25)." with "stop the facilitator, its sweeper included, and start
-it again on the same address while Kora keeps running (scenario 25), start the gate with a resource that cannot start,
-so that every `provision()` fails, and report an outage of the resource to the gate (scenario 10)."
+In 12.2, in the "Stack control" bullet, replace:
+
+```markdown
+  clock running ahead of the wall clock (scenario 34), and stop the facilitator, its sweeper included, and start it
+  again on the same address while Kora keeps running (scenario 25).
+```
+
+with:
+
+```markdown
+  clock running ahead of the wall clock (scenario 34), stop the facilitator, its sweeper included, and start it
+  again on the same address while Kora keeps running (scenario 25), start the gate with a resource that cannot
+  start, so that every `provision()` fails, and report an outage of the resource to the gate (scenario 10).
+```
 
 - [ ] **Step 6: The README and the plans**
 
