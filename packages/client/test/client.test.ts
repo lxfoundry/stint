@@ -192,6 +192,32 @@ describe("session client (spec §9.3, §9.4)", () => {
     expect(session.paidUntil).toBe(before);
   });
 
+  it("says the resource is unavailable when the gate refuses the offers request with 503 resource_unavailable", async () => {
+    const client = createStintClient({ signer: buyer, policy });
+    vi.stubGlobal("fetch", () =>
+      Promise.resolve(Response.json({ error: "resource_unavailable", session: "x" }, { status: 503 })),
+    );
+    try {
+      const refused = client.open(gate.url, { seconds: 30 });
+      await expect(refused).rejects.toMatchObject({ status: 503, body: { error: "resource_unavailable" } });
+      await expect(refused).rejects.toThrow(/The resource is unavailable/);
+      await expect(refused).rejects.not.toThrow(/Expected 402/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(gate.payments).toHaveLength(0);
+  });
+
+  it("keeps the usual message for any other answer that is not a 402", async () => {
+    const client = createStintClient({ signer: buyer, policy });
+    vi.stubGlobal("fetch", () => Promise.resolve(Response.json({ error: "boom" }, { status: 503 })));
+    try {
+      await expect(client.open(gate.url, { seconds: 30 })).rejects.toThrow(/Expected 402 from .*, got 503/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   describe("when the resource cannot start (spec §7.3, §9.3)", () => {
     it("reports that the session was closed without the minimum, and keeps only what it paid locked", async () => {
       gate.provisionFails = true;
@@ -216,6 +242,28 @@ describe("session client (spec §9.3, §9.4)", () => {
       expect((error as StintError).message).toMatch(/^The resource is unavailable: .*the gate is closing it without the minimum charge/);
       expect((error as StintError).body).toMatchObject({ error: "resource_unavailable", closing: true });
       expect(client.remainingBudget()).toBe(10_000n);
+    });
+
+    it("never frees more than the deposit, whatever paid the gate reports", async () => {
+      gate.provisionFails = true;
+      const realFetch = globalThis.fetch;
+      // A gate that reports more paid than the deposit: the budget never holds more than the deposit for the session.
+      vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+        const response = await realFetch(input, init);
+        if (response.status !== 503) return response;
+        const body = (await response.json()) as Record<string, unknown>;
+        return Response.json({ ...body, paid: "999999999" }, { status: 503 });
+      });
+      const client = createStintClient({ signer: buyer, policy });
+
+      try {
+        const error = await client.open(gate.url, { seconds: 30 }).catch((caught: unknown) => caught);
+        expect((error as StintError).status).toBe(503);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
+      expect(client.remainingBudget()).toBe(10_000n); // the 30,000 deposit stays locked, not 999,999,999
     });
 
     it("names the close's transaction when the gate cannot read its amounts, and keeps the whole deposit locked", async () => {

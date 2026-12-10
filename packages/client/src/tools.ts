@@ -103,6 +103,7 @@ export interface SessionTools {
   /**
    * Closes every session still open, for a runtime that is shutting down; none can be opened afterwards. A failure is reported, never thrown.
    * A session the gate has ended (its connection closed with 4402 or 4410) is left alone: it is neither closed nor failed.
+   * One it dropped with 4503 (an outage began) is still closed: the gate may not have finished closing it.
    */
   closeAll(): Promise<CloseAllOutput>;
 }
@@ -129,11 +130,19 @@ const strict = (properties: Record<string, unknown>, required: string[]) => ({
 const sessionIdSchema = { type: "string", description: "The session's address, from stint_open_session" };
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
 
-/** The close codes with which a gate ends a session by itself (spec §7.4), and what a tool says about each. */
+/** The close codes a gate sends only once the session is over on chain (spec §7.4), and what a tool says about each. */
 const ENDED_BY_GATE: ReadonlyMap<number, string> = new Map([
   [4402, "The session has ended: the paid time ran out (4402)"],
   [4410, "The session was closed (4410)"],
-  [4503, "The resource is unavailable: the session was closed without the minimum charge (4503)"],
+]);
+
+/**
+ * The close codes after which a top-up is refused: those of `ENDED_BY_GATE`, and 4503, which the gate sends when an outage
+ * begins, before its close confirms. A session dropped with 4503 may still need a close, so it is not in `ENDED_BY_GATE`.
+ */
+const NO_TOP_UP: ReadonlyMap<number, string> = new Map([
+  ...ENDED_BY_GATE,
+  [4503, "The resource is unavailable: the session is closed, or being closed, without the minimum charge (4503)"],
 ]);
 
 /** The session tools of spec §9.5, sharing one runtime. */
@@ -151,9 +160,12 @@ export function createSessionTools(client: StintClient): SessionTools {
     for (const waiter of state.waiters) waiter();
     state.waiters.clear();
   };
-  /** What to tell about a session the gate ended, read from its connection's close code; any other code says nothing. */
+  /** What to tell about a session the gate ended, with nothing left to close, read from its connection's close code; any other code says nothing. */
   const endedByGate = (state: Live): string | undefined =>
     state.closeCode === undefined ? undefined : ENDED_BY_GATE.get(state.closeCode);
+  /** What to tell when a top-up is refused because of the connection's close code; any other code says nothing. */
+  const refusesTopUp = (state: Live): string | undefined =>
+    state.closeCode === undefined ? undefined : NO_TOP_UP.get(state.closeCode);
 
   async function connect(state: Live): Promise<WebSocket> {
     const socket = await state.session.connect();
@@ -293,8 +305,8 @@ export function createSessionTools(client: StintClient): SessionTools {
         ),
         async run(input) {
           const state = get(input.sessionId);
-          const ended = endedByGate(state);
-          if (ended) throw new ToolError(ended);
+          const refused = refusesTopUp(state);
+          if (refused) throw new ToolError(refused);
           if (state.closed || state.closing) throw new ToolError("The session is closed");
           const receipt = await state.session.topUp({ seconds: input.seconds });
           return { paidUntil: receipt.paidUntil, cost: receipt.cost.toString() };
