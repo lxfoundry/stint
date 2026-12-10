@@ -14,8 +14,8 @@ end-to-end scenarios (spec §12.7) pass on the `local` target. A stage is done w
 - the unit and program tests of the components it touched pass (spec §12.1);
 - continuous integration is green on the branch.
 
-All 35 scenarios exist from stage 0 as `pending`, so the run report shows how far the build has
-come at any time.
+The 35 scenarios of the first specification existed from stage 0 as `pending`, so the run report shows how far the
+build has come at any time.
 
 Each stage has its own plan, written when the stage before it is done. A plan can then use what
 the earlier stages confirmed (spec §14) and the versions they pinned, instead of guessing.
@@ -47,6 +47,9 @@ shows a Stint session in Claude Desktop, and changes no component.
 [claude-demo-allowance.md](claude-demo-allowance.md) is not a stage either: it adds a second Claude Desktop example,
 whose sessions are funded by an owner's allowance (section 10 of the specification), on the first example's code.
 
+[owner-close.md](owner-close.md) is not a stage either: it lets a session's refund owner close it before `paid_until`,
+in the program, the session client and the owner's command, and adds scenario 36.
+
 ## How the program grows
 
 The program is complete only at stage 9. Its LiteSVM tests (spec §12.1) grow with it, and every
@@ -60,6 +63,7 @@ instruction gets its tests in the stage that adds it:
 | 5 | `top_up` |
 | 8 | `close` (`WaiveMinimum`) |
 | 9 | Zero transfers skipped; frozen accounts |
+| [owner-close.md](owner-close.md) | `close` (`Standard`): the refund owner as a closer before `paid_until` |
 
 The spec gives `claim` no off-chain caller. Stage 4 adds the instruction and its program-client
 function, and no automatic caller.

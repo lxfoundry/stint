@@ -58,9 +58,14 @@ pub fn close_handler(ctx: Context<Close>, kind: CloseKind) -> Result<()> {
     if kind == CloseKind::AtExpiry {
         require!(now >= paid_until, StintError::NotExpired);
     }
+    // Before `paid_until`, the authority, the receiver authorizer or the refund owner may close (spec section 4.3). When an
+    // allowance funds the session, the refund owner is the allowance's owner (spec section 10.2), which can then end its
+    // agent's session; the charge is the one the authority's close would make.
     if now < paid_until {
         require!(
-            closer == session.authority || closer == session.receiver_authorizer,
+            closer == session.authority
+                || closer == session.receiver_authorizer
+                || closer == session.refund_owner,
             StintError::Unauthorized
         );
     }

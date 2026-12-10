@@ -1,0 +1,29 @@
+import { generateKeyPairSigner, type Address } from "@solana/kit";
+import { STINT_PROGRAM_ADDRESS, getSessionEncoder } from "@lxfoundry/stint-program-client";
+import { USDC_DEVNET } from "@lxfoundry/stint-x402";
+
+/** A session account as the program stores it (spec §4.1): 30 s at 1,000 per second, in devnet USDC, with fresh keys for the rest. */
+export async function sessionAccount(fields: { readonly authority: Address; readonly refundOwner: Address }) {
+  const receiver = (await generateKeyPairSigner()).address;
+  const rentPayer = (await generateKeyPairSigner()).address;
+  const data = new Uint8Array(
+    getSessionEncoder().encode({
+      version: 1,
+      bump: 255,
+      authority: fields.authority,
+      seed: 1n,
+      mint: USDC_DEVNET.mint,
+      receiver,
+      receiverAuthorizer: (await generateKeyPairSigner()).address,
+      refundOwner: fields.refundOwner,
+      rentPayer,
+      rate: 1_000n,
+      minSeconds: 5,
+      maxSeconds: 120,
+      startedAt: 0n,
+      deposited: 30_000n,
+      claimed: 0n,
+    }),
+  );
+  return { owner: STINT_PROGRAM_ADDRESS, data, receiver, rentPayer };
+}

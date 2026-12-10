@@ -115,7 +115,8 @@ x402 `elapsed` scheme; the facilitator with its sweeper and its sponsored close 
 session through the facilitator when the gate cannot), the gate with its timers, the client library, which falls back
 on the facilitator's sponsored close, then on a close of its own when it has a node and SOL, an MCP server and an
 example agent, and funding from an allowance: an agent's opens and top-ups pulled from an owner's recurring
-delegation, which `pnpm stint allowance` grants, checks and revokes.
+delegation, which `pnpm stint allowance` grants, checks and revokes, and with which the owner can close its agent's
+sessions.
 A session ends by itself: the gate drops its connection with `4402` when the paid time runs out, closes a session
 that nobody connects to, and for a session that another party closed, stops forwarding at once and drops its
 connections once it has looked the close up (within about 2 s); the sweeper closes an expired session that nobody
@@ -148,7 +149,9 @@ the [Production release](https://github.com/lxfoundry/stint/milestone/1) milesto
 | Production | A settlement store that survives restarts and is shared by facilitator instances | — | [#40](https://github.com/lxfoundry/stint/issues/40) |
 | Production | The facilitator's limits: per API key, rate limits, seller allowlist, sponsorship policy | — | [#41](https://github.com/lxfoundry/stint/issues/41) |
 | Production | Mainnet: upgrade authority, configuration, and an independent security review | — | [#42](https://github.com/lxfoundry/stint/issues/42) |
-| Production | Packaging: the gate as a proxy, the facilitator's Compose stack, published packages | — | [#43](https://github.com/lxfoundry/stint/issues/43) |
+| Production | The gate as a proxy: a Docker image with assertions, a JWKS and signed webhooks | — | [#52](https://github.com/lxfoundry/stint/issues/52) |
+| Production | The facilitator's Docker Compose stack, with Kora and a configuration template | — | [#53](https://github.com/lxfoundry/stint/issues/53) |
+| Production | Publish the packages to a registry | — | [#54](https://github.com/lxfoundry/stint/issues/54) |
 
 Scenarios 28 and 31 need controls that only a local network offers, a mint's freeze authority and moving the network's
 time, so the devnet run reports them as not applicable. Out of scope, as section 13 of the specification states: a
@@ -172,7 +175,7 @@ The toolchain is pinned in `CLAUDE.md` (section "Toolchain") and checked by
     pnpm e2e:devnet                           # the same scenarios on devnet (needs .env.devnet and a deployed program)
     pnpm e2e:devnet funds                     # the address to fund for it, and what that address holds
     pnpm e2e:devnet clean                     # the clean-up alone
-    pnpm stint allowance grant|status|revoke  # an owner's allowance for an agent (see Allowance funding)
+    pnpm stint allowance grant|status|revoke|close  # an owner's allowance for an agent (see Allowance funding)
 
 The end-to-end report is written to `e2e/report/report.md`; after a run with `--only`, it lists only the
 scenarios named.
@@ -238,10 +241,10 @@ or SOL. When a session closes early, the unused part goes back to the owner's ac
   <img src="docs/media/readme-slide-allowance.png" alt="A budget the agent cannot raise: the owner's allowance is a cap per period, split into pulled this period and left in the cap. 1, granted once: the owner sets a cap per period with the Solana Foundation's Subscriptions and Allowances program. 2, pulled from it: each open and top-up is pulled in the same transaction, and an early close refunds the owner. 3, refused past it: the program refuses the pull, so no session opens" width="720">
 </p>
 
-The owner grants, checks and revokes with `pnpm stint allowance`, from the repository root (inside WSL on Windows).
-The node is read from `STINT_RPC_URL`, not from the arguments, because an RPC URL may carry an API key; the command
-prints none of the URL's user info, path, query or fragment, though an error may still name its scheme and host. It
-works on devnet only: it checks the node's genesis hash before it sends anything. The owner's keypair is given by its
+The owner grants, checks and revokes, and closes its agent's sessions, with `pnpm stint allowance`, from the repository
+root (inside WSL on Windows). The node is read from `STINT_RPC_URL`, not from the arguments, because an RPC URL may
+carry an API key; the command prints none of the URL's user info, path, query or fragment, though an error may still
+name its scheme and host. It works on devnet only: it checks the node's genesis hash before it sends anything. The owner's keypair is given by its
 absolute path (`~` is not expanded; the shell expands `$HOME`):
 
     export STINT_RPC_URL=https://api.devnet.solana.com
@@ -249,6 +252,7 @@ absolute path (`~` is not expanded; the shell expands `$HOME`):
     pnpm stint allowance grant --keypair "$HOME/.config/stint/owner.json" --agent <agent address> --per-period 300000 --period 3600 --expires 2030-01-01T00:00:00Z
     pnpm stint allowance status --owner <owner address> --agent <agent address>
     pnpm stint allowance revoke --keypair "$HOME/.config/stint/owner.json" --agent <agent address> --close-authority
+    pnpm stint allowance close --keypair "$HOME/.config/stint/owner.json" --agent <agent address>
 
 `status` prints how much of the period's cap has been pulled, how much is left, when the period ends (Unix seconds)
 and the owner's USDC balance, or `no such allowance`. To fund an agent from the allowance, give the MCP server or the
@@ -256,6 +260,12 @@ example agent `STINT_ALLOWANCE_OWNER` (and `STINT_ALLOWANCE_NONCE` if the grant 
 `allowance: { owner, nonce? }`. With `STINT_RPC_URL` (the library's `rpc`) the client checks the allowance before it
 signs; without it, a payment the allowance cannot fund is refused by the facilitator instead. Every spending limit of
 the client's policy still applies on top of the allowance's cap.
+
+`close` ends the agent's open sessions that the owner funds, before their paid time runs out; `--session <address>`
+closes only that one. It ends the sessions from every grant of this owner, since a session records the agent and the
+owner, not the delegation that funded it. The seller is paid for the time used, at least the minimum, and the rest
+returns to the owner. To stop an agent, revoke first, then close: revoking stops new sessions and top-ups, and closing
+ends the running ones.
 
 What an owner needs to know:
 - The owner pays the grant's fee and the rent of the accounts it creates: about 0.004 SOL for a first grant, which
@@ -312,8 +322,8 @@ committed. Back it up.
 
 On devnet the program is `5iCYPqLjCWw5KzQTU6NBUhR2hxg5SWGmS1ctUn3qESvr`, its upgrade authority is
 `3DjL1cy8rLGXbNrHRDHUrUk1RuEsxSLGybL6kMY1oWgZ`, and `scripts/verify-deployment.sh` confirmed that its bytes are
-`target/verifiable/stint.so` as `anchor build --verifiable` built it: 197,624 bytes, sha256
-`0412176d9fae34018d7284995aced3c1e502780a22f026ebd1dcbae7b6d38c0a`. An upgrade changes the hash.
+`target/verifiable/stint.so` as `anchor build --verifiable` built it: 197,680 bytes, sha256
+`9cee476f5fe43ff5d498607902152fc373859f83afaee683245ad597e230366b`. An upgrade changes the hash.
 ## Running the scenarios on devnet
 
 `pnpm e2e:devnet` runs the end-to-end scenarios against devnet, with the program deployed by
@@ -340,7 +350,7 @@ watch: it plays no part in any scenario, and the fees that runs spend are the on
 come back to it, apart from the rent, paid once for a seed, of scenario 20's second mint and of the seller's account
 for it.
 
-Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 25, 26, 32, 34 and 35 pass on devnet.
+Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 25, 26, 32, 34, 35 and 36 pass on devnet.
 
 A run checks that the endpoint is devnet and that the program is deployed, then cleans up: it closes
 every session that the seed's keys have open, revokes the allowances they granted, and returns what they hold to

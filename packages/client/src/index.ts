@@ -31,3 +31,5 @@ export {
   type TopUpInput,
   type TopUpOutput,
 } from "./tools.js";
+export { OwnerCloseError, findOwnerSessions, ownerCloseInstruction } from "./owner-close.js";
+export { sendInstructions } from "./send.js";

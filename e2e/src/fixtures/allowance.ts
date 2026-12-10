@@ -6,7 +6,7 @@ import type { RetryOptions } from "@lxfoundry/stint-x402";
 import { sendInstructions, type SendOptions } from "../network/transactions.js";
 import { USDC_DEVNET_MINT } from "./usdc.js";
 
-/** What an owner needs in SOL for its grant: 3,993,080 lamports were measured (two accounts' rent and the fee), and its revoke's fee. */
+/** What an owner needs in SOL: 3,993,080 lamports were measured for its grant (two accounts' rent and the fee), then the fees of a close (scenario 36) and of its revoke. */
 export const GRANT_LAMPORTS = 5_000_000n;
 /** How long a harness grant lasts: a run is far shorter. */
 const GRANT_SECONDS = 86_400n;

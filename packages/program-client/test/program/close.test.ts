@@ -77,6 +77,63 @@ describe("close (Standard)", () => {
     expect(findClosedEvent(sent.inner)?.closedBy).toBe(fixture.receiverAuthorizer.address);
   });
 
+  describe("by the refund owner, which is not the authority (an allowance's owner, spec §10.2)", () => {
+    /** Opens the 30 s session of `openAndWait`, refunding to `owner`, then moves the clock `seconds` forward. */
+    async function openForOwner(owner: Wallet, seconds: bigint) {
+      const opened = await fixture.open({ authority: buyer, deposit: 30_000n, refundOwner: owner.signer.address });
+      expect(opened.sent.ok, opened.sent.logs.join("\n")).toBe(true);
+      fixture.setNow(startedAt + seconds);
+      return opened;
+    }
+
+    it("closes before paid_until: the receiver is paid the elapsed time, the owner refunded the rest", async () => {
+      const owner = await fixture.wallet(0n);
+      const { session } = await openForOwner(owner, 8n);
+      const sent = await fixture.close({ session, closer: owner.signer });
+      expect(sent.ok, sent.logs.join("\n")).toBe(true);
+      expect(fixture.tokenAmount(fixture.seller.token)).toBe(8_000n);
+      expect(fixture.tokenAmount(owner.token)).toBe(22_000n);
+      expect(fixture.exists(session)).toBe(false);
+      expect(findClosedEvent(sent.inner)).toMatchObject({
+        kind: CloseKind.Standard,
+        owed: 8_000n,
+        refunded: 22_000n,
+        redirected: 0n,
+        closedBy: owner.signer.address,
+      });
+    });
+
+    it("charges minSeconds when it closes before it, as the authority's close does", async () => {
+      const owner = await fixture.wallet(0n);
+      const { session } = await openForOwner(owner, 2n);
+      const sent = await fixture.close({ session, closer: owner.signer });
+      expect(sent.ok, sent.logs.join("\n")).toBe(true);
+      expect(findClosedEvent(sent.inner)).toMatchObject({ owed: 5_000n, refunded: 25_000n });
+    });
+
+    it("leaves the authority and the receiver authorizer able to close too", async () => {
+      const owner = await fixture.wallet(0n);
+      const byAuthority = await openForOwner(owner, 8n);
+      expect((await fixture.close({ session: byAuthority.session, closer: buyer.signer })).ok).toBe(true);
+      const byGate = await openForOwner(owner, 8n);
+      expect((await fixture.close({ session: byGate.session, closer: fixture.receiverAuthorizer })).ok).toBe(true);
+    });
+
+    it("still refuses an unrelated key before paid_until", async () => {
+      const owner = await fixture.wallet(0n);
+      const { session } = await openForOwner(owner, 8n);
+      const sent = await fixture.close({ session, closer: await generateKeyPairSigner() });
+      expect(sent.errorCode).toBe(STINT_ERROR__UNAUTHORIZED);
+    });
+
+    it("gains no other kind of close: its AtExpiry before paid_until still fails with NotExpired", async () => {
+      const owner = await fixture.wallet(0n);
+      const { session } = await openForOwner(owner, 8n);
+      const sent = await fixture.close({ session, closer: owner.signer, kind: CloseKind.AtExpiry });
+      expect(sent.errorCode).toBe(STINT_ERROR__NOT_EXPIRED);
+    });
+  });
+
   it("refuses any other key before paid_until", async () => {
     const { session } = await openAndWait(8n);
     const stranger = await generateKeyPairSigner();

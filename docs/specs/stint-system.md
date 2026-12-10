@@ -62,7 +62,7 @@ Everyone shares **one deployed Stint program**, the **`elapsed` scheme specifica
 | **Receiver** | The seller. `payTo` is its wallet, the final payment recipient; `receiver_token` is the associated token account of `payTo` for the payment mint |
 | **Receiver authorizer** | A hot key of the seller's gate, one per resource. It may close a session before its end and waive the minimum charge. It cannot redirect funds |
 | **Rent payer** | A facilitator key that funds the session's accounts and gets the rent back when they are closed |
-| **Closer** | The key that signs a `close`: the authority, the receiver authorizer, or, after `paid_until`, any key |
+| **Closer** | The key that signs a `close`: the authority, the receiver authorizer, the refund owner, or, after `paid_until`, any key |
 | **Gate** | The seller's component in front of the resource: it serves the 402, authenticates connections and enforces the session's end |
 | **Facilitator** | The x402 service that verifies and settles session transactions, with Kora as fee payer |
 | **Paid until** | The moment the session's deposit runs out at its rate |
@@ -469,7 +469,7 @@ instruction that credits it succeed or fail together.
 
   | `kind` | Who may sign as `closer` | Charged | Extra check |
   |---|---|---|---|
-  | `Standard` | Before `paid_until`: `authority` or `receiver_authorizer`. From `paid_until` on: anyone | `max(min_seconds, elapsed)` | None |
+  | `Standard` | Before `paid_until`: `authority`, `receiver_authorizer` or `refund_owner`. From `paid_until` on: anyone | `max(min_seconds, elapsed)` | None |
   | `AtExpiry` | Anyone | `elapsed` (equal to `covered`) | `now ≥ paid_until`, else `NotExpired` |
   | `WaiveMinimum` | `receiver_authorizer` only | `elapsed` | None |
 
@@ -548,6 +548,11 @@ refunded.
   key is the allowance's delegate. If it is compromised, it can pull up to the period's cap to any
   destination, not only point refunds elsewhere. The cap and the delegation's expiry bound that
   exposure.
+  - Before `paid_until`, `refund_owner` may close the session too (section 4.3). The receiver is paid what any
+    `Standard` close pays, and the remainder goes to `refund_owner`. With an allowance, that lets the owner stop its
+    agent's session.
+  - The program does not check `refund_owner` against the funding source. A session opened directly on-chain can
+    therefore name any wallet, which may then close it early. Only the opener is affected, since it chose that wallet.
 - **Frozen accounts.** USDC's mint has a freeze authority (S10).
   - If it freezes `receiver_token` or `refund_to`, a close that pays that account (section 4.3)
     fails (S13) until the account is thawed. A close that pays it nothing still settles.
@@ -1305,6 +1310,10 @@ const receipt = await session.close();
 `allowance: { owner, nonce? }` funds every payment from that owner's allowance (section 10); `stint.funding` says which,
 and `stint.allowance()` reads it with `rpc`.
 
+`findOwnerSessions(rpc, { owner, agent })` and `ownerCloseInstruction(rpc, { owner, session, agent? })` let an
+allowance's owner list its agent's sessions and close one (section 10.1); `sendInstructions(rpc, payer, instructions)`
+sends a transaction whose fee `payer` pays.
+
 ### 9.5 Tools
 
 Exported with strict schemas, for any tool-calling agent. They share one runtime with the MCP
@@ -1367,6 +1376,7 @@ Foundation's Subscriptions & Allowances program (`De1egAFMkMWZSN5rYXRj9CAdheBamo
 stint allowance grant  --keypair <owner keypair file> --agent <address> --per-period <base units> --period <seconds> --expires <ISO 8601 date> [--nonce <n>]
 stint allowance revoke --keypair <owner keypair file> --agent <address> [--nonce <n>] [--close-authority]
 stint allowance status --owner <address> --agent <address> [--nonce <n>]
+stint allowance close  --keypair <owner keypair file> --agent <address> [--session <address>]
 ```
 
 The grant is one transaction, signed by the owner, who pays its fee and the rent of the accounts it creates: the owner's
@@ -1379,6 +1389,24 @@ associated token account for the mint, so `--close-authority` closes it with `re
 program's instruction 14), which first removes that approval from the token account and then closes the authority; the
 token account is left with no delegate and a delegated amount of 0, and its one delegate slot is free. Closing the
 authority alone (`closeSubscriptionAuthority`) would leave the approval in place.
+
+`close` ends the agent's sessions that the owner funds:
+- the one `--session` names, or every session whose authority is the agent and whose `refund_owner` is the owner, still
+  open when it lists them;
+- it covers every grant of this owner: a session records its authority and its refund owner, not the delegation that
+  funded it, so `close` cannot select sessions by grant, and it refuses `--nonce`;
+- an address that holds an account that is not a session (an account of another program, or of this one with another
+  layout) is refused and counts as a failure; an address with no account, or with an empty account of the System
+  Program, which lamports sent to a closed session leave, is a closed session;
+- each as a `Standard` close, signed by the owner as closer, in its own transaction whose fee the owner pays;
+- the seller is paid `max(min_seconds, elapsed)` and the remainder returns to the owner, and the gate drops the
+  session's connections (`4410` before `paid_until`, `4402` from it on);
+- a session that is already closed when `close` reads it is reported as already closed, not as a failure; one that is
+  gone when the send reports an error is reported as closed, without saying whose close ended it, since this
+  command's own transaction may have landed; neither is a failure, and the reminder to revoke is printed when this
+  run closed a session or found one closed after its own send;
+- without `--session` it needs a listing of the program's accounts, which a provider's free tier may refuse;
+  `--session` needs none.
 
 The command reads its node from `STINT_RPC_URL`, never from its arguments, since an RPC URL may carry an API key, and it
 prints none of the URL's user info, path, query or fragment: an error may still name its scheme and host. It sends to
@@ -1429,9 +1457,13 @@ Facilitator checks:
 - **Refunds return to the owner** but do not restore the period's allowance, so the cap bounds
   what can be **locked** per period. The client reports, per period, the cap, what has been pulled (a refund does not
   lower it), what is left, and when the period ends (`stint_allowance`).
-- **Revoking** stops new sessions and top-ups. Running sessions continue until they close.
+- **Revoking** stops new sessions and top-ups. Running sessions continue until they close; the owner can close them
+  itself (`stint allowance close`). To stop an agent, revoke first, then close: a session the agent opens after the
+  close and before the revoke would keep running.
 - **Exposure:** a compromised agent key can pull up to the period's cap, to any destination, until
-  the delegation is revoked or expires.
+  the delegation is revoked or expires. A compromised owner key can also close the agent's running sessions before their
+  paid time runs out: the seller is paid for the time used, at least the minimum, and the remainders go to the owner's
+  own token account.
 - **Without an `rpc`,** an exhausted allowance surfaces as a refused payment
   (`simulation_failed`). With an `rpc`, the client checks it before signing.
 - **A refusal by the program** names the cause in the message of the facilitator's `/verify` (the period's cap used up,
@@ -1514,7 +1546,7 @@ run is repeatable.
 - **Allowance:** the facilitator accepts an allowance pull as the funding instruction (section
   10), an optional mode. The `local` and `devnet` targets have it: the harness grants an allowance from a new owner
   to a new agent key, and revokes it after. On `external`, `stint-conformance` assumes it only when given `--allowance`;
-  scenario 12 also needs the harness to grant an allowance (`ScenarioContext.allowance`), with an owner key it can fund.
+  scenarios 12 and 36 also need the harness to grant an allowance (`ScenarioContext.allowance`), with an owner key it can fund.
 
 A scenario states the capabilities it needs (section 12.7). On a target that lacks one, it is
 reported as not applicable, not as failed.
@@ -1749,6 +1781,7 @@ section 12.2.
 | 33 | The reply to an open's settlement is lost after the transaction lands: a proxy run by the harness, between the stack and the network, forwards the transaction and drops the reply | Stack | Exactly one session on-chain, charged once; the client ends up with that session, from a retried settlement (section 5.5) or by polling after `settlement_pending` (section 9.3) |
 | 34 | A top-up lands while the gate is closing at expiry: the gate's session clock runs 5 s ahead, so its `AtExpiry` close fails with `NotExpired`, and the authority tops up on-chain meanwhile | Stack | The gate resumes forwarding and resets its end timer; the session continues to the new `paidUntil`, and the top-up counts |
 | 35 | A session opened directly on-chain with the gate's terms, mint and receiver authorizer, and a harness key as rent payer, then a connect (the valid counterpart of scenario 20) | — | The connection is accepted and the gate adopts the session; the buyer's close through the gate settles it, refunded as in scenario 1, with the rent returned to the harness's rent payer |
+| 36 | The allowance owner closes the agent's session: a session funded by an allowance, with a connection open, closed by the allowance's owner before `paid_until` | Allowance | The close is a `Standard` close signed by the owner: the receiver is paid `max(min_seconds, elapsed)`, and the owner is refunded the rest. The connection is dropped (`4410`) within 5 s |
 
 ## 13. Not built
 
