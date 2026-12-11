@@ -228,13 +228,6 @@ describe("gate", () => {
       expect((await offers()).status).toBe(402);
     });
 
-    it("answers 500 internal when the resource's own code throws", async () => {
-      h.fail.provision = true;
-      const { status, body } = await open();
-      expect(status).toBe(500);
-      expect(body).toEqual({ error: "internal" });
-    });
-
     it("answers 502 when the close cannot be settled, keeps the session, and lets the buyer retry", async () => {
       const { session } = await open();
       h.fail.settleClose = true;

@@ -132,3 +132,16 @@ describe("the home page", () => {
     expect(await response.json()).toEqual({ error: "not_found" });
   });
 });
+
+describe("the gate the stream mounts", () => {
+  let stream: RunningStream | undefined;
+  afterEach(async () => {
+    await stream?.stop();
+    stream = undefined;
+  });
+
+  it("is exposed, so the host can report an outage of the resource to it", async () => {
+    stream = await startStream({ rpcWsUrl: NO_NODE, gate: await gateConfig() });
+    expect(await stream.gate.reportOutage((await generateKeyPairSigner()).address)).toBe("unknown");
+  });
+});

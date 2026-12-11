@@ -10,6 +10,7 @@ const recording = (calls: string[]): StackControl => ({
   startGate: async () => void calls.push("start gate"),
   stopFacilitator: async () => void calls.push("stop facilitator"),
   startFacilitator: async () => void calls.push("start facilitator"),
+  reportOutage: async () => "unknown",
 });
 
 describe("whileGateAndFacilitatorStopped", () => {

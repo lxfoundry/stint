@@ -166,6 +166,9 @@ async function readBody(response: Response): Promise<unknown> {
 
 const describeBody = (body: unknown) => (typeof body === "string" ? body : JSON.stringify(body));
 
+/** Whether a gate's answer body says the session is in outage (spec §7.3). */
+const isResourceUnavailable = (body: unknown) => (body as { error?: unknown } | undefined)?.error === "resource_unavailable";
+
 /** An error's message, with its cause's: `fetch` reports a host that cannot be reached as "fetch failed", and why in its cause. */
 const describeError = (error: unknown): string =>
   error instanceof Error ? `${error.message}${error.cause instanceof Error ? `: ${error.cause.message}` : ""}` : String(error);
@@ -330,6 +333,10 @@ export function createStintClient(options: ClientOptions): StintClient {
     const first = await fetch(endpoint, { method: "POST" });
     if (first.status !== 402) {
       const body = await readBody(first);
+      // A session in outage is refused before anything is offered (the same answer as a refused top-up).
+      if (first.status === 503 && isResourceUnavailable(body)) {
+        throw new StintError(`The resource is unavailable: the gate refused the request: ${describeBody(body)}`, 503, body);
+      }
       throw new StintError(`Expected 402 from ${endpoint}, got ${first.status}: ${describeBody(body)}`, first.status, body);
     }
     const header = first.headers.get(HEADERS.paymentRequired);
@@ -685,6 +692,11 @@ export function createStintClient(options: ClientOptions): StintClient {
           undo();
           throw new StintError(`The gate refused the top-up: ${describeBody(answer.body)}${refusalHint(answer.body)}`, answer.status, answer.body);
         }
+        // A session in outage is refused before the payment settles: nothing was spent.
+        if (answer.status === 503 && isResourceUnavailable(answer.body)) {
+          undo();
+          throw new StintError(`The resource is unavailable: the gate refused the top-up before it settled: ${describeBody(answer.body)}`, 503, answer.body);
+        }
         if (answer.status !== 200) {
           throw new StintError(`The top-up is not confirmed (HTTP ${answer.status}); the payment may still land`, answer.status, answer.body);
         }
@@ -762,6 +774,27 @@ export function createStintClient(options: ClientOptions): StintClient {
       if (answer.status === 402 || answer.status === 400) {
         release(); // refused before settlement: nothing was charged
         throw new StintError(`The gate refused the payment: ${describeBody(answer.body)}${refusalHint(answer.body)}`, answer.status, answer.body);
+      }
+      // The open settled, but the resource could not start, so the gate closed the session waiving the minimum, or is
+      // closing it (spec §7.1, §7.3). That is final: the client does not poll. Once the close is confirmed with its
+      // amounts, only what it paid stays locked in the period budget. While the gate is still closing the session, or
+      // when it could not read the close's amounts, the deposit does.
+      const failed = (answer.body ?? {}) as { error?: unknown; session?: unknown; paid?: unknown; refunded?: unknown; transaction?: unknown; closing?: unknown };
+      if (answer.status === 503 && failed.error === "resource_unavailable" && failed.session === built.session) {
+        // What the gate reports is capped at the deposit this open paid: a gate cannot free more of the budget than that.
+        const reported = typeof failed.paid === "string" && /^\d+$/.test(failed.paid) ? BigInt(failed.paid) : undefined;
+        const paid = reported === undefined ? undefined : reported < check.amount ? reported : check.amount;
+        if (paid !== undefined) {
+          release();
+          reserve(paid);
+        }
+        const outcome =
+          paid !== undefined
+            ? `closed without the minimum charge (paid ${paid}, refunded ${String(failed.refunded)})`
+            : failed.closing === true
+              ? "the gate is closing it without the minimum charge"
+              : `closed without the minimum charge in transaction ${String(failed.transaction)}`;
+        throw new StintError(`The resource is unavailable: session ${built.session} was opened, then ${outcome}`, 503, answer.body);
       }
       if (answer.status !== 201) {
         throw new StintError(`The open is not confirmed (HTTP ${answer.status}); the payment may still land`, answer.status, answer.body);

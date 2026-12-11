@@ -1,8 +1,8 @@
 import { generateKeyPairSigner, type KeyPairSigner } from "@solana/kit";
 import { inspectTransaction, readElapsedPayload } from "@lxfoundry/stint-x402";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createStintClient, type Policy } from "../src/index.js";
-import { startTestGate, type TestGate } from "./gate.js";
+import { createStintClient, StintError, type Policy } from "../src/index.js";
+import { NETWORK, startTestGate, type TestGate } from "./gate.js";
 
 const policy: Policy = { maxRate: 1_000n, maxPerSession: 100_000n, budget: { amount: 40_000n, periodSeconds: 3_600 } };
 
@@ -166,5 +166,115 @@ describe("session client (spec §9.3, §9.4)", () => {
     }
     expect(gate.payments).toHaveLength(1);
     expect(client.remainingBudget()).toBe(10_000n);
+  });
+
+  it("releases the reservation and says the resource is unavailable when the gate refuses a top-up with 503 resource_unavailable", async () => {
+    const client = createStintClient({ signer: buyer, policy });
+    const session = await client.open(gate.url, { seconds: 30 });
+    const before = session.paidUntil;
+    const realFetch = globalThis.fetch;
+    // What the gate answers a top-up payment while the session is in outage: refused before any settlement.
+    vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) =>
+      String(input).includes("/top-up") && init?.method === "POST" && init.headers && "PAYMENT-SIGNATURE" in init.headers
+        ? Promise.resolve(Response.json({ error: "resource_unavailable", session: session.id, closing: true }, { status: 503 }))
+        : realFetch(input, init),
+    );
+    try {
+      const refused = session.topUp({ seconds: 5 });
+      await expect(refused).rejects.toMatchObject({ status: 503, body: { error: "resource_unavailable" } });
+      await expect(refused).rejects.toThrow(/unavailable/);
+      await expect(refused).rejects.not.toThrow(/may still land/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(client.remainingBudget()).toBe(10_000n);
+    expect(session.cost).toBe(30_000n);
+    expect(session.paidUntil).toBe(before);
+  });
+
+  it("says the resource is unavailable when the gate refuses the offers request with 503 resource_unavailable", async () => {
+    const client = createStintClient({ signer: buyer, policy });
+    vi.stubGlobal("fetch", () =>
+      Promise.resolve(Response.json({ error: "resource_unavailable", session: "x" }, { status: 503 })),
+    );
+    try {
+      const refused = client.open(gate.url, { seconds: 30 });
+      await expect(refused).rejects.toMatchObject({ status: 503, body: { error: "resource_unavailable" } });
+      await expect(refused).rejects.toThrow(/The resource is unavailable/);
+      await expect(refused).rejects.not.toThrow(/Expected 402/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(gate.payments).toHaveLength(0);
+  });
+
+  it("keeps the usual message for any other answer that is not a 402", async () => {
+    const client = createStintClient({ signer: buyer, policy });
+    vi.stubGlobal("fetch", () => Promise.resolve(Response.json({ error: "boom" }, { status: 503 })));
+    try {
+      await expect(client.open(gate.url, { seconds: 30 })).rejects.toThrow(/Expected 402 from .*, got 503/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  describe("when the resource cannot start (spec §7.3, §9.3)", () => {
+    it("reports that the session was closed without the minimum, and keeps only what it paid locked", async () => {
+      gate.provisionFails = true;
+      const client = createStintClient({ signer: buyer, policy });
+
+      const error = await client.open(gate.url, { seconds: 30 }).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(StintError);
+      expect((error as StintError).status).toBe(503);
+      expect((error as StintError).message).toMatch(/^The resource is unavailable: .*closed without the minimum charge \(paid 8000, refunded 22000\)/);
+      expect((error as StintError).body).toMatchObject({ error: "resource_unavailable", paid: "8000", refunded: "22000" });
+      expect(client.remainingBudget()).toBe(32_000n); // 40,000 less the 8,000 the close paid
+    });
+
+    it("keeps the whole deposit locked while the gate is still closing the session", async () => {
+      gate.provisionFails = true;
+      gate.closeSettlement = { success: false, errorReason: "simulation_failed", transaction: "", network: NETWORK };
+      const client = createStintClient({ signer: buyer, policy });
+
+      const error = await client.open(gate.url, { seconds: 30 }).catch((caught: unknown) => caught);
+
+      expect((error as StintError).message).toMatch(/^The resource is unavailable: .*the gate is closing it without the minimum charge/);
+      expect((error as StintError).body).toMatchObject({ error: "resource_unavailable", closing: true });
+      expect(client.remainingBudget()).toBe(10_000n);
+    });
+
+    it("never frees more than the deposit, whatever paid the gate reports", async () => {
+      gate.provisionFails = true;
+      const realFetch = globalThis.fetch;
+      // A gate that reports more paid than the deposit: the budget never holds more than the deposit for the session.
+      vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+        const response = await realFetch(input, init);
+        if (response.status !== 503) return response;
+        const body = (await response.json()) as Record<string, unknown>;
+        return Response.json({ ...body, paid: "999999999" }, { status: 503 });
+      });
+      const client = createStintClient({ signer: buyer, policy });
+
+      try {
+        const error = await client.open(gate.url, { seconds: 30 }).catch((caught: unknown) => caught);
+        expect((error as StintError).status).toBe(503);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
+      expect(client.remainingBudget()).toBe(10_000n); // the 30,000 deposit stays locked, not 999,999,999
+    });
+
+    it("names the close's transaction when the gate cannot read its amounts, and keeps the whole deposit locked", async () => {
+      gate.provisionFails = true;
+      gate.hideClosedEvent = true;
+      const client = createStintClient({ signer: buyer, policy });
+
+      const error = await client.open(gate.url, { seconds: 30 }).catch((caught: unknown) => caught);
+
+      expect((error as StintError).message).toMatch(/^The resource is unavailable: .*closed without the minimum charge in transaction sig$/);
+      expect(client.remainingBudget()).toBe(10_000n);
+    });
   });
 });

@@ -1,13 +1,14 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { generateKeyPairSigner, type Address, type KeyPairSigner } from "@solana/kit";
-import { CloseKind, type ClosedEvent, type Session } from "@lxfoundry/stint-program-client";
+import { CloseKind, STINT_PROGRAM_ADDRESS, parseCloseInstruction, type ClosedEvent, type Session } from "@lxfoundry/stint-program-client";
 import {
   USDC_DEVNET,
   buildOpenTransaction,
   buildTopUpTransaction,
   createSessionToken,
   encodePaymentSignatureHeader,
+  inspectTransaction,
   readElapsedPayload,
   readElapsedRequirements,
   type PaymentPayload,
@@ -19,6 +20,13 @@ import { WebSocket } from "ws";
 import { createGate, type EndReason, type Gate, type GateChain, type GateConfig, type SessionInfo, type Timers } from "../src/index.js";
 
 export const NOW_MS = 1_800_000_000_000;
+
+/** The `CloseKind` of the `stint.close` in a close payload, read from the transaction's instruction data. */
+export function closeKindOf(payload: PaymentPayload): CloseKind {
+  const tx = inspectTransaction(readElapsedPayload(payload)!.transaction)!;
+  const close = tx.instructions.find((instruction) => instruction.programAddress === STINT_PROGRAM_ADDRESS)!;
+  return parseCloseInstruction(close as Parameters<typeof parseCloseInstruction>[0]).data.kind;
+}
 
 /** The gate's session clock, in milliseconds. Tests move it. */
 export interface FakeClock {
@@ -117,7 +125,7 @@ export interface Harness {
   readonly chain: GateChain;
 }
 
-export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" | "endRetrySeconds" | "readRetry"> = {}): Promise<Harness> {
+export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" | "endRetrySeconds" | "readRetry" | "closeOnOutage"> = {}): Promise<Harness> {
   const buyer = await generateKeyPairSigner();
   const authorizer = await generateKeyPairSigner();
   const seller = await generateKeyPairSigner();

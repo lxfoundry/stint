@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { createSolanaRpcSubscriptions, type Rpc, type SolanaRpcApi } from "@solana/kit";
 import type { GateStartOptions } from "@lxfoundry/stint-conformance";
 import { STINT_PROGRAM_ADDRESS } from "@lxfoundry/stint-program-client";
-import { startStream, type RunningStream, type StreamConfig } from "@lxfoundry/stint-example-stream";
+import { createStreamAdapter, startStream, type RunningStream, type StreamConfig } from "@lxfoundry/stint-example-stream";
 import { startFacilitator as runFacilitator, type FacilitatorConfig, type RunningFacilitator } from "@lxfoundry/stint-facilitator";
-import { createFacilitatorClient, createRpcChain } from "@lxfoundry/stint-gate";
+import { createFacilitatorClient, createRpcChain, type ResourceAdapter } from "@lxfoundry/stint-gate";
 import { SOLANA_DEVNET, USDC_DEVNET, type RetryOptions, type Terms } from "@lxfoundry/stint-x402";
 import type { HarnessKey } from "../fixtures/keys.js";
 import { SUBSCRIPTIONS_PROGRAM_ADDRESS } from "../fixtures/programs.js";
@@ -117,6 +117,16 @@ async function letSocketsClose(): Promise<void> {
   for (let hop = 0; hop < 2; hop++) await new Promise((resolve) => setImmediate(resolve));
 }
 
+/** The stream's adapter, but its `provision` always throws: a resource that cannot start (scenario 10). */
+function unableToStart(adapter: ResourceAdapter<null>): ResourceAdapter<null> {
+  return {
+    ...adapter,
+    provision: async () => {
+      throw new Error("the resource cannot start");
+    },
+  };
+}
+
 /** Kora, the facilitator with its sweeper, and the example stream with its gate, against the network at `rpcUrl`. */
 export async function startServices(options: ServicesOptions): Promise<Services> {
   const stops: (() => Promise<void> | void)[] = [];
@@ -192,9 +202,13 @@ export async function startServices(options: ServicesOptions): Promise<Services>
     const startGate = async (options: GateStartOptions = {}): Promise<void> => {
       if (running || stopped) return;
       const ahead = options.sessionClockAheadMs ?? 0;
+      let config: StreamConfig = streamConfig;
       // Its idle and end timers fire `ahead` early; the chain's clock still decides every amount.
-      const config: StreamConfig =
-        ahead === 0 ? streamConfig : { ...streamConfig, gate: { ...streamConfig.gate, sessionClock: () => Date.now() + ahead } };
+      if (ahead !== 0) config = { ...config, gate: { ...config.gate, sessionClock: () => Date.now() + ahead } };
+      // Every `provision()` throws: the gate closes each session it opens, waiving the minimum.
+      if (options.provisionFails) {
+        config = { ...config, adapter: unableToStart(createStreamAdapter(createSolanaRpcSubscriptions(config.rpcWsUrl))) };
+      }
       const started = await startOnFreedPort(() => startStream({ ...config, port }));
       // A stop that landed during the start's tries found no gate to stop: this one would run on, with nothing to stop it.
       if (stopped) return started.stop();

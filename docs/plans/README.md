@@ -32,7 +32,7 @@ the earlier stages confirmed (spec §14) and the versions they pinned, instead o
 | 5 | Top-up | 4, 34 | — | [05-top-up.md](05-top-up.md) |
 | 6 | Session tokens and adoption | 8, 20, 35 | — | [06-tokens-and-adoption.md](06-tokens-and-adoption.md) |
 | 7 | Fallback closes: unilateral, sponsored, without the gate or the facilitator | 7, 15, 24, 25 | — | [07-fallback-closes.md](07-fallback-closes.md) (part 1: the sponsored close, scenario 15); [07-fallback-closes-part-2.md](07-fallback-closes-part-2.md) (part 2: the client's fallback closes and the gate's drop of a session another party closed, scenarios 7, 24 and 25) |
-| 8 | Closes that protect the buyer: outage and admin, `WaiveMinimum` | 10, 30 | — | |
+| 8 | Closes that protect the buyer: outage and admin, `WaiveMinimum` | 10, 30 | — | [08-resource-outage.md](08-resource-outage.md) (part 1: `WaiveMinimum` and the resource outage, scenario 10) |
 | 9 | Account edge cases: `409 refund_account_closed`, a closed `receiver_token` recreated by a close, frozen accounts | 21, 27, 28 | — | |
 | 10 | Resilience: several gate instances, gate restarts, client restarts, lost settlement replies | 11, 23, 29, 33 | — | |
 | 11 | Allowance funding | 12 | 3; 6 completed with a real pull (stage 0 checked only that the program runs) | [11-allowance-funding.md](11-allowance-funding.md) |

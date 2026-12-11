@@ -272,6 +272,11 @@ describe("session tools (spec §9.5)", () => {
     [4402, "The session has ended: the paid time ran out (4402)"],
     [4410, "The session was closed (4410)"],
   ];
+  /** 4503 is sent when an outage begins, before its close confirms: no top-up, but the session may still need a close. */
+  const OUTAGE: [number, string] = [
+    4503,
+    "The resource is unavailable: the session is closed, or being closed, without the minimum charge (4503)",
+  ];
 
   /** Opens a session and connects it. `dropWith` closes the connection from the gate's side, as the gate does when it ends a session. */
   async function connected() {
@@ -320,6 +325,50 @@ describe("session tools (spec §9.5)", () => {
     await expect(refused).rejects.toBeInstanceOf(ToolError);
     await expect(refused).rejects.toThrow(text);
     expect(session.settlements()).toBe(before);
+  });
+
+  it("still attempts a close of a session the gate dropped with 4503, and reports it closed", async () => {
+    const session = await connected();
+    const before = session.settlements();
+    await session.dropWith(OUTAGE[0]);
+
+    expect(await session.closeAll()).toEqual({ closed: [session.sessionId], failed: [] });
+
+    expect(session.settlements()).toBe(before + 1);
+  });
+
+  it("neither closes nor fails a session the gate dropped with 4503 and had already closed, when its own close finds the session gone", async () => {
+    const session = await connected();
+    await session.dropWith(OUTAGE[0]);
+    // The gate's outage close confirmed: the gate no longer answers a close, and the facilitator's node shows no session.
+    gate!.gateDown = true;
+    gate!.sessionOpen = false;
+
+    expect(await session.closeAll()).toEqual({ closed: [], failed: [] });
+  });
+
+  it("still reports as failed a session the gate dropped with 4503 when its close fails for another reason", async () => {
+    const session = await connected();
+    await session.dropWith(OUTAGE[0]);
+    gate!.gateDown = true;
+    gate!.facilitatorDown = true;
+
+    const outcome = await session.closeAll();
+
+    expect(outcome.closed).toEqual([]);
+    expect(outcome.failed).toHaveLength(1);
+    expect(outcome.failed[0]?.sessionId).toBe(session.sessionId);
+  });
+
+  it("still closes a session the gate dropped with 4503 when asked to", async () => {
+    const session = await connected();
+    const before = session.settlements();
+    await session.dropWith(OUTAGE[0]);
+
+    const receipt = await session.tools.stint_close_session.run({ sessionId: session.sessionId });
+
+    expect(receipt.transaction).toEqual(expect.any(String));
+    expect(session.settlements()).toBe(before + 1);
   });
 
   /**
@@ -465,7 +514,7 @@ describe("session tools (spec §9.5)", () => {
     expect(session.settlements()).toBe(2); // the open and the close
   });
 
-  it.each(ENDED)("refuses to top up a session the gate ended with %s, without asking the gate", async (code, message) => {
+  it.each([...ENDED, OUTAGE])("refuses to top up a session the gate ended with %s, without asking the gate", async (code, message) => {
     const session = await connected();
     await session.dropWith(code);
 

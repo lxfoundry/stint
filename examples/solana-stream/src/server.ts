@@ -1,7 +1,7 @@
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createSolanaRpcSubscriptions } from "@solana/kit";
-import { createGate, type GateConfig } from "@lxfoundry/stint-gate";
+import { createGate, type Gate, type GateConfig, type ResourceAdapter } from "@lxfoundry/stint-gate";
 import { sendJson } from "@lxfoundry/stint-x402";
 import { createStreamAdapter } from "./adapter.js";
 
@@ -20,6 +20,8 @@ export interface StreamConfig {
   readonly rpcWsUrl: string;
   /** The gate's configuration, but its origin and adapter, which the stream supplies. */
   readonly gate: Omit<GateConfig<null>, "origin" | "adapter">;
+  /** The resource adapter the gate calls. Default: the stream's own (`createStreamAdapter`), on `rpcWsUrl`. */
+  readonly adapter?: ResourceAdapter<null>;
   /**
    * An HTML page answered to `GET /` and `HEAD /`, such as a page that says what the deployment sells and how to buy
    * it. Without one, `/` is a 404 like any other path the gate does not serve.
@@ -29,6 +31,8 @@ export interface StreamConfig {
 
 export interface RunningStream {
   readonly url: string;
+  /** The gate the stream mounts: the host reports a failure of the resource through it (`reportOutage`, spec §7.6). */
+  readonly gate: Gate;
   stop(): Promise<void>;
 }
 
@@ -68,7 +72,7 @@ export async function startStream(config: StreamConfig): Promise<RunningStream> 
   const gate = createGate({
     ...config.gate,
     origin: publicOrigin ?? url,
-    adapter: createStreamAdapter(createSolanaRpcSubscriptions(config.rpcWsUrl)),
+    adapter: config.adapter ?? createStreamAdapter(createSolanaRpcSubscriptions(config.rpcWsUrl)),
   });
 
   server.on("request", (request, response) => {
@@ -93,6 +97,7 @@ export async function startStream(config: StreamConfig): Promise<RunningStream> 
 
   return {
     url,
+    gate,
     stop: async () => {
       await gate.close();
       server.closeAllConnections();

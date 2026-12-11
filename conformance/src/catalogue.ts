@@ -7,6 +7,7 @@ import { failedPayment } from "./scenarios/06-failed-payment.js";
 import { unilateralClose } from "./scenarios/07-unilateral-close.js";
 import { tokenRefusals } from "./scenarios/08-token-refusals.js";
 import { disconnectAndGrace } from "./scenarios/09-disconnect-and-grace.js";
+import { resourceOutage } from "./scenarios/10-resource-outage.js";
 import { allowanceFunding } from "./scenarios/12-allowance-funding.js";
 import { mismatchedPayload } from "./scenarios/13-mismatched-payload.js";
 import { samePaymentTwice } from "./scenarios/14-same-payment-twice.js";
@@ -57,7 +58,7 @@ export const catalogue: readonly Scenario[] = [
   required(7, "Unilateral on-chain close", unilateralClose),
   required(8, "Token: expired, wrong aud, wrong purpose, replayed", tokenRefusals),
   required(9, "Disconnect past the grace period; reconnect within it; never connect", disconnectAndGrace),
-  pending(10, "Resource outage", ["stack"], "ownStack"),
+  required(10, "Resource outage", resourceOutage, ["stack"], "ownStack"),
   pending(11, "Two gate instances, reconnecting elsewhere", ["stack"], "ownStack"),
   required(12, "Allowance funding", allowanceFunding, ["allowance"]),
   required(13, "Payment whose accepted differs by one byte; x402Version 1", mismatchedPayload),

@@ -347,7 +347,9 @@ export function createDemo(options: DemoOptions): Demo {
     }
     const code = tools.closeCode(id);
     if (code !== undefined) session.closeCode = code;
-    if (code === 4410) {
+    if (code === 4410 || code === 4503) {
+      // 4503: the resource became unavailable and the gate is closing the session, or has closed it, without the minimum charge.
+      if (code === 4503) say(`the resource is unavailable: the gate closed session ${id}'s connection (4503) and is closing the session without the minimum charge`);
       session.state = "ended";
       session.endedAt ??= seconds(now());
       return lookUpClose(true);

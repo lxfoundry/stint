@@ -1,5 +1,5 @@
 import { createServer } from "node:net";
-import { createSessionTools, createStintClient } from "@lxfoundry/stint-client";
+import { StintError, createSessionTools, createStintClient } from "@lxfoundry/stint-client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { newBuyer } from "../src/fixtures/buyers.js";
 import { startLocalChain, type LocalChain } from "../src/targets/chain.js";
@@ -82,6 +82,36 @@ describe("the services of a stack, run against the local chain", () => {
     expect(own.stream.url).toBe(url);
     expect(await reportedTimeLeft(url)).toBeGreaterThanOrEqual(25);
   }, 90_000);
+
+  /** A client for a new buyer, on the local chain. */
+  async function newClient() {
+    const buyer = await newBuyer(chain.network.rpc, chain.keys.mintAuthority.signer, 1_000_000n);
+    return createStintClient({
+      signer: buyer.signer,
+      policy: { maxRate: 10_000n, maxPerSession: 1_000_000n, budget: { amount: 1_000_000n, periodSeconds: 3_600 } },
+    });
+  }
+
+  it("starts a gate whose resource cannot start when asked to, and an ordinary one at the next start", async () => {
+    const own = await start();
+    const url = own.stream.url;
+    await own.stopGate();
+    await own.startGate({ provisionFails: true });
+
+    const error = await (await newClient()).open(url, { seconds: 30 }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(StintError);
+    expect((error as StintError).status).toBe(503);
+    expect((error as StintError).body).toMatchObject({ error: "resource_unavailable" });
+
+    await own.stopGate();
+    await own.startGate();
+    expect(await openAndClose(url)).toBe(30_000n);
+  }, 90_000);
+
+  it("reports an outage to the gate that is current, which closes the session", async () => {
+    const session = await (await newClient()).open(services.stream.url, { seconds: 30 });
+    expect(await services.stream.gate.reportOutage(session.id)).toBe("closed");
+  }, 60_000);
 
   it("stops the gate and starts it again on the same URL, with the facilitator and Kora as they were", async () => {
     const { kora, facilitator } = services;
