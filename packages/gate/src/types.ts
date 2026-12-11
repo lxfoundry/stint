@@ -12,7 +12,10 @@ export interface SessionInfo {
   readonly paidUntil: bigint;
 }
 
-/** Why a session ended, as `teardown` receives it. `idle`: no connection came back within `idleCloseSeconds`. */
+/**
+ * Why a session ended, as `teardown` receives it. `idle`: no connection came back within `idleCloseSeconds`. `admin`: the
+ * resource asked the gate to close it (`Gate.closeByResource`, the admin port: spec §7.7).
+ */
 export type EndReason = "closed" | "expired" | "idle" | "outage" | "admin" | "closedElsewhere";
 
 /** The close codes the gate sends on a connection it drops (spec §7.4). */
@@ -29,6 +32,21 @@ export const CLOSE_CODES = { PAID_TIME_ENDED: 4402, SESSION_CLOSED: 4410, RESOUR
  *   instead.
  */
 export type OutageOutcome = "closed" | "closing" | "ignored" | "unknown";
+
+/**
+ * What `Gate.closeByResource` did (spec §7.3, §7.7):
+ * - `closed`: the session has ended. When the gate's close, or a close already in flight that it joined, ended it: that
+ *   close's `transaction`, with its `paid` and `refunded` when its `Closed` event could be read. Neither when another
+ *   party's close ended it;
+ * - `closing`: the session is in outage, its connections are dropped, and its close did not confirm: the gate tries it
+ *   again until the session ends;
+ * - `unknown`: as for `reportOutage`: this gate does not track the session, the session has ended, the gate has stopped,
+ *   or the session's `provision()` is still running.
+ */
+export type ResourceCloseOutcome =
+  | { readonly status: "closed"; readonly paid?: bigint; readonly refunded?: bigint; readonly transaction?: string }
+  | { readonly status: "closing" }
+  | { readonly status: "unknown" };
 
 /** The timers the gate arms (spec §12.4). A test replaces them to fire one on demand. */
 export interface Timers {
