@@ -43,6 +43,16 @@ export interface GateStartOptions {
 /** What the gate did with an outage reported to it (spec §7.6): the session ended, is being closed, the gate ignores outages, or it does not track the session. */
 export type OutageReport = "closed" | "closing" | "ignored" | "unknown";
 
+/**
+ * The gate's admin port's answer to `POST /admin/sessions/:id/close` (spec §7.7): `200` with the close's `paid`,
+ * `refunded` and `transaction`, `202` while the gate tries the close again, `401` without the resource's key, `404` for a
+ * session the gate does not track.
+ */
+export interface AdminCloseAnswer {
+  readonly status: number;
+  readonly body: Record<string, unknown>;
+}
+
 /** What a scenario may do to the services that the target runs (spec §12.2). */
 export interface StackControl {
   /** The facilitator's rent payer: its sweeper signs closes as this key, and a session that names it as rent payer is the sweeper's. */
@@ -63,6 +73,11 @@ export interface StackControl {
    * default `closeOnOutage`, it drops the session's connections with 4503 and closes it, waiving the minimum charge.
    */
   reportOutage(session: Address): Promise<OutageReport>;
+  /**
+   * Asks the gate that is running, through its admin port, to close `session` (spec §7.7), as the resource does: with the
+   * resource's key, which the harness holds, or with `options.key` in its place.
+   */
+  closeByResource(session: Address, options?: { readonly key?: string }): Promise<AdminCloseAnswer>;
 }
 
 /** A session opened straight on the program, with no gate and no facilitator: nothing of the stack holds it. */

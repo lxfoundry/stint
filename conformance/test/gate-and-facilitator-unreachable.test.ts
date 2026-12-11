@@ -11,6 +11,7 @@ const recording = (calls: string[]): StackControl => ({
   stopFacilitator: async () => void calls.push("stop facilitator"),
   startFacilitator: async () => void calls.push("start facilitator"),
   reportOutage: async () => "unknown",
+  closeByResource: async () => ({ status: 404, body: { error: "unknown_session" } }),
 });
 
 describe("whileGateAndFacilitatorStopped", () => {

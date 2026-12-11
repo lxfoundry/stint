@@ -1,3 +1,4 @@
+import { createServer, type AddressInfo } from "node:net";
 import { generateKeyPairSigner } from "@solana/kit";
 import type { FacilitatorClient, GateChain } from "@lxfoundry/stint-gate";
 import { HEADERS, SOLANA_DEVNET, USDC_DEVNET, decodePaymentRequiredHeader } from "@lxfoundry/stint-x402";
@@ -143,5 +144,52 @@ describe("the gate the stream mounts", () => {
   it("is exposed, so the host can report an outage of the resource to it", async () => {
     stream = await startStream({ rpcWsUrl: NO_NODE, gate: await gateConfig() });
     expect(await stream.gate.reportOutage((await generateKeyPairSigner()).address)).toBe("unknown");
+  });
+});
+
+describe("the stream's admin port", () => {
+  const KEY = "resource-key-for-the-example-stream-0001";
+  let stream: RunningStream | undefined;
+  afterEach(async () => {
+    await stream?.stop();
+    stream = undefined;
+  });
+
+  it("is off without admin settings", async () => {
+    stream = await startStream({ rpcWsUrl: NO_NODE, gate: await gateConfig() });
+    expect(stream.adminUrl).toBeUndefined();
+  });
+
+  it("listens on loopback with the given keys, closes through the stream's gate, and stops with the stream", async () => {
+    stream = await startStream({ rpcWsUrl: NO_NODE, gate: await gateConfig(), admin: { auth: { method: "key", keys: [KEY] } } });
+    const adminUrl = stream.adminUrl!;
+    expect(adminUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    const session = (await generateKeyPairSigner()).address;
+    const close = (key: string) => fetch(`${adminUrl}/admin/sessions/${session}/close`, { method: "POST", headers: { authorization: `Bearer ${key}` } });
+
+    expect((await close("another-key-that-is-long-enough-0000000")).status).toBe(401);
+    const answer = await close(KEY);
+    expect(answer.status).toBe(404);
+    expect(await answer.json()).toEqual({ error: "unknown_session" });
+
+    await stream.stop();
+    stream = undefined;
+    await expect(close(KEY)).rejects.toThrow();
+  });
+
+  it("refuses a key that is too short, and leaves nothing running", async () => {
+    // A port that was free a moment ago: the refused stream must give it back.
+    const port = await new Promise<number>((resolve) => {
+      const probe = createServer().listen(0, "127.0.0.1", () => {
+        const { port } = probe.address() as AddressInfo;
+        probe.close(() => resolve(port));
+      });
+    });
+    await expect(
+      startStream({ rpcWsUrl: NO_NODE, port, gate: await gateConfig(), admin: { auth: { method: "key", keys: ["short"] } } }),
+    ).rejects.toThrow("at least 32 characters");
+
+    stream = await startStream({ rpcWsUrl: NO_NODE, port, gate: await gateConfig() });
+    expect(new URL(stream.url).port).toBe(String(port));
   });
 });

@@ -1,4 +1,5 @@
 import { createServer } from "node:net";
+import { generateKeyPairSigner } from "@solana/kit";
 import { StintError, createSessionTools, createStintClient } from "@lxfoundry/stint-client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { newBuyer } from "../src/fixtures/buyers.js";
@@ -112,6 +113,24 @@ describe("the services of a stack, run against the local chain", () => {
     const session = await (await newClient()).open(services.stream.url, { seconds: 30 });
     expect(await services.stream.gate.reportOutage(session.id)).toBe("closed");
   }, 60_000);
+
+  it("closes a session through the admin port of the gate that is running, with the resource's key alone", async () => {
+    // A restarted gate has a new admin port: the close must reach it, not the first gate's.
+    await services.stopGate();
+    try {
+      await expect(services.closeByResource((await generateKeyPairSigner()).address)).rejects.toThrow("no gate is running");
+    } finally {
+      // The next tests need a gate, whatever happened here.
+      await services.startGate();
+    }
+    const session = await (await newClient()).open(services.stream.url, { seconds: 30 });
+
+    expect((await services.closeByResource(session.id, "not-the-resource-key-0123456789abcdefghij")).status).toBe(401);
+    const answer = await services.closeByResource(session.id);
+
+    expect(answer.status).toBe(200);
+    expect(answer.body).toMatchObject({ session: session.id, transaction: expect.any(String) });
+  }, 90_000);
 
   it("stops the gate and starts it again on the same URL, with the facilitator and Kora as they were", async () => {
     const { kora, facilitator } = services;

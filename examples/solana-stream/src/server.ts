@@ -1,7 +1,7 @@
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createSolanaRpcSubscriptions } from "@solana/kit";
-import { createGate, type Gate, type GateConfig, type ResourceAdapter } from "@lxfoundry/stint-gate";
+import { createAdminServer, createGate, type AdminAuth, type AdminServer, type Gate, type GateConfig, type ResourceAdapter } from "@lxfoundry/stint-gate";
 import { sendJson } from "@lxfoundry/stint-x402";
 import { createStreamAdapter } from "./adapter.js";
 
@@ -23,6 +23,11 @@ export interface StreamConfig {
   /** The resource adapter the gate calls. Default: the stream's own (`createStreamAdapter`), on `rpcWsUrl`. */
   readonly adapter?: ResourceAdapter<null>;
   /**
+   * The gate's admin port (spec §7.7), on `127.0.0.1` whatever `host` says, at `port` (default 0, a free one). Absent:
+   * no admin port. A key shorter than 32 characters throws, and nothing the stream started stays running.
+   */
+  readonly admin?: { readonly auth: AdminAuth; readonly port?: number };
+  /**
    * An HTML page answered to `GET /` and `HEAD /`, such as a page that says what the deployment sells and how to buy
    * it. Without one, `/` is a 404 like any other path the gate does not serve.
    */
@@ -33,6 +38,8 @@ export interface RunningStream {
   readonly url: string;
   /** The gate the stream mounts: the host reports a failure of the resource through it (`reportOutage`, spec §7.6). */
   readonly gate: Gate;
+  /** The admin port's URL, when the stream was given `admin`. */
+  readonly adminUrl?: string;
   stop(): Promise<void>;
 }
 
@@ -94,11 +101,23 @@ export async function startStream(config: StreamConfig): Promise<RunningStream> 
   server.on("upgrade", (request, socket, head) => {
     if (!gate.handleUpgrade(request, socket, head)) socket.destroy();
   });
+  let admin: AdminServer | undefined;
+  try {
+    admin = config.admin && (await createAdminServer(gate, { auth: config.admin.auth, port: config.admin.port, log: config.gate.log }));
+  } catch (error) {
+    // A mistake in the admin keys: nothing the stream started stays running.
+    await gate.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    throw error;
+  }
 
   return {
     url,
     gate,
+    ...(admin === undefined ? {} : { adminUrl: admin.url }),
     stop: async () => {
+      await admin?.close();
       await gate.close();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
