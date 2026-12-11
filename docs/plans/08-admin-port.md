@@ -22,8 +22,8 @@ served alone and gets the rest back. Scenario 30, "The resource closes a session
   so that mutual TLS can be added without changing the key's configuration.
 - **The key check is shared.** The facilitator already checks its API keys in constant time over SHA-256 digests. That
   check moves to `@lxfoundry/stint-x402`, and the facilitator and the admin port both use it.
-- **The client does not change.** It already reads `4503` as "closed, or being closed": a top-up is refused, a close still
-  runs.
+- **The client's behaviour does not change.** It already reads `4503` as "closed, or being closed": a top-up is refused,
+  a close still runs. Only the message it gives the agent for `4503` names the second cause, as the spec's row does.
 - **Harness:** the example stream starts the admin port when given keys and exposes its URL. The services generate a
   random key per run. `StackControl` gains `closeByResource(session, { key })`, and scenario 30 runs it with a wrong key,
   then with the right one.
@@ -103,6 +103,7 @@ Kora 2.0.5 for the scenarios. No program change.
 | `conformance/src/scenarios/10-resource-outage.ts` | Modify | Imports `assertWaived` |
 | `conformance/src/scenarios/30-admin-close.ts` | Create | Scenario 30 |
 | `conformance/src/catalogue.ts`, `conformance/test/catalogue.test.ts` | Modify | Scenario 30 required |
+| `packages/client/src/tools.ts`, `packages/client/test/tools.test.ts` | Modify | The `4503` message names the resource's close |
 | `docs/specs/stint-system.md`, `README.md`, `docs/plans/README.md` | Modify | What was built |
 
 ---
@@ -438,6 +439,35 @@ describe("a close the resource asks for (spec §7.3, §7.7)", () => {
     h.timers.fire(outageTimers()[0]!);
     await expect.poll(() => h.calls.teardown).toEqual(["outage"]);
   });
+
+  it("joins its own close when asked twice: one close is sent", async () => {
+    const { session } = await open();
+    h.fail.settleClose = true;
+
+    expect(await h.gate.closeByResource(session)).toEqual({ status: "closing" });
+    expect(await h.gate.closeByResource(session)).toEqual({ status: "closing" });
+
+    expect(closes()).toHaveLength(1);
+    h.fail.settleClose = false;
+    h.timers.fire(outageTimers()[0]!);
+    await expect.poll(() => h.calls.teardown).toEqual(["admin"]);
+  });
+
+  it("keeps the reason admin when an outage is reported afterwards, even with closeOnOutage false", async () => {
+    await stop(h);
+    h = await startHarness({ closeOnOutage: false });
+    const { session } = await open();
+    h.fail.settleClose = true;
+    expect(await h.gate.closeByResource(session)).toEqual({ status: "closing" });
+
+    // The session is in outage already: the report joins its close rather than being ignored.
+    expect(await h.gate.reportOutage(session)).toBe("closing");
+
+    expect(closes()).toHaveLength(1);
+    h.fail.settleClose = false;
+    h.timers.fire(outageTimers()[0]!);
+    await expect.poll(() => h.calls.teardown).toEqual(["admin"]);
+  });
 });
 ```
 
@@ -516,7 +546,8 @@ In the `Gate` interface, after `  reportOutage(session: Address): Promise<Outage
    * The resource asks the gate to end `session` (spec §7.3, §7.7). The session enters outage as on `reportOutage`, whatever
    * `closeOnOutage` says, since the resource asked for it: its connections are dropped with `4503`, and it is closed
    * waiving the minimum charge, tried again until that lands; it ends with the reason `admin`. Resolves once the first
-   * attempt has confirmed or failed. `createAdminServer` serves it on the admin port.
+   * attempt has confirmed or failed, and, when it confirmed, after `teardown(…, "admin")` has run: a resource must not make
+   * its `teardown` wait for this call. `createAdminServer` serves it on the admin port.
    */
   closeByResource(session: Address): Promise<ResourceCloseOutcome>;
 ```
@@ -720,7 +751,7 @@ git commit -m "Close a session waiving the minimum when its resource asks for it
   - `200 {session, paid?, refunded?, transaction?}` (`closed`);
   - `202 {session, closing: true}` (`closing`);
   - `404 {error: "unknown_session"}` (`unknown`, or an id that is not an address);
-  - `401 {error: "unauthorized"}` without a known key, before anything else;
+  - `401 {error: "unauthorized"}` without a known key, before anything else, logged as `{ event: "admin_unauthorized" }`;
   - `404 {error: "not_found"}` on another path;
   - `405 {error: "method_not_allowed"}` with `Allow: POST` for another method;
   - `500 {error: "internal"}` when the gate throws.
@@ -819,6 +850,9 @@ describe("the admin port (spec §7.7)", () => {
     const unprefixed = await fetch(`${server!.url}${closePath(session)}`, { method: "POST", headers: { authorization: KEY } });
     expect(unprefixed.status).toBe(401);
     expect(asked).toEqual([]);
+    // Each refusal is logged, without the key that was sent.
+    expect(logs).toEqual(Array.from({ length: 5 }, () => ({ event: "admin_unauthorized" })));
+    expect(JSON.stringify(logs)).not.toContain(KEY.slice(0, -1));
   });
 
   it("checks the key before the path, the method and the session: a caller without one learns nothing of the routes", async () => {
@@ -905,7 +939,8 @@ import type { ResourceCloseOutcome } from "./types.js";
 
 /**
  * How the resource proves that a command is its own (spec §7.7). `key`: a bearer key, any of `keys`, so that a key can be
- * replaced without a moment when neither works. Mutual TLS is the other method the specification allows.
+ * replaced without a moment when neither works. Mutual TLS is the other method the specification allows: it is added as a
+ * second member of this union, `| { readonly method: "mtls"; … }`, and the key's configuration stays as it is.
  */
 export type AdminAuth = { readonly method: "key"; readonly keys: readonly string[] };
 
@@ -918,7 +953,7 @@ export interface AdminServerOptions {
   readonly host?: string;
   /** 0 (the default) picks a free port. */
   readonly port?: number;
-  /** Where the port logs an error. A key is never logged. */
+  /** Where the port logs an error, and each refused request (`admin_unauthorized`). A key is never logged. */
   readonly log?: (entry: Record<string, unknown>) => void;
 }
 
@@ -979,7 +1014,11 @@ export async function createAdminServer(gate: Pick<Gate, "closeByResource">, opt
     const header = request.headers.authorization;
     const key = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : undefined;
     // Before anything else: without a known key, nothing is said about the routes or the sessions.
-    if (key === undefined || !isKnownKey(key, keys)) return sendJson(response, 401, { error: "unauthorized" });
+    if (key === undefined || !isKnownKey(key, keys)) {
+      // Refusals are logged, so that a resource with the wrong key, or a caller probing the port, shows; the key is not.
+      log({ event: "admin_unauthorized" });
+      return sendJson(response, 401, { error: "unauthorized" });
+    }
     const match = CLOSE_PATH.exec(new URL(request.url ?? "/", "http://admin").pathname);
     if (!match) return sendJson(response, 404, { error: "not_found" });
     if (request.method !== "POST") return sendJson(response, 405, { error: "method_not_allowed" }, { allow: "POST" });
@@ -1190,7 +1229,9 @@ that ends it), add:
 Run: `pnpm --filter @lxfoundry/stint-example-stream test server && pnpm --filter @lxfoundry/stint-conformance typecheck`
 Expected: FAIL. The stream has no `adminUrl` (`.toMatch() expects to receive a string, but got undefined`), the stream
 with a short key starts (`promise resolved … instead of rejecting`), and the conformance types have no `AdminCloseAnswer`.
-The test "is off without admin settings" passes already: it guards the default.
+The test "is off without admin settings" passes already: it guards the default. The new test of `e2e/test/services.test.ts`
+is not run here: it starts a local network, and until Step 5 it does not typecheck, since `Services` has no
+`closeByResource`. Step 6 runs it.
 
 - [ ] **Step 3: The stream's admin port**
 
@@ -1329,6 +1370,13 @@ import { createSolanaRpcSubscriptions, type Address, type Rpc, type SolanaRpcApi
 import type { AdminCloseAnswer, GateStartOptions } from "@lxfoundry/stint-conformance";
 ```
 
+After the line `const RESTART_DELAY_MS = 200;`, add:
+
+```ts
+/** How long `closeByResource` waits for the admin port's answer: the gate answers once its close is confirmed and read. */
+const ADMIN_CALL_TIMEOUT_MS = 60_000;
+```
+
 In `Services`, after `  readonly stream: RunningStream;`, add:
 
 ```ts
@@ -1374,7 +1422,14 @@ with:
       if (running === undefined) throw new Error("no gate is running");
       const adminUrl = running.adminUrl;
       if (adminUrl === undefined) throw new Error("the gate runs without its admin port");
-      const response = await fetch(`${adminUrl}/admin/sessions/${session}/close`, { method: "POST", headers: { authorization: `Bearer ${key}` } });
+      // Bounded, so that a gate that hangs in its close fails here, naming the admin call.
+      const response = await fetch(`${adminUrl}/admin/sessions/${session}/close`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}` },
+        signal: AbortSignal.timeout(ADMIN_CALL_TIMEOUT_MS),
+      }).catch((error: unknown) => {
+        throw new Error(`the admin port's close of ${session} did not answer: ${error instanceof Error ? error.message : String(error)}`);
+      });
       return { status: response.status, body: (await response.json()) as Record<string, unknown> };
     };
     let stopping: Promise<void> | undefined;
@@ -1557,7 +1612,8 @@ Create `conformance/src/scenarios/30-admin-close.ts`:
 
 ```ts
 import type { Address } from "@solana/kit";
-import { expectEqual, waitFor } from "../assert.js";
+import { fetchMaybeSession } from "@lxfoundry/stint-program-client";
+import { expectEqual, expectTrue, waitFor } from "../assert.js";
 import { awaitClose } from "../closes.js";
 import { buyerClient, closePollMs, sessionSeconds } from "../helpers.js";
 import { readOpenedSession } from "../sessions.js";
@@ -1566,6 +1622,11 @@ import { assertWaived } from "../waived.js";
 
 /** How soon after the command the gate must have dropped the connection. */
 const DROP_WITHIN_MS = 5_000;
+/**
+ * How long the scenario watches the connection after a refused command: a drop would show within it. Short, since the
+ * session must still be inside its minimum duration when it closes, for the waiver to show.
+ */
+const REFUSED_WAIT_MS = 500;
 /** How long the scenario looks for the close on-chain: the gate answers once it is confirmed, so it is there already. */
 const CLOSE_WITHIN_MS = 30_000;
 /** A key of the right length that the gate was not given. */
@@ -1591,12 +1652,19 @@ export async function resourceClosesSession(context: ScenarioContext): Promise<v
   try {
     const refused = await stack.closeByResource(session.id, { key: WRONG_KEY });
     expectEqual(refused.status, 401, "a command without the resource's key is refused");
+    // A close frame the gate sent would arrive within this wait.
+    await new Promise((resolve) => setTimeout(resolve, REFUSED_WAIT_MS));
     expectEqual(code, undefined, "and it changes nothing: the connection stays open");
+    const account = await fetchMaybeSession(context.rpc, session.id, { commitment: "confirmed" });
+    expectTrue(account.exists, "and the session is still open on-chain");
 
-    const answer = await stack.closeByResource(session.id);
-    expectEqual(answer.status, 200, "the gate answers once its close is confirmed");
+    // Not awaited yet, so that the drop is timed from the command, not from the answer. That the drop comes before the
+    // close confirms is the gate's unit tests' to check: here both orders land within the wait.
+    const answering = stack.closeByResource(session.id);
     await waitFor(() => code !== undefined, DROP_WITHIN_MS, "the gate drops the connection within 5 s of the command");
     expectEqual(code, 4503, "the connection is dropped with 4503: the resource has ended the session");
+    const answer = await answering;
+    expectEqual(answer.status, 200, "the gate answers once its close is confirmed");
 
     const body = answer.body as { session?: Address; paid?: string; refunded?: string; transaction?: string };
     expectEqual(body.session, session.id, "the answer names the session");
@@ -1657,14 +1725,40 @@ git commit -m "Run scenario 30, a close through the admin port, as required"
 
 ---
 
-### Task 6: The spec, the README and the plans
+### Task 6: The spec, the client's message, the README and the plans
 
 **Files:**
 - Modify: `docs/specs/stint-system.md`, `README.md`, `docs/plans/README.md`
+- Modify: `packages/client/src/tools.ts`
+- Test: `packages/client/test/tools.test.ts`
 
-- [ ] **Step 1: Section 7.3**
+- [ ] **Step 1: Sections 7.1 and 7.3**
 
-Replace the row:
+In 7.1, in the row of `POST /sessions/:id/top-up?seconds=N`, replace:
+
+```markdown
+`503 resource_unavailable` (the resource has failed and the session is closing: section 7.3)
+```
+
+with:
+
+```markdown
+`503 resource_unavailable` (the resource has failed, or has ended the session, and the session is closing: section 7.3)
+```
+
+and in the row of `GET /sessions/:id/ws`, replace:
+
+```markdown
+`503` (the gate is stopping, or the resource has failed)
+```
+
+with:
+
+```markdown
+`503` (the gate is stopping, or the resource has failed or has ended the session)
+```
+
+In 7.3, replace the row:
 
 ```markdown
 | Admin command (section 7.7) | Drop connections (`4410`); close | `WaiveMinimum` |
@@ -1723,7 +1817,8 @@ with:
     Across hosts it belongs on a private network, or behind a proxy that ends TLS.
   - A resource key is sent as `Authorization: Bearer <key>`. The gate accepts any of a list of
     keys, so that a key can be replaced without a moment when neither works. It compares them in
-    constant time, and never logs them. A key is at least 32 characters long.
+    constant time, and never logs them; it logs each refused request, without the key. A key is
+    at least 32 characters long.
   - The answers: `200 {session, paid, refunded, transaction}` once the close is confirmed
     (`{session, transaction}` when its `Closed` event cannot be read, `{session}` when another
     party's close ended the session); `202 {session, closing: true}` while the close has not
@@ -1782,14 +1877,65 @@ with:
 [08-resource-outage.md](08-resource-outage.md) (part 1: `WaiveMinimum` and the resource outage, scenario 10); [08-admin-port.md](08-admin-port.md) (part 2: the admin port, scenario 30) |
 ```
 
-- [ ] **Step 6: Check and commit**
+- [ ] **Step 6: The client's message for `4503`**
+
+The message the session tools give the agent after a `4503` drop follows the 7.4 row. In
+`packages/client/test/tools.test.ts`, replace:
+
+```ts
+    "The resource is unavailable: the session is closed, or being closed, without the minimum charge (4503)",
+```
+
+with:
+
+```ts
+    "The resource is unavailable, or has ended the session: the session is closed, or being closed, without the minimum charge (4503)",
+```
+
+Run: `pnpm --filter @lxfoundry/stint-client test tools`
+Expected: FAIL, the tool still gives the old message.
+
+In `packages/client/src/tools.ts`, replace:
+
+```ts
+  [RESOURCE_UNAVAILABLE, "The resource is unavailable: the session is closed, or being closed, without the minimum charge (4503)"],
+```
+
+with:
+
+```ts
+  [
+    RESOURCE_UNAVAILABLE,
+    "The resource is unavailable, or has ended the session: the session is closed, or being closed, without the minimum charge (4503)",
+  ],
+```
+
+and replace:
+
+```ts
+/** The close code with which a gate drops a connection when an outage begins, before its close confirms (spec §7.4). */
+```
+
+with:
+
+```ts
+/**
+ * The close code with which a gate drops a connection when an outage begins, or the resource ends the session, before its
+ * close confirms (spec §7.4).
+ */
+```
+
+Run: `pnpm --filter @lxfoundry/stint-client test tools`
+Expected: PASS.
+
+- [ ] **Step 7: Check and commit**
 
 Run: `pnpm typecheck && pnpm test`
 Expected: PASS.
 
 ```bash
-git add docs/specs/stint-system.md README.md docs/plans/README.md
-git commit -m "Describe the admin port in the specification and the README"
+git add docs/specs/stint-system.md README.md docs/plans/README.md packages/client/src/tools.ts packages/client/test/tools.test.ts
+git commit -m "Describe the admin port in the specification, the README and the client's 4503 message"
 ```
 
 ---
