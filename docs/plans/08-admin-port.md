@@ -15,7 +15,7 @@ served alone and gets the rest back. Scenario 30, "The resource closes a session
   `WaiveMinimum` close tried again until it lands, connects and top-ups refused with `503`, every close the gate makes
   waiving the minimum. A new `Gate.closeByResource(session)` enters that state with a close plan of its own
   (`WaiveMinimum`, reason `admin`, code `4503`), whatever `closeOnOutage` says, since the resource asked for it. The
-  outage state records which plan it runs, so the session ends with the reason `admin`.
+  outage close and its retries carry the plan the outage started with, so the session ends with the reason `admin`.
 - **The admin port is a separate listener.** `createAdminServer(gate, options)` in `packages/gate` serves
   `POST /admin/sessions/:id/close` on its own port, on `127.0.0.1` unless told otherwise. It authenticates with a resource
   key, `Authorization: Bearer <key>`, one of a list. `auth` is a choice of method, of which the key is the only one built,
@@ -91,7 +91,7 @@ Kora 2.0.5 for the scenarios. No program change.
 | `packages/x402/src/index.ts` | Modify | Exports them |
 | `apps/facilitator/src/server.ts` | Modify | Uses the shared check |
 | `packages/gate/src/types.ts` | Modify | `ResourceCloseOutcome`; the `admin` reason's doc |
-| `packages/gate/src/gate.ts` | Modify | `closeByResource`; the outage state records its close plan |
+| `packages/gate/src/gate.ts` | Modify | `closeByResource`; the outage close carries its close plan |
 | `packages/gate/test/resource-close.test.ts` | Create | Unit tests of `closeByResource` |
 | `packages/gate/src/admin.ts`, `packages/gate/test/admin.test.ts` | Create | The admin port |
 | `packages/gate/src/index.ts` | Modify | Exports the new names |
@@ -376,6 +376,20 @@ describe("a close the resource asks for (spec §7.3, §7.7)", () => {
     expect(closes()).toEqual([]);
   });
 
+  it("answers unknown, and sends no close, while it ends a session another party closed", async () => {
+    const { session } = await open();
+    let release!: () => void;
+    h.hold.lastClose = new Promise<void>((resolve) => (release = resolve));
+    // The account is gone: the gate looks up the close that removed it, and is held there.
+    h.watchers.get(session)!.onChange(undefined);
+
+    expect(await h.gate.closeByResource(session)).toEqual({ status: "unknown" });
+
+    release();
+    await expect.poll(() => h.calls.teardown).toEqual(["closedElsewhere"]);
+    expect(closes()).toEqual([]);
+  });
+
   it("answers closing when the close fails, refuses connects and top-ups meanwhile, and tries again until it lands", async () => {
     const { session, closed } = await openConnected();
     h.fail.settleClose = true;
@@ -481,7 +495,7 @@ with:
 export type { EndReason, GateConfig, OutageOutcome, ResourceAdapter, ResourceCloseOutcome, SessionInfo, Timers } from "./types.js";
 ```
 
-- [ ] **Step 4: The outage state records its close plan**
+- [ ] **Step 4: The outage close carries its close plan**
 
 In `packages/gate/src/gate.ts`, replace:
 
@@ -505,13 +519,6 @@ In the `Gate` interface, after `  reportOutage(session: Address): Promise<Outage
    * attempt has confirmed or failed. `createAdminServer` serves it on the admin port.
    */
   closeByResource(session: Address): Promise<ResourceCloseOutcome>;
-```
-
-In the `Tracked` interface, after `  outageRetry?: { since: number; delayMs: number };`, add:
-
-```ts
-  /** The close the outage sends, set with `outage`: `OUTAGE_CLOSE`, or `ADMIN_CLOSE` when the resource asked for it. */
-  outagePlan?: ClosePlan;
 ```
 
 After the line `const OUTAGE_CLOSE: ClosePlan = { kind: CloseKind.WaiveMinimum, reason: "outage", code: CLOSE_CODES.RESOURCE_UNAVAILABLE };`,
@@ -579,14 +586,25 @@ with:
    */
   function startOutage(tracked: Tracked<U>, plan: ClosePlan): Promise<CloseOutcome | undefined> {
     if (tracked.outage) return tracked.outage;
-    tracked.outagePlan = plan;
     disarm(tracked, "idle");
     for (const socket of tracked.connections) socket.close(plan.code, "resource unavailable");
-    return (tracked.outage = outageClose(tracked));
+    return (tracked.outage = outageClose(tracked, plan));
   }
 ```
 
 In `outageClose`, replace:
+
+```ts
+  async function outageClose(tracked: Tracked<U>): Promise<CloseOutcome | undefined> {
+```
+
+with:
+
+```ts
+  async function outageClose(tracked: Tracked<U>, plan: ClosePlan): Promise<CloseOutcome | undefined> {
+```
+
+then replace:
 
 ```ts
       outcome = await (tracked.closing ??= startClose(tracked, OUTAGE_CLOSE));
@@ -595,7 +613,45 @@ In `outageClose`, replace:
 with:
 
 ```ts
-      outcome = await (tracked.closing ??= startClose(tracked, tracked.outagePlan ?? OUTAGE_CLOSE));
+      outcome = await (tracked.closing ??= startClose(tracked, plan));
+```
+
+and replace:
+
+```ts
+    if (!outcome?.ended && !tracked.ended) retryOutage(tracked);
+```
+
+with:
+
+```ts
+    if (!outcome?.ended && !tracked.ended) retryOutage(tracked, plan);
+```
+
+Replace the function `retryOutage` and its comment:
+
+```ts
+  /** Arms the next try of the outage close, on the end close's waits (`backOff`). */
+  function retryOutage(tracked: Tracked<U>): void {
+    const retry = (tracked.outageRetry ??= { since: sessionClock(), delayMs: endRetryMs });
+    arm(tracked, "outage", sessionClock() + backOff(retry), async (again) => {
+      again.outage = outageClose(again);
+      await again.outage;
+    });
+  }
+```
+
+with:
+
+```ts
+  /** Arms the next try of the outage close, with the plan the outage started with, on the end close's waits (`backOff`). */
+  function retryOutage(tracked: Tracked<U>, plan: ClosePlan): void {
+    const retry = (tracked.outageRetry ??= { since: sessionClock(), delayMs: endRetryMs });
+    arm(tracked, "outage", sessionClock() + backOff(retry), async (again) => {
+      again.outage = outageClose(again, plan);
+      await again.outage;
+    });
+  }
 ```
 
 In `reportOutage`, replace `      await startOutage(tracked);` with `      await startOutage(tracked, OUTAGE_CLOSE);`.
@@ -765,6 +821,16 @@ describe("the admin port (spec §7.7)", () => {
     expect(asked).toEqual([]);
   });
 
+  it("checks the key before the path, the method and the session: a caller without one learns nothing of the routes", async () => {
+    await start();
+    const session = await anySession();
+
+    expect((await post(`/sessions/${session}/close`)).status).toBe(401);
+    expect((await post(closePath(session), undefined, "GET")).status).toBe(401);
+    expect((await post(closePath("not-an-address"))).status).toBe(401);
+    expect(asked).toEqual([]);
+  });
+
   it("accepts each of its keys, so that a key can be replaced without a moment when neither works", async () => {
     await start({ auth: { method: "key", keys: [KEY, NEXT_KEY] } });
     const session = await anySession();
@@ -806,6 +872,8 @@ describe("the admin port (spec §7.7)", () => {
     expect(String(error)).toContain("at least 32 characters");
     expect(String(error)).not.toContain(short);
     await expect(createAdminServer(gate, { auth: { method: "mtls" } as never })).rejects.toThrow("authentication method");
+    // 32 characters is enough.
+    await (await createAdminServer(gate, { auth: { method: "key", keys: ["x".repeat(32)] } })).close();
   });
 
   it("stops listening when closed", async () => {
@@ -993,7 +1061,20 @@ git commit -m "Serve the resource's close on a private admin port authenticated 
 
 - [ ] **Step 1: Write the failing tests**
 
-In `examples/solana-stream/test/server.test.ts`, at the end of the file, add:
+In `examples/solana-stream/test/server.test.ts`, replace:
+
+```ts
+import { generateKeyPairSigner } from "@solana/kit";
+```
+
+with:
+
+```ts
+import { createServer, type AddressInfo } from "node:net";
+import { generateKeyPairSigner } from "@solana/kit";
+```
+
+and at the end of the file, add:
 
 ```ts
 
@@ -1027,10 +1108,20 @@ describe("the stream's admin port", () => {
     await expect(close(KEY)).rejects.toThrow();
   });
 
-  it("refuses a key that is too short", async () => {
+  it("refuses a key that is too short, and leaves nothing running", async () => {
+    // A port that was free a moment ago: the refused stream must give it back.
+    const port = await new Promise<number>((resolve) => {
+      const probe = createServer().listen(0, "127.0.0.1", () => {
+        const { port } = probe.address() as AddressInfo;
+        probe.close(() => resolve(port));
+      });
+    });
     await expect(
-      startStream({ rpcWsUrl: NO_NODE, gate: await gateConfig(), admin: { auth: { method: "key", keys: ["short"] } } }),
+      startStream({ rpcWsUrl: NO_NODE, port, gate: await gateConfig(), admin: { auth: { method: "key", keys: ["short"] } } }),
     ).rejects.toThrow("at least 32 characters");
+
+    stream = await startStream({ rpcWsUrl: NO_NODE, port, gate: await gateConfig() });
+    expect(new URL(stream.url).port).toBe(String(port));
   });
 });
 ```
@@ -1055,12 +1146,35 @@ and after the line `    expectTypeOf<GateStartOptions["provisionFails"]>().toEqu
     expectTypeOf<AdminCloseAnswer>().toEqualTypeOf<{ readonly status: number; readonly body: Record<string, unknown> }>();
 ```
 
-In `e2e/test/services.test.ts`, after the test "reports an outage to the gate that is current, which closes the session"
-(the line `  }, 60_000);` that ends it), add:
+In `e2e/test/services.test.ts`, replace:
+
+```ts
+import { createServer } from "node:net";
+import { StintError, createSessionTools, createStintClient } from "@lxfoundry/stint-client";
+```
+
+with:
+
+```ts
+import { createServer } from "node:net";
+import { generateKeyPairSigner } from "@solana/kit";
+import { StintError, createSessionTools, createStintClient } from "@lxfoundry/stint-client";
+```
+
+and after the test "reports an outage to the gate that is current, which closes the session" (the line `  }, 60_000);`
+that ends it), add:
 
 ```ts
 
-  it("closes a session through the admin port of the gate that is current, with the resource's key alone", async () => {
+  it("closes a session through the admin port of the gate that is running, with the resource's key alone", async () => {
+    // A restarted gate has a new admin port: the close must reach it, not the first gate's.
+    await services.stopGate();
+    try {
+      await expect(services.closeByResource((await generateKeyPairSigner()).address)).rejects.toThrow("no gate is running");
+    } finally {
+      // The next tests need a gate, whatever happened here.
+      await services.startGate();
+    }
     const session = await (await newClient()).open(services.stream.url, { seconds: 30 });
 
     expect((await services.closeByResource(session.id, "not-the-resource-key-0123456789abcdefghij")).status).toBe(401);
@@ -1068,14 +1182,15 @@ In `e2e/test/services.test.ts`, after the test "reports an outage to the gate th
 
     expect(answer.status).toBe(200);
     expect(answer.body).toMatchObject({ session: session.id, transaction: expect.any(String) });
-  }, 60_000);
+  }, 90_000);
 ```
 
 - [ ] **Step 2: Run them to see them fail**
 
 Run: `pnpm --filter @lxfoundry/stint-example-stream test server && pnpm --filter @lxfoundry/stint-conformance typecheck`
-Expected: FAIL. The stream has no `adminUrl` (`expected undefined to match …`), and the conformance types have no
-`AdminCloseAnswer`.
+Expected: FAIL. The stream has no `adminUrl` (`.toMatch() expects to receive a string, but got undefined`), the stream
+with a short key starts (`promise resolved … instead of rejecting`), and the conformance types have no `AdminCloseAnswer`.
+The test "is off without admin settings" passes already: it guards the default.
 
 - [ ] **Step 3: The stream's admin port**
 
@@ -1220,8 +1335,8 @@ In `Services`, after `  readonly stream: RunningStream;`, add:
   /** The key the gate's admin port accepts: the resource's, which the harness holds (spec §12.2). New for each run. */
   readonly adminKey: string;
   /**
-   * Asks the gate that is current, through its admin port, to close `session` (spec §7.7), with `adminKey`, or `key` in its
-   * place. Resolves with the port's answer.
+   * Asks the gate that is running, through its admin port, to close `session` (spec §7.7), with `adminKey`, or `key` in its
+   * place. Resolves with the port's answer; throws when no gate is running.
    */
   closeByResource(session: Address, key?: string): Promise<AdminCloseAnswer>;
 ```
@@ -1255,8 +1370,9 @@ with:
 ```ts
     stops.unshift(stopGate);
     const closeByResource = async (session: Address, key: string = adminKey): Promise<AdminCloseAnswer> => {
-      // A restarted gate has a new admin port: the current stream's.
-      const adminUrl = latest.adminUrl;
+      // A restarted gate has a new admin port: the running stream's. A stopped gate has none.
+      if (running === undefined) throw new Error("no gate is running");
+      const adminUrl = running.adminUrl;
       if (adminUrl === undefined) throw new Error("the gate runs without its admin port");
       const response = await fetch(`${adminUrl}/admin/sessions/${session}/close`, { method: "POST", headers: { authorization: `Bearer ${key}` } });
       return { status: response.status, body: (await response.json()) as Record<string, unknown> };
@@ -1428,9 +1544,12 @@ import type { ScenarioContext, StackControl } from "../types.js";
 import { assertWaived } from "../waived.js";
 ```
 
-and delete, from the same file, the type `Waived` and the function `assertWaived` with their comments, from
-`/** What \`assertWaived\` needs to know of a session. */` to the closing `}` of `assertWaived`, and the blank line
-after it.
+and delete two pieces of the same file, keeping `whileProvisionFails`, which sits between them and which scenario 10
+and `conformance/test/resource-outage.test.ts` use:
+- the type `Waived` with its comment, from `/** What \`assertWaived\` needs to know of a session. */` to the end of
+  the type, and the blank line after it;
+- the function `assertWaived` with its comment, from its comment's first line to its closing `}`, and the blank line
+  after it.
 
 - [ ] **Step 4: The scenario**
 
@@ -1609,7 +1728,9 @@ with:
     (`{session, transaction}` when its `Closed` event cannot be read, `{session}` when another
     party's close ended the session); `202 {session, closing: true}` while the close has not
     confirmed and the gate keeps trying; `404 unknown_session` for a session the gate does not
-    track, or has ended, and from a stopped gate; `401` without a known key, before anything else.
+    track, has ended, or is still provisioning, for an id that is not an address, and from a
+    stopped gate. `401 unauthorized` without a known key comes before anything else, then
+    `404 not_found` for another path and `405` (with `Allow: POST`) for another method.
 ```
 
 - [ ] **Step 4: Sections 12.2 and 12.7**
