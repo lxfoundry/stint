@@ -1,20 +1,17 @@
 import type { Address } from "@solana/kit";
 import { StintError } from "@lxfoundry/stint-client";
-import { CloseKind, type Session } from "@lxfoundry/stint-program-client";
-import { tokenBalanceChanges } from "@lxfoundry/stint-x402";
+import type { Session } from "@lxfoundry/stint-program-client";
 import { expectEqual, expectTrue, waitFor } from "../assert.js";
-import { awaitClose, type FoundClose } from "../closes.js";
+import { awaitClose } from "../closes.js";
 import { buyerClient, closePollMs, sessionSeconds } from "../helpers.js";
 import { readOpenedSession } from "../sessions.js";
-import type { Buyer, ScenarioContext, StackControl } from "../types.js";
+import type { ScenarioContext, StackControl } from "../types.js";
+import { assertWaived } from "../waived.js";
 
 /** How soon after the outage is reported the gate must have dropped the connection (spec §12.7). */
 const DROP_WITHIN_MS = 5_000;
 /** How long the scenario looks for an outage close on-chain: the gate sends it as soon as the resource fails. */
 const CLOSE_WITHIN_MS = 30_000;
-
-/** What `assertWaived` needs to know of a session. */
-type Waived = Pick<Session, "startedAt" | "rate" | "minSeconds" | "receiverAuthorizer">;
 
 /**
  * Runs `work` on a gate whose resource cannot start, then starts an ordinary gate again, whatever happened. The gate is the
@@ -30,25 +27,6 @@ export async function whileProvisionFails<T>(stack: StackControl, work: () => Pr
     await stack.stopGate();
     await stack.startGate();
   }
-}
-
-/**
- * The close waived the minimum: the receiver authorizer signed it, it charged `rate × elapsed` alone, and it refunded the
- * rest to the buyer.
- */
-async function assertWaived(context: ScenarioContext, found: FoundClose, session: Waived, buyer: Buyer): Promise<void> {
-  const { event } = found;
-  expectEqual(event.kind, CloseKind.WaiveMinimum, "the close waives the minimum");
-  expectEqual(event.closedBy, session.receiverAuthorizer, "the gate's receiver authorizer signed the close: only it may waive the minimum");
-  const elapsed = event.at - session.startedAt;
-  expectEqual(event.claimed + event.owed, session.rate * elapsed, "the receiver is paid for the time served alone, rate × elapsed");
-  // On the local network the close comes within a second or two of the open, before minSeconds, so the waiver shows in the
-  // charge: a Standard close would have charged minSeconds. A public network can take longer than that to get there.
-  if (context.target.name === "local") {
-    expectTrue(elapsed < BigInt(session.minSeconds), "the close came before minSeconds, so the minimum was waived");
-  }
-  const changes = await tokenBalanceChanges(context.rpc, found.signature, context.readRetry);
-  expectEqual(changes.get(buyer.usdcAccount), event.refunded, "the buyer is refunded the rest");
 }
 
 /** First half: the resource fails while a connection is open. */

@@ -21,6 +21,7 @@ import { exampleAgentTask } from "./scenarios/22-example-agent-task.js";
 import { gateUnreachableAtClose } from "./scenarios/24-gate-unreachable-at-close.js";
 import { gateAndFacilitatorUnreachableAtClose } from "./scenarios/25-gate-and-facilitator-unreachable-at-close.js";
 import { expiredSessionNobodyCloses } from "./scenarios/26-expired-session-nobody-closes.js";
+import { resourceClosesSession } from "./scenarios/30-admin-close.js";
 import { durationsOutOfBounds } from "./scenarios/32-durations-out-of-bounds.js";
 import { topUpWhileClosingAtExpiry } from "./scenarios/34-top-up-while-closing.js";
 import { adoptedSession } from "./scenarios/35-adopted-session.js";
@@ -78,7 +79,7 @@ export const catalogue: readonly Scenario[] = [
   pending(27, "The seller has closed its receiver_token before a close that pays it", ["stack"], "ownStack"),
   pending(28, "A payout account, then the vault, frozen", ["chain", "stack"], "ownStack"),
   pending(29, "The buyer's process restarts with a session open"),
-  pending(30, "The resource closes a session through the admin port", ["stack"]),
+  required(30, "The resource closes a session through the admin port", resourceClosesSession, ["stack"]),
   pending(31, "Network time moved forward to the end of maxSeconds", ["chain", "stack"], "ownNetwork"),
   required(32, "Durations out of bounds", durationsOutOfBounds),
   pending(33, "A settlement reply lost after the transaction lands", ["stack"], "ownStack"),
