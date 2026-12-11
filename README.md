@@ -323,8 +323,8 @@ committed. Back it up.
 
 On devnet the program is `5iCYPqLjCWw5KzQTU6NBUhR2hxg5SWGmS1ctUn3qESvr`, its upgrade authority is
 `3DjL1cy8rLGXbNrHRDHUrUk1RuEsxSLGybL6kMY1oWgZ`, and `scripts/verify-deployment.sh` confirmed that its bytes are
-`target/verifiable/stint.so` as `anchor build --verifiable` built it: 197,680 bytes, sha256
-`9cee476f5fe43ff5d498607902152fc373859f83afaee683245ad597e230366b`. An upgrade changes the hash.
+`target/verifiable/stint.so` as `anchor build --verifiable` built it: 199,472 bytes, sha256
+`ae1bdd4b32e9cb78680d187910490ffa267409222f71373ca6c62bab8f5d2fe0`. An upgrade changes the hash.
 ## Running the scenarios on devnet
 
 `pnpm e2e:devnet` runs the end-to-end scenarios against devnet, with the program deployed by
@@ -351,7 +351,7 @@ watch: it plays no part in any scenario, and the fees that runs spend are the on
 come back to it, apart from the rent, paid once for a seed, of scenario 20's second mint and of the seller's account
 for it.
 
-Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 25, 26, 32, 34, 35 and 36 pass on devnet.
+Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 25, 26, 32, 34, 35 and 36 pass on devnet.
 
 A run checks that the endpoint is devnet and that the program is deployed, then cleans up: it closes
 every session that the seed's keys have open, revokes the allowances they granted, and returns what they hold to
