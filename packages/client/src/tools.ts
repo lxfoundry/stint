@@ -137,7 +137,10 @@ const ENDED_BY_GATE: ReadonlyMap<number, string> = new Map([
   [4410, "The session was closed (4410)"],
 ]);
 
-/** The close code with which a gate drops a connection when an outage begins, before its close confirms (spec §7.4). */
+/**
+ * The close code with which a gate drops a connection when an outage begins, or the resource ends the session, before its
+ * close confirms (spec §7.4).
+ */
 const RESOURCE_UNAVAILABLE = 4503;
 
 /**
@@ -146,7 +149,10 @@ const RESOURCE_UNAVAILABLE = 4503;
  */
 const NO_TOP_UP: ReadonlyMap<number, string> = new Map([
   ...ENDED_BY_GATE,
-  [RESOURCE_UNAVAILABLE, "The resource is unavailable: the session is closed, or being closed, without the minimum charge (4503)"],
+  [
+    RESOURCE_UNAVAILABLE,
+    "The resource is unavailable, or has ended the session: the session is closed, or being closed, without the minimum charge (4503)",
+  ],
 ]);
 
 /** The session tools of spec §9.5, sharing one runtime. */
