@@ -91,7 +91,7 @@ Leaves out:
 | `packages/gate/src/chain.ts` | `GateChain.accountGone`, and its RPC implementation |
 | `packages/gate/test/chain.test.ts` | Tests of `accountGone` over a fake RPC |
 | `packages/gate/test/harness.ts` | The fake chain's `accountGone`: `goneAccounts`, `reads.accountGone`, `fail.accountGone` |
-| `examples/seller/test/seller.test.ts`, `examples/solana-stream/test/server.test.ts` | Their fake chains gain `accountGone` |
+| `examples/seller/test/seller.test.ts`, `examples/solana-stream/test/server.test.ts`, `packages/client/test/gate.ts` | Their fake chains gain `accountGone` |
 | `packages/gate/src/gate.ts` | `refundAccountClosed`, and the `409` in `performClose` |
 | `packages/gate/test/refund-account.test.ts` | New: the gate's `409` |
 | `conformance/src/types.ts` | `DirectChain.closeUsdcAccount` |
@@ -108,7 +108,7 @@ Leaves out:
 **Files:**
 - Modify: `packages/gate/src/chain.ts`
 - Modify: `packages/gate/test/harness.ts`
-- Modify: `examples/seller/test/seller.test.ts`, `examples/solana-stream/test/server.test.ts`
+- Modify: `examples/seller/test/seller.test.ts`, `examples/solana-stream/test/server.test.ts`, `packages/client/test/gate.ts`
 - Test: `packages/gate/test/chain.test.ts`
 
 **Interfaces:**
@@ -181,29 +181,36 @@ and in `createRpcChain`'s `chain` object, after `closedEvent`:
 
 - [ ] **Step 4: Give every fake chain the method**
 
-In `packages/gate/test/harness.ts`:
-- in the `Harness` interface, add to `fail` the member `accountGone: boolean`, to `reads` the member
-  `accountGone: number`, and after `closes` the member:
+In `packages/gate/test/harness.ts`, in the `Harness` interface, add to `fail` the member `accountGone: boolean`, to
+`reads` the member `accountGone: number`, and after `closes: Map<Address, ClosedEvent>;` the member (the code blocks
+of this step are indented as they go in the file):
 
-  ```ts
+```ts
   /** The accounts the fake chain reports gone (`GateChain.accountGone`): a test adds the buyer's refund account here. */
   goneAccounts: Set<Address>;
-  ```
+```
 
-- in `startHarness`, initialise them: `fail: { …, lastClose: false, accountGone: false }`,
-  `reads: { session: 0, closedEvent: 0, lastClose: 0, after: 0, accountGone: 0 }`, and `goneAccounts: new Set()`;
-- in the fake `chain`, after `closedEvent`, add:
+In `startHarness`, initialise them: `fail: { …, lastClose: false, accountGone: false }`,
+`reads: { session: 0, closedEvent: 0, lastClose: 0, after: 0, accountGone: 0 }`, and, after
+`closes: new Map<Address, ClosedEvent>(),`, `goneAccounts: new Set(),`. In the fake `chain`, after `closedEvent`'s
+member, add:
 
-  ```ts
+```ts
     accountGone: async (account) => {
       harness.reads.accountGone++;
       if (harness.fail.accountGone) throw new Error("rpc down");
       return harness.goneAccounts.has(account);
     },
-  ```
+```
 
-In `examples/seller/test/seller.test.ts` and `examples/solana-stream/test/server.test.ts`, add to each fake `chain`, after
-`readSession`:
+Three more fake chains are typed `GateChain`, and must gain the method or `pnpm typecheck` fails. In
+`examples/seller/test/seller.test.ts` and `packages/client/test/gate.ts`, after their `readSession` member, add:
+
+```ts
+      accountGone: async () => false,
+```
+
+In `examples/solana-stream/test/server.test.ts`, after its `readSession` member, add:
 
 ```ts
     accountGone: async () => false,
@@ -219,7 +226,7 @@ Expected: PASS.
 Run `pnpm typecheck && pnpm test`. Expected: PASS.
 
 ```bash
-git add packages/gate/src/chain.ts packages/gate/test/chain.test.ts packages/gate/test/harness.ts examples/seller/test/seller.test.ts examples/solana-stream/test/server.test.ts
+git add packages/gate/src/chain.ts packages/gate/test/chain.test.ts packages/gate/test/harness.ts examples/seller/test/seller.test.ts examples/solana-stream/test/server.test.ts packages/client/test/gate.ts
 git commit -m "Read whether a payout account still exists on the gate's chain"
 ```
 
@@ -394,8 +401,9 @@ describe("a close that would refund a closed refund account (spec §7.3)", () =>
 - [ ] **Step 2: Run them to verify they fail**
 
 Run: `pnpm --filter @lxfoundry/stint-gate exec vitest run test/refund-account.test.ts`
-Expected: FAIL. The tests that expect `409` get `502`; the tests that expect `502` pass already, and the log entry is
-missing.
+Expected: FAIL, 6 of the 8 tests. The tests that expect `409` get `502`; the two that expect `502` and also expect a read
+of `refund_to` (one that finds the account there, one that fails) fail for the missing read; the two that expect no
+read (from `paid_until` on, and another reason) pass already.
 
 - [ ] **Step 3: Implement**
 
@@ -407,7 +415,7 @@ After `const ENDED_MEMORY_MS = 10 * 60_000;` add:
 ```ts
 /** What the `409` tells the buyer (spec §7.1, §7.3). */
 const REFUND_ACCOUNT_CLOSED =
-  "The buyer's refund account is closed, and this close would refund it. The session goes on, and settles at the end of its paid time, when what is left in it goes to the seller.";
+  "The buyer's refund account is closed, and this close would refund it. The session goes on, and settles at the end of its paid time: what is left in it then goes to the seller, unless the refund account exists again by then.";
 ```
 
 Before `performClose`, add:
@@ -508,7 +516,8 @@ payer" (it uses `fundedKey`, `directChainPaidBy`, `buyerWith` and `balanceOf`, w
   });
 ```
 
-If `associatedTokenAddress` is not imported in the file yet, add it to the import from `@lxfoundry/stint-x402`.
+Add `associatedTokenAddress` to the file's import from `@lxfoundry/stint-x402`, which becomes
+`import { associatedTokenAddress, fetchClosedEvent, lamportBalances, tokenBalanceChanges } from "@lxfoundry/stint-x402";`.
 
 - [ ] **Step 2: Run it to verify it fails**
 
@@ -643,8 +652,10 @@ const STRAY = 1n;
 export async function refundAccountClosed(context: ScenarioContext): Promise<void> {
   const direct = context.direct;
   if (!direct) throw new Error("scenario 21 needs a target that provides direct chain access");
-  const buyer = await context.newBuyer(50_000n); // the session costs 20,000 (30,000 on devnet)
-  const session = await buyerClient(buyer).open(context.gateUrl, { seconds: sessionSeconds(context.target, 20) });
+  const buyer = await context.newBuyer(50_000n); // the session costs 30,000 (40,000 on devnet)
+  // Two transactions and a close come between the open and the 2 s margin before paid_until: on devnet each can take
+  // several seconds, and the account's close is retried once after a 2 s pause when a node shows a stale balance.
+  const session = await buyerClient(buyer).open(context.gateUrl, { seconds: sessionSeconds(context.target, 30) });
   const stored = await readOpenedSession(context, session.id);
   const vault = await associatedTokenAddress(session.id, stored.mint);
   const refundTo = await associatedTokenAddress(stored.refundOwner, stored.mint);
@@ -735,7 +746,7 @@ pnpm --filter @lxfoundry/stint-conformance exec vitest run test/catalogue.test.t
 pnpm e2e:local --only=21
 ```
 
-Expected: PASS; scenario 21 passes on `local` in about 25 s.
+Expected: PASS; scenario 21 passes on `local` in about 32 s.
 
 - [ ] **Step 5: Commit (commit level)**
 
@@ -805,7 +816,8 @@ waiver.", add:
 
 ```markdown
 A buyer that has closed its refund account gets `409 refund_account_closed` on a close that would refund it; its
-session goes on and settles at the end of its paid time, when what is left goes to the seller.
+session goes on and settles at the end of its paid time, when what is left goes to the seller unless the account
+exists again by then.
 ```
 
 In "Before a production release", delete the row:
