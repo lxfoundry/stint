@@ -1157,11 +1157,14 @@ replacing the hooks:
   header carries a detached JWS (RFC 7515, appendix F) over the raw body, signed with the same
   keys. Resources reject events older than 5 minutes, and duplicate `eventId`s.
 - **Commands from the resource:** a private admin port on the gate (`POST
-  /admin/sessions/:id/close`), authenticated by mutual TLS or a resource key, lets a resource end
+  /admin/sessions/:id/close`), authenticated by a resource key, lets a resource end
   a session. The gate then closes it on-chain, waiving the minimum charge, and the buyer is
   refunded the unused time (section 7.3, the row "Admin command").
   - The port is a listener of its own, separate from the public routes, on loopback by default.
     Across hosts it belongs on a private network, or behind a proxy that ends TLS.
+  - Mutual TLS is the other method this design allows for the port, as for the gate's other traffic
+    with the resource. The gate implements the key alone: the port's authentication is a choice of
+    method, so that mutual TLS can be added beside the key without changing the key's configuration.
   - A resource key is sent as `Authorization: Bearer <key>`. The gate accepts any of a list of
     keys, so that a key can be replaced without a moment when neither works. It compares them in
     constant time, and never logs them; it logs each refused request, without the key. A key is

@@ -1,7 +1,7 @@
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createSolanaRpcSubscriptions } from "@solana/kit";
-import { createAdminServer, createGate, type AdminAuth, type AdminServer, type Gate, type GateConfig, type ResourceAdapter } from "@lxfoundry/stint-gate";
+import { createAdminServer, createGate, type AdminAuth, type Gate, type GateConfig, type ResourceAdapter } from "@lxfoundry/stint-gate";
 import { sendJson } from "@lxfoundry/stint-x402";
 import { createStreamAdapter } from "./adapter.js";
 
@@ -70,20 +70,37 @@ export async function startStream(config: StreamConfig): Promise<RunningStream> 
   // Checked before the server listens, with nothing to stop: an origin that does not parse, or that is not http or
   // https, throws here. A host and a port without a scheme parses, but its origin is "null", which no token names.
   const publicOrigin = config.origin === undefined ? undefined : httpOrigin(config.origin);
+  // The admin port starts before the public one: a mistake in its keys, or a port already in use, throws before the
+  // stream accepts a request, with nothing to stop. The gate needs the public URL, so it does not exist yet: until it
+  // does, no session can be tracked, and the admin port answers that none is known.
+  let gate: Gate | undefined;
+  const admin =
+    config.admin &&
+    (await createAdminServer(
+      { closeByResource: async (session) => (gate === undefined ? { status: "unknown" } : gate.closeByResource(session)) },
+      { auth: config.admin.auth, port: config.admin.port, log: config.gate.log },
+    ));
   const server = createServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(config.port ?? 0, host, resolve);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(config.port ?? 0, host, resolve);
+    });
+  } catch (error) {
+    // The public port could not open: the admin port does not stay running.
+    await admin?.close();
+    throw error;
+  }
   const url = `http://${host}:${(server.address() as AddressInfo).port}`;
-  const gate = createGate({
+  const mounted = createGate({
     ...config.gate,
     origin: publicOrigin ?? url,
     adapter: config.adapter ?? createStreamAdapter(createSolanaRpcSubscriptions(config.rpcWsUrl)),
   });
+  gate = mounted;
 
   server.on("request", (request, response) => {
-    gate
+    mounted
       .handleRequest(request, response)
       .then((handled) => {
         if (handled) return;
@@ -99,26 +116,16 @@ export async function startStream(config: StreamConfig): Promise<RunningStream> 
       });
   });
   server.on("upgrade", (request, socket, head) => {
-    if (!gate.handleUpgrade(request, socket, head)) socket.destroy();
+    if (!mounted.handleUpgrade(request, socket, head)) socket.destroy();
   });
-  let admin: AdminServer | undefined;
-  try {
-    admin = config.admin && (await createAdminServer(gate, { auth: config.admin.auth, port: config.admin.port, log: config.gate.log }));
-  } catch (error) {
-    // A mistake in the admin keys: nothing the stream started stays running.
-    await gate.close();
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    throw error;
-  }
 
   return {
     url,
-    gate,
+    gate: mounted,
     ...(admin === undefined ? {} : { adminUrl: admin.url }),
     stop: async () => {
       await admin?.close();
-      await gate.close();
+      await mounted.close();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },

@@ -16,8 +16,8 @@ const DROP_WITHIN_MS = 5_000;
 const REFUSED_WAIT_MS = 500;
 /** How long the scenario looks for the close on-chain: the gate answers once it is confirmed, so it is there already. */
 const CLOSE_WITHIN_MS = 30_000;
-/** A key of the right length that the gate was not given. */
-const WRONG_KEY = "not-the-resource-key-0123456789abcdefghijk";
+/** A key of the harness key's length (43 characters) that the gate was not given. */
+const WRONG_KEY = "not-the-resource-key-0123456789abcdefghijkl";
 
 /**
  * Scenario 30 (spec §12.7): the resource closes a session through the gate's admin port. A command without the resource's
