@@ -75,6 +75,7 @@ export async function startLocalStack(): Promise<LocalStack> {
       stopFacilitator: () => services.stopFacilitator(),
       startFacilitator: () => services.startFacilitator(),
       reportOutage: (session) => services.stream.gate.reportOutage(session),
+      closeByResource: (session, options) => services.closeByResource(session, options?.key),
     };
     const target: Target = { name: "local", capabilities: new Set(["chain", "stack", "allowance", "facilitatorApi"]) };
     return {

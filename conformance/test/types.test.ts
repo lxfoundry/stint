@@ -1,6 +1,6 @@
 import type { Address, KeyPairSigner } from "@solana/kit";
 import { describe, expectTypeOf, it } from "vitest";
-import type { Buyer, DirectChain, DirectSession, GateStartOptions, OtherMint, OutageReport, ScenarioContext, StackControl } from "../src/index.js";
+import type { AdminCloseAnswer, Buyer, DirectChain, DirectSession, GateStartOptions, OtherMint, OutageReport, ScenarioContext, StackControl } from "../src/index.js";
 
 describe("the scenario context's members for stack control and direct sessions", () => {
   it("are optional, and exported with the other types", () => {
@@ -30,6 +30,9 @@ describe("the scenario context's members for stack control and direct sessions",
     expectTypeOf<ReturnType<StackControl["reportOutage"]>>().toEqualTypeOf<Promise<OutageReport>>();
     expectTypeOf<Parameters<StackControl["reportOutage"]>>().toEqualTypeOf<[session: Address]>();
     expectTypeOf<GateStartOptions["provisionFails"]>().toEqualTypeOf<boolean | undefined>();
+    expectTypeOf<ReturnType<StackControl["closeByResource"]>>().toEqualTypeOf<Promise<AdminCloseAnswer>>();
+    expectTypeOf<Parameters<StackControl["closeByResource"]>>().toEqualTypeOf<[session: Address, options?: { readonly key?: string }]>();
+    expectTypeOf<AdminCloseAnswer>().toEqualTypeOf<{ readonly status: number; readonly body: Record<string, unknown> }>();
   });
 
   it("describe a gate started with its session clock ahead, and a top-up made straight on the program", () => {

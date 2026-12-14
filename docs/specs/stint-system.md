@@ -957,10 +957,10 @@ sessions it opens with itself. The API key and the limits per key bound that.
 | Endpoint | Purpose | Responses |
 |---|---|---|
 | `POST /sessions?seconds=N` | Open | `402` (offers); `201 {session, paidUntil, wsUrl}`; `202 {session, transaction}` while the settlement is pending; `503 already_processed` (the payment may have landed: below); `503 resource_unavailable {session, paid, refunded, transaction}`, `{session, transaction}` (the close is confirmed but its `Closed` event cannot be read) or `{session, closing: true}` (the payment settled, but the resource could not start: below); `400 invalid_duration` |
-| `POST /sessions/:id/top-up?seconds=N` | Top up | `402` (offers for this session; once the end timer has fired, or when the facilitator answers `session_expired`, the reason `session_expired` with offers for a new session); `200 {paidUntil}`; `202 {transaction}` while the settlement is pending; `503 already_processed` (the payment may have landed: below); `400 invalid_duration` (for a request that carries a payment, the duration is checked only against 1…`maxSeconds`, not against the deposit: a payment sent again after it landed is already in the deposit, and is answered from the facilitator's record, and the facilitator refuses a new one that does not fit with `invalid_amount`. A refused payment is answered `400` too, with the deposit's bounds, as the request for offers is, when none of the durations the request names fits the deposit, its `seconds` or else the seller's menu, which leaves nothing to offer); `404` for a session this gate does not track, and after a top-up settled when the session, read once the chain shows its transaction, is gone or holds another session (section 7.3); `503 resource_unavailable` (the resource has failed and the session is closing: section 7.3); `502` after a top-up settled when the node does not show its transaction within the gate's reads (section 7.3) |
+| `POST /sessions/:id/top-up?seconds=N` | Top up | `402` (offers for this session; once the end timer has fired, or when the facilitator answers `session_expired`, the reason `session_expired` with offers for a new session); `200 {paidUntil}`; `202 {transaction}` while the settlement is pending; `503 already_processed` (the payment may have landed: below); `400 invalid_duration` (for a request that carries a payment, the duration is checked only against 1…`maxSeconds`, not against the deposit: a payment sent again after it landed is already in the deposit, and is answered from the facilitator's record, and the facilitator refuses a new one that does not fit with `invalid_amount`. A refused payment is answered `400` too, with the deposit's bounds, as the request for offers is, when none of the durations the request names fits the deposit, its `seconds` or else the seller's menu, which leaves nothing to offer); `404` for a session this gate does not track, and after a top-up settled when the session, read once the chain shows its transaction, is gone or holds another session (section 7.3); `503 resource_unavailable` (the resource has failed, or has ended the session, and the session is closing: section 7.3); `502` after a top-up settled when the node does not show its transaction within the gate's reads (section 7.3) |
 | `POST /sessions/:id/close` | Normal close, with a `close` token | `200 {paid, refunded, transaction}`, or `200 {transaction}` when the close is confirmed but its `Closed` event cannot be read; `202 {transaction}` while the settlement is pending (the client polls the status until `404`, for at most `closeWaitSeconds`: section 9.3); `401`; `404`; `409 refund_account_closed` (the buyer's `refund_to` is closed and the close would pay it) |
 | `GET /sessions/:id` | Status from the chain, public like the chain. Body: `session`, `paidUntil`, `startedAt`, `deposited`, `claimed`, `rate`, `minSeconds`, `maxSeconds`, a fresh `blockhash` with its `lastValidBlockHeight`, and, as estimates at the gate's session clock (section 7.3), `timeLeft`, `earned` (section 4.2), `due` (what a close then charges in total) and `refundable` (`deposited - max(claimed, due)`). `u64` values are decimal strings. The chain's clock decides the amounts (section 4.2). It works for a session the gate does not track yet. It reads the chain on every call and is not authenticated: a deployment rate-limits it like any public route | `200`; `404` for an address that holds no session, or a session with other terms (section 4.6) |
-| `GET /sessions/:id/ws` | WebSocket upgrade, with a `connect` token | Upgrade; `401`; `402` (the session has ended or is within the margin of its end: offers for a new session); `403`; `404`; `502` (the chain cannot be read for a session the gate does not track); `503` (the gate is stopping, or the resource has failed) |
+| `GET /sessions/:id/ws` | WebSocket upgrade, with a `connect` token | Upgrade; `401`; `402` (the session has ended or is within the margin of its end: offers for a new session); `403`; `404`; `502` (the chain cannot be read for a session the gate does not track); `503` (the gate is stopping, or the resource has failed or has ended the session) |
 | `GET /.well-known/jwks.json` | The gate's assertion keys (section 7.7) | `200` |
 
 - The `201`, `200` and `202` responses to open and top-up carry the `PAYMENT-RESPONSE` header.
@@ -1046,7 +1046,7 @@ not a connection is live.
 | The buyer's close request | Close. Once the close is confirmed, drop connections (`4410`). If its settlement is pending, drop them when the account-closed notification arrives, and if the close's blockhash expires first, build and send the close again, once. If it fails, for example with `409` because `refund_to` is closed, keep them: the session continues | `Standard` |
 | Resource outage, reported by the resource (in middleware mode, `reportOutage(session)`: section 7.6) | With `closeOnOutage`: drop connections (`4503`) before anything else, stop the idle timer, close; the session is in outage. With it off, nothing changes | `WaiveMinimum` |
 | A session in outage, until it ends | A close that does not end the session is tried again on the waits of the end timer's retries (`endRetrySeconds` for 30 s, then twice the previous wait, up to 60 s). Every `Standard` close the gate sends, the buyer's included, waives the minimum instead. A close already in flight when the outage began is joined, and keeps its kind. A connect is answered `503`; a top-up `503 resource_unavailable`, before any payment. The idle timer is not armed again. This also holds when the close fails because the buyer's `refund_to` is closed (the row "A close before `paid_until` fails because ..." below does not apply): the waived close is tried again until `paid_until`, from which the program redirects the refund and the close succeeds | `WaiveMinimum` |
-| Admin command (section 7.7) | Drop connections (`4410`); close | `WaiveMinimum` |
+| Admin command: the resource asks the gate to end the session (section 7.7) | As a resource outage, whatever `closeOnOutage` says, since the resource asked for it: drop connections (`4503`) before anything else, stop the idle timer, close; the session is in outage (the row "A session in outage"), and `teardown` runs with the reason `admin`. A close already in flight is joined, and keeps its kind and its reason. On a session already in outage, the command joins its close, and the session keeps the reason `outage` | `WaiveMinimum` |
 | A top-up seen on the account | Move the end timer | — |
 | End timer fires | Stop forwarding (the gate discards what the resource sends to a connection and what the connection sends to the resource, and forwards both again if the session continues), and stop the idle timer: it does not run while forwarding is stopped, a connection that drops then does not start it, and if the session continues with no connection left, it starts again for `idleCloseSeconds`. A close already in flight when the timer fires is joined with no re-read, and one that starts during the re-read decides the same way: that close, the buyer's or the idle timer's, ends the session with its own reason and code (`4410` for the buyer's), not `4402`. Re-read the session at `confirmed`. If the account is gone, or holds another session (another `started_at`, or terms the gate does not offer: an account opened again at the address after a close, section 4.1), the session the gate tracks has ended: drop its connections (`4402`), with no close. Once the lookup of a close by another party has started (the row "Account closed by another party"), that lookup decides instead, whatever the re-read finds. If `paid_until` moved on the same session, resume forwarding and reset the timer. Otherwise close. On `NotExpired`, re-read the same way: gone or another session, drop the connections (`4402`); `paid_until` moved on the same session (a top-up landed), resume forwarding and reset the timer; neither (the chain's clock is behind), retry. Whatever made a close fail while the session is unchanged, each retry waits `endRetrySeconds` for the first 30 s since the timer first fired at this `paid_until`, then twice the previous wait each time, up to 60 s (or `endRetrySeconds`, if that is longer), until the session ends; a session paid for longer starts again with the short wait. Once the gate's own close is confirmed, drop connections (`4402`) | `AtExpiry` |
 | Account closed by another party: the subscription finds the account gone, or holding another session (section 4.1) | A close of the gate's own in flight decides first: once confirmed, it ends the session with its own reason and code. Otherwise, or if that close does not confirm, stop forwarding at once, answer a new connection, a close or a top-up of the session with `404`, and drop connections, with no close: `4402` if the `Closed` event's `at` is at or after its `paid_until`, since the paid time ran out whoever closed it; otherwise `4410`. The gate lists the session address's transactions at `confirmed`, which still works once the account is gone. It takes the most recent successful one whose inner instructions hold a `Closed` event for this session (section 4.4). Failed transactions and later lamport transfers to the address (S12) can come after the close, so the latest entry alone is not enough. The node's list can lag the notification, so a lookup that finds nothing is repeated for a few seconds at most. If it still finds nothing, or fails, the gate compares its session clock with the last `paid_until` it saw | — |
@@ -1080,7 +1080,7 @@ not a connection is live.
 | `4402` | The paid time has run out and the session is closed. Open a new session to continue |
 | `4410` | Session closed |
 | `4429` | Replaced by a newer connection to this session |
-| `4503` | The resource is unavailable; the session is closed, or being closed, without the minimum charge |
+| `4503` | The resource is unavailable, or has ended the session; the session is closed, or being closed, without the minimum charge |
 
 To continue without a break, a client tops up before the end (section 9.3). A session that has run
 out cannot be extended (section 4.3).
@@ -1120,6 +1120,11 @@ application calls for each session a failure of the resource affects. It resolve
 off) or `unknown` (the gate does not track the session, the session has ended, the gate has
 stopped, or the session's `provision()` is still running: a stopped gate closes nothing, and the sweeper settles the session at its end; a resource that fails while it provisions throws from `provision()` instead).
 
+It also offers `closeByResource(session)`, the admin port's command (section 7.7) for a resource
+in the same process. It resolves with `closed` (the session has ended, with the close's `paid`,
+`refunded` and `transaction` when the gate sent or joined it), `closing` (its close is being tried
+again) or `unknown`, as `reportOutage` does.
+
 **Middleware mode:** the gate runs in the provider's process and hands the application a verified
 `SessionInfo` (`session`, `authority`, `paidUntil`).
 
@@ -1152,9 +1157,25 @@ replacing the hooks:
   header carries a detached JWS (RFC 7515, appendix F) over the raw body, signed with the same
   keys. Resources reject events older than 5 minutes, and duplicate `eventId`s.
 - **Commands from the resource:** a private admin port on the gate (`POST
-  /admin/sessions/:id/close`), authenticated by mutual TLS or a resource key, lets a resource end
+  /admin/sessions/:id/close`), authenticated by a resource key, lets a resource end
   a session. The gate then closes it on-chain, waiving the minimum charge, and the buyer is
-  refunded the unused time.
+  refunded the unused time (section 7.3, the row "Admin command").
+  - The port is a listener of its own, separate from the public routes, on loopback by default.
+    Across hosts it belongs on a private network, or behind a proxy that ends TLS.
+  - Mutual TLS is the other method this design allows for the port, as for the gate's other traffic
+    with the resource. The gate implements the key alone: the port's authentication is a choice of
+    method, so that mutual TLS can be added beside the key without changing the key's configuration.
+  - A resource key is sent as `Authorization: Bearer <key>`. The gate accepts any of a list of
+    keys, so that a key can be replaced without a moment when neither works. It compares them in
+    constant time, and never logs them; it logs each refused request, without the key. A key is
+    at least 32 characters long.
+  - The answers: `200 {session, paid, refunded, transaction}` once the close is confirmed
+    (`{session, transaction}` when its `Closed` event cannot be read, `{session}` when another
+    party's close ended the session); `202 {session, closing: true}` while the close has not
+    confirmed and the gate keeps trying; `404 unknown_session` for a session the gate does not
+    track, has ended, or is still provisioning, for an id that is not an address, and from a
+    stopped gate. `401 unauthorized` without a known key comes before anything else, then
+    `404 not_found` for another path and `405` (with `Allow: POST`) for another method.
 - **Defence in depth:** resources MAY enforce `paidUntil` from the assertion and from `onTopUp`
   themselves, and MAY read the session account on-chain instead of trusting the gate.
 - **A compromised gate key** (receiver authorizer) can close sessions early and waive minimum
@@ -1570,7 +1591,8 @@ run is repeatable.
   address while the facilitator, its sweeper and Kora keep running (scenario 26), start it with its session
   clock running ahead of the wall clock (scenario 34), stop the facilitator, its sweeper included, and start it
   again on the same address while Kora keeps running (scenario 25), start the gate with a resource that cannot
-  start, so that every `provision()` fails, and report an outage of the resource to the gate (scenario 10).
+  start, so that every `provision()` fails, report an outage of the resource to the gate (scenario 10), and close a
+  session through the gate's admin port, with the resource's key or another (scenario 30).
 - **Facilitator API:** the harness can call the facilitator's `/verify` with an API key (section 6.5). Always
   on `local` and `devnet`; on `external` only with `--facilitator` and `--facilitator-key`.
 - **Allowance:** the facilitator accepts an allowance pull as the funding instruction (section
@@ -1805,7 +1827,7 @@ section 12.2.
 | 27 | The seller has closed its `receiver_token` before a close that pays it | Stack | The close recreates it, counted against the seller's API key; the receiver is paid |
 | 28 | A payout account that the close pays is frozen (S10); in a second session, the vault | Chain, Stack | Closes (and, for the vault, claims) fail until the account is thawed, then succeed; the funds stay in the vault meanwhile |
 | 29 | The buyer's process stops with a session open, then restarts: with the same store; and, in a second session, with no store but with an `rpc` | — | The restarted client finds the session (from the store; by a chain lookup) and closes it; refund as in scenario 1 |
-| 30 | The resource closes a session through the gate's admin port | Stack | Connections dropped (`4410`); the close waives the minimum, so only the time served is charged |
+| 30 | The resource closes a session through the gate's admin port, while a connection is open | Stack | A command without the resource's key is refused (`401`) and changes nothing. With the key, the answer is `200` with the close's `paid`, `refunded` and `transaction`; the connection is dropped (`4503`) within 5 s; the session is closed with `WaiveMinimum` by the receiver authorizer: the receiver is paid `rate × elapsed` alone and the buyer refunded the rest |
 | 31 | A session bought for `maxSeconds`, with the network's time moved forward to its end | Chain, Stack | Forwarding stops and the session settles with `AtExpiry` within the timing tolerance, measured on the network's clock |
 | 32 | A duration below `minSeconds`; above `maxSeconds`; a top-up that would take the session past `maxSeconds` | — | `400 invalid_duration` each time; nothing signed, nothing on-chain |
 | 33 | The reply to an open's settlement is lost after the transaction lands: a proxy run by the harness, between the stack and the network, forwards the transaction and drops the reply | Stack | Exactly one session on-chain, charged once; the client ends up with that session, from a retried settlement (section 5.5) or by polling after `settlement_pending` (section 9.3) |

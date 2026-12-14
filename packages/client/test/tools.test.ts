@@ -275,7 +275,7 @@ describe("session tools (spec §9.5)", () => {
   /** 4503 is sent when an outage begins, before its close confirms: no top-up, but the session may still need a close. */
   const OUTAGE: [number, string] = [
     4503,
-    "The resource is unavailable: the session is closed, or being closed, without the minimum charge (4503)",
+    "The resource is unavailable, or has ended the session: the session is closed, or being closed, without the minimum charge (4503)",
   ];
 
   /** Opens a session and connects it. `dropWith` closes the connection from the gate's side, as the gate does when it ends a session. */

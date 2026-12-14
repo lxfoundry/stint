@@ -1,9 +1,8 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { address, createKeyPairSignerFromBytes, createSolanaRpc, isAddress, type Address } from "@solana/kit";
 import { STINT_PROGRAM_ADDRESS } from "@lxfoundry/stint-program-client";
-import { HttpError, SCHEME, X402_VERSION, readJson, sendJson, type Network, type RetryOptions, type SupportedResponse } from "@lxfoundry/stint-x402";
+import { HttpError, SCHEME, X402_VERSION, isKnownKey, keyDigest, readJson, sendJson, type Network, type RetryOptions, type SupportedResponse } from "@lxfoundry/stint-x402";
 import { createCloseInfoSource, createSponsoredCloser } from "./close.js";
 import { createKoraClient } from "./kora.js";
 import { DEFAULT_PRUNE_INTERVAL_MS, createMemoryStore, createRecordPruner, type SettlementStore } from "./records.js";
@@ -47,25 +46,12 @@ export interface RunningFacilitator {
   stop(): Promise<void>;
 }
 
-const digest = (key: string) => createHash("sha256").update(key, "utf8").digest();
-
-/**
- * Whether `presented` is one of the configured keys. Compared in constant time over SHA-256
- * digests, which have one length whatever the keys', and against every key without stopping early.
- */
-function isKnownKey(presented: string, configured: readonly Buffer[]): boolean {
-  const candidate = digest(presented);
-  let found = false;
-  for (const key of configured) found = timingSafeEqual(candidate, key) || found;
-  return found;
-}
-
 export async function startFacilitator(config: FacilitatorConfig): Promise<RunningFacilitator> {
   const kora = createKoraClient(config.kora.url, config.kora.apiKey);
   const feePayer = address((await kora.getPayerSigner()).signer_address);
   const rentPayer = await createKeyPairSignerFromBytes(config.rentPayerSecretKey);
   const log = config.log ?? (() => {});
-  const apiKeys = config.apiKeys.map(digest);
+  const apiKeys = config.apiKeys.map(keyDigest);
   const ctx: FacilitatorContext = {
     rpc: createSolanaRpc(config.rpcUrl),
     network: config.network,
@@ -113,7 +99,7 @@ export async function startFacilitator(config: FacilitatorConfig): Promise<Runni
       const key = request.headers.authorization?.replace(/^Bearer /, "");
       if (!key || !isKnownKey(key, apiKeys)) return sendJson(response, 401, { error: "unauthorized" });
       // A record holds the key's digest, never the key (spec §5.5).
-      const apiKey = digest(key).toString("hex");
+      const apiKey = keyDigest(key).toString("hex");
       const body = await readJson(request);
       const { paymentPayload, paymentRequirements } = (body ?? {}) as Record<string, unknown>;
       if (path === "/verify") {

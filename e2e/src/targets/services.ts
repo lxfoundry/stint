@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { createSolanaRpcSubscriptions, type Rpc, type SolanaRpcApi } from "@solana/kit";
-import type { GateStartOptions } from "@lxfoundry/stint-conformance";
+import { randomBytes, randomUUID } from "node:crypto";
+import { createSolanaRpcSubscriptions, type Address, type Rpc, type SolanaRpcApi } from "@solana/kit";
+import type { AdminCloseAnswer, GateStartOptions } from "@lxfoundry/stint-conformance";
 import { STINT_PROGRAM_ADDRESS } from "@lxfoundry/stint-program-client";
 import { createStreamAdapter, startStream, type RunningStream, type StreamConfig } from "@lxfoundry/stint-example-stream";
 import { startFacilitator as runFacilitator, type FacilitatorConfig, type RunningFacilitator } from "@lxfoundry/stint-facilitator";
@@ -21,6 +21,8 @@ export const TEST_SWEEPER_INTERVAL_MS = 2_000;
 /** How many times a service that starts again tries a port that something still holds, and how long it waits between tries. */
 const RESTART_ATTEMPTS = 10;
 const RESTART_DELAY_MS = 200;
+/** How long `closeByResource` waits for the admin port's answer: the gate answers once its close is confirmed and read. */
+const ADMIN_CALL_TIMEOUT_MS = 60_000;
 
 /** The keys the services run with. */
 export interface ServiceKeys {
@@ -52,6 +54,13 @@ export interface Services {
   readonly facilitatorApiKey: string;
   /** The gate and the example stream that are current: after `stopGate()` and `startGate()`, the new ones, at the same URL. */
   readonly stream: RunningStream;
+  /** The key the gate's admin port accepts: the resource's, which the harness holds (spec §12.2). New for each run. */
+  readonly adminKey: string;
+  /**
+   * Asks the gate that is running, through its admin port, to close `session` (spec §7.7), with `adminKey`, or `key` in its
+   * place. Resolves with the port's answer; throws when no gate is running.
+   */
+  closeByResource(session: Address, key?: string): Promise<AdminCloseAnswer>;
   /**
    * Stops the gate and its connections; the facilitator, its sweeper and Kora keep running. Safe to repeat when the calls are
    * made one after another, not while a `startGate()` is under way: there is no gate to stop yet, and the one that start then
@@ -172,8 +181,11 @@ export async function startServices(options: ServicesOptions): Promise<Services>
       latestFacilitator = facilitator = started;
     };
     stops.unshift(stopFacilitator);
+    // 32 random bytes: 43 characters in base64url, above the admin port's floor of 32.
+    const adminKey = randomBytes(32).toString("base64url");
     const streamConfig: StreamConfig = {
       rpcWsUrl: options.rpcWsUrl,
+      admin: { auth: { method: "key", keys: [adminKey] } },
       gate: {
         network: SOLANA_DEVNET,
         asset: USDC_DEVNET,
@@ -215,6 +227,21 @@ export async function startServices(options: ServicesOptions): Promise<Services>
       latest = running = started;
     };
     stops.unshift(stopGate);
+    const closeByResource = async (session: Address, key: string = adminKey): Promise<AdminCloseAnswer> => {
+      // A restarted gate has a new admin port: the running stream's. A stopped gate has none.
+      if (running === undefined) throw new Error("no gate is running");
+      const adminUrl = running.adminUrl;
+      if (adminUrl === undefined) throw new Error("the gate runs without its admin port");
+      // Bounded, so that a gate that hangs in its close fails here, naming the admin call.
+      const response = await fetch(`${adminUrl}/admin/sessions/${session}/close`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}` },
+        signal: AbortSignal.timeout(ADMIN_CALL_TIMEOUT_MS),
+      }).catch((error: unknown) => {
+        throw new Error(`the admin port's close of ${session} did not answer: ${error instanceof Error ? error.message : String(error)}`);
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+    };
     let stopping: Promise<void> | undefined;
     return {
       kora,
@@ -225,6 +252,8 @@ export async function startServices(options: ServicesOptions): Promise<Services>
       get stream() {
         return latest;
       },
+      adminKey,
+      closeByResource,
       stopGate,
       startGate,
       stopFacilitator,

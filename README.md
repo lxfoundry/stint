@@ -127,7 +127,7 @@ payment sent twice is settled once and answered twice. The gate refuses a sessio
 another audience or purpose, or was used before, and adopts a session opened directly on-chain on the seller's terms
 when its buyer connects; one in another mint is refused. When the resource fails, or cannot start for
 a session just paid for, the gate closes the session without the minimum charge, so the buyer pays only for the time
-served. The [plans](docs/plans/README.md) record how each stage was
+served. A resource can also end a session through the gate's private admin port, with the same waiver. The [plans](docs/plans/README.md) record how each stage was
 built.
 
 ### Before a production release
@@ -138,7 +138,6 @@ the [Production release](https://github.com/lxfoundry/stint/milestone/1) milesto
 
 | Area | What is missing | Scenario | Issue |
 |---|---|---|---|
-| Closes that protect the buyer | Let the resource close a session through a private admin port | 30 | [#31](https://github.com/lxfoundry/stint/issues/31) |
 | Account edge cases | Answer `409 refund_account_closed` when the buyer's refund account is gone | 21 | [#32](https://github.com/lxfoundry/stint/issues/32) |
 | Account edge cases | Recreate a closed `receiver_token` before a close that pays it | 27 | [#33](https://github.com/lxfoundry/stint/issues/33) |
 | Account edge cases | Frozen accounts: back off in the sweeper, and freeze and thaw in the local harness | 28 | [#34](https://github.com/lxfoundry/stint/issues/34) |
@@ -351,7 +350,7 @@ watch: it plays no part in any scenario, and the fees that runs spend are the on
 come back to it, apart from the rent, paid once for a seed, of scenario 20's second mint and of the seller's account
 for it.
 
-Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 25, 26, 32, 34, 35 and 36 pass on devnet.
+Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 25, 26, 30, 32, 34, 35 and 36 pass on devnet.
 
 A run checks that the endpoint is devnet and that the program is deployed, then cleans up: it closes
 every session that the seed's keys have open, revokes the allowances they granted, and returns what they hold to

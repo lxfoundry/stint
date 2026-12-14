@@ -43,7 +43,7 @@ import {
   type TokenPurpose,
 } from "@lxfoundry/stint-x402";
 import { WebSocketServer, type WebSocket } from "ws";
-import { CLOSE_CODES, type EndReason, type GateConfig, type OutageOutcome, type SessionInfo, type Timers } from "./types.js";
+import { CLOSE_CODES, type EndReason, type GateConfig, type OutageOutcome, type ResourceCloseOutcome, type SessionInfo, type Timers } from "./types.js";
 
 export interface Gate {
   /** Serves the gate's HTTP routes; resolves false for any other request, which the host serves. */
@@ -57,6 +57,14 @@ export interface Gate {
    * minimum. Resolves once the first attempt has confirmed or failed. The host reports each session the failure affects.
    */
   reportOutage(session: Address): Promise<OutageOutcome>;
+  /**
+   * The resource asks the gate to end `session` (spec §7.3, §7.7). The session enters outage as on `reportOutage`, whatever
+   * `closeOnOutage` says, since the resource asked for it: its connections are dropped with `4503`, and it is closed
+   * waiving the minimum charge, tried again until that lands; it ends with the reason `admin`. Resolves once the first
+   * attempt has confirmed or failed, and, when it confirmed, after `teardown(…, "admin")` has run: a resource must not make
+   * its `teardown` wait for this call. `createAdminServer` serves it on the admin port.
+   */
+  closeByResource(session: Address): Promise<ResourceCloseOutcome>;
   /** Stops the gate's timers and subscriptions, and drops every connection. It does not end the sessions: nothing is closed on chain. */
   close(): Promise<void>;
 }
@@ -118,6 +126,8 @@ const IDLE_CLOSE: ClosePlan = { kind: CloseKind.Standard, reason: "idle", code: 
 const END_CLOSE: ClosePlan = { kind: CloseKind.AtExpiry, reason: "expired", code: CLOSE_CODES.PAID_TIME_ENDED };
 /** The resource failed: the buyer pays for the time served alone. */
 const OUTAGE_CLOSE: ClosePlan = { kind: CloseKind.WaiveMinimum, reason: "outage", code: CLOSE_CODES.RESOURCE_UNAVAILABLE };
+/** The resource asked for the close (spec §7.7): an outage, but the session ends with the reason `admin`. */
+const ADMIN_CLOSE: ClosePlan = { kind: CloseKind.WaiveMinimum, reason: "admin", code: CLOSE_CODES.RESOURCE_UNAVAILABLE };
 
 /** A failure of something the gate calls: the facilitator or the chain. Answered 502; any other error is 500. */
 class UpstreamError extends Error {
@@ -132,6 +142,17 @@ async function upstream<T>(call: () => Promise<T>): Promise<T> {
   } catch (error) {
     throw error instanceof UpstreamError ? error : new UpstreamError(error);
   }
+}
+
+/** `closeByResource`'s answer once the session has ended: what the close that ended it answered, if the gate sent or joined it. */
+function closedOutcome(outcome: CloseOutcome | undefined): ResourceCloseOutcome {
+  const body = (outcome?.ended ? outcome.body : {}) as { paid?: string; refunded?: string; transaction?: string };
+  return {
+    status: "closed",
+    ...(body.paid === undefined ? {} : { paid: BigInt(body.paid) }),
+    ...(body.refunded === undefined ? {} : { refunded: BigInt(body.refunded) }),
+    ...(body.transaction === undefined ? {} : { transaction: body.transaction }),
+  };
 }
 
 /** The shape of a route; the id still has to be a real address (32 bytes), which the regex cannot say. */
@@ -625,7 +646,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
     armEnd(tracked);
     // After the timers: the session ends by itself whatever becomes of its subscription.
     follow(tracked);
-    if (failed) void startOutage(tracked);
+    if (failed) void startOutage(tracked, OUTAGE_CLOSE);
     else armIdle(tracked);
     return tracked;
   }
@@ -906,15 +927,16 @@ export function createGate<U>(config: GateConfig<U>): Gate {
   }
 
   /**
-   * The resource behind the session has failed (spec §7.3): its connections are dropped with 4503 before anything else,
-   * since nothing would flow over them, the idle timer stops, and the session is closed waiving the minimum. A second
-   * report joins the outage close's latest attempt.
+   * The resource behind the session has failed, or asked for the close (spec §7.3): its connections are dropped with
+   * `plan.code` before anything else, since nothing would flow over them, the idle timer stops, and the session is closed
+   * with `plan`, which waives the minimum. A second report, or a command on a session already in outage, joins the outage
+   * close's latest attempt, and the session keeps the plan it entered outage with.
    */
-  function startOutage(tracked: Tracked<U>): Promise<CloseOutcome | undefined> {
+  function startOutage(tracked: Tracked<U>, plan: ClosePlan): Promise<CloseOutcome | undefined> {
     if (tracked.outage) return tracked.outage;
     disarm(tracked, "idle");
-    for (const socket of tracked.connections) socket.close(CLOSE_CODES.RESOURCE_UNAVAILABLE, "resource unavailable");
-    return (tracked.outage = outageClose(tracked));
+    for (const socket of tracked.connections) socket.close(plan.code, "resource unavailable");
+    return (tracked.outage = outageClose(tracked, plan));
   }
 
   /**
@@ -923,23 +945,23 @@ export function createGate<U>(config: GateConfig<U>): Gate {
    * until the session ends. A stopped gate closes nothing (`close()`): the sweeper settles the session at its end. Nor
    * is a session closed that another party has closed: it ends once that close is looked up (`endClosedElsewhere`).
    */
-  async function outageClose(tracked: Tracked<U>): Promise<CloseOutcome | undefined> {
+  async function outageClose(tracked: Tracked<U>, plan: ClosePlan): Promise<CloseOutcome | undefined> {
     if (stopped || tracked.endingElsewhere) return undefined;
     let outcome: CloseOutcome | undefined;
     try {
-      outcome = await (tracked.closing ??= startClose(tracked, OUTAGE_CLOSE));
+      outcome = await (tracked.closing ??= startClose(tracked, plan));
     } catch (error) {
       logError(error);
     }
-    if (!outcome?.ended && !tracked.ended) retryOutage(tracked);
+    if (!outcome?.ended && !tracked.ended) retryOutage(tracked, plan);
     return outcome;
   }
 
-  /** Arms the next try of the outage close, on the end close's waits (`backOff`). */
-  function retryOutage(tracked: Tracked<U>): void {
+  /** Arms the next try of the outage close, with the plan the outage started with, on the end close's waits (`backOff`). */
+  function retryOutage(tracked: Tracked<U>, plan: ClosePlan): void {
     const retry = (tracked.outageRetry ??= { since: sessionClock(), delayMs: endRetryMs });
     arm(tracked, "outage", sessionClock() + backOff(retry), async (again) => {
-      again.outage = outageClose(again);
+      again.outage = outageClose(again, plan);
       await again.outage;
     });
   }
@@ -1170,8 +1192,17 @@ export function createGate<U>(config: GateConfig<U>): Gate {
       log({ event: "outage", session });
       // A session already in outage (a failed provision() closes it whatever closeOnOutage says) answers from its close.
       if (!tracked.outage && !(config.closeOnOutage ?? true)) return "ignored";
-      await startOutage(tracked);
+      await startOutage(tracked, OUTAGE_CLOSE);
       return tracked.ended ? "closed" : "closing";
+    },
+    async closeByResource(session) {
+      const tracked = sessions.get(session);
+      // A stopped gate closes nothing: the sweeper settles the session at its end.
+      if (stopped || !tracked || tracked.ended || tracked.endingElsewhere) return { status: "unknown" };
+      log({ event: "resource_close", session });
+      // Whatever closeOnOutage says: the resource asked for the close.
+      const outcome = await startOutage(tracked, ADMIN_CLOSE);
+      return tracked.ended ? closedOutcome(outcome) : { status: "closing" };
     },
     async close() {
       stopped = true;
