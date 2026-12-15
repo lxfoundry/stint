@@ -168,4 +168,5 @@ From the repository root, with `flyctl` signed in:
   stream only.
 - On SIGINT or SIGTERM the process stops the stream, the facilitator, then Kora, and exits with status 0, at the latest
   15 s after the signal. `fly.toml` sends SIGINT and waits 20 s before the kill.
-- Kora is started with the RPC URL on its command line, so the URL is visible to the machine's processes (`ps`).
+- Kora is given the RPC URL, which may carry an API key, in its environment and not on its command line, which `ps` shows
+  to every user of the machine.

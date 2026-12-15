@@ -159,11 +159,12 @@ async function freePort(): Promise<number> {
 
 /**
  * Runs Kora in a fresh working directory: Kora reads a `.env` from its working directory, so a clean one keeps anything
- * else out. Its key reaches it only through its environment. Kora 2.0.5 has no bind option: it listens on every
- * interface at `port`, and refuses any request without `apiKey` but `GET /liveness`; where only declared ports are
- * public, as on Fly.io, nothing outside the machine reaches it. Ready once `GET /liveness` answers. If this process
- * calls `process.exit()` while Kora runs, Kora is killed with it; a process that a signal ends cannot do that, so it
- * must handle the signals it expects and call `stop()`.
+ * else out. Its key and the RPC URL, which can carry one, reach it only through its environment: `ps` shows a command
+ * line to every user of the machine. Kora 2.0.5 has no bind option: it listens on every interface at `port`, and
+ * refuses any request without `apiKey` but `GET /liveness`; where only declared ports are public, as on Fly.io, nothing
+ * outside the machine reaches it. Ready once `GET /liveness` answers. If this process calls `process.exit()` while Kora
+ * runs, Kora is killed with it; a process that a signal ends cannot do that, so it must handle the signals it expects
+ * and call `stop()`.
  */
 export async function startKora(options: KoraOptions): Promise<KoraProcess> {
   const directory = mkdtempSync(join(options.workDir ?? tmpdir(), "stint-kora-"));
@@ -176,7 +177,7 @@ export async function startKora(options: KoraOptions): Promise<KoraProcess> {
     const port = await freePort();
     const child = spawn(
       binary,
-      ["--config", "kora.toml", "--rpc-url", options.rpcUrl, "rpc", "start", "--signers-config", "signers.toml", "--port", String(port)],
+      ["--config", "kora.toml", "rpc", "start", "--signers-config", "signers.toml", "--port", String(port)],
       {
         cwd: directory,
         env: {
@@ -184,6 +185,7 @@ export async function startKora(options: KoraOptions): Promise<KoraProcess> {
           HOME: process.env.HOME ?? directory,
           KORA_PRIVATE_KEY: JSON.stringify(Array.from(options.feePayerSecretKey)),
           KORA_API_KEY: options.apiKey,
+          RPC_URL: options.rpcUrl,
         },
         stdio: ["ignore", "pipe", "pipe"],
       },

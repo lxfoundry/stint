@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ScenarioOutcome } from "@lxfoundry/stint-conformance";
@@ -44,5 +44,28 @@ describe("startKora", () => {
     expect(error?.message).toMatch(/exited during startup/);
     expect(error?.message).toContain("https://devnet.provider.example");
     expect(error?.message).not.toContain("SECRETKEY");
+  });
+
+  it("gives Kora the RPC URL in its environment, not on its command line", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "stint-fake-kora-"));
+    const binary = join(directory, "kora");
+    writeFileSync(binary, `#!/bin/sh\nprintf '%s\\n' "$@" > "${directory}/arguments"\nprintf '%s' "$RPC_URL" > "${directory}/rpc-url"\nexit 1\n`);
+    chmodSync(binary, 0o755);
+
+    await expect(
+      startKora({
+        binary,
+        rpcUrl: KEYED,
+        config: { allowedPrograms: [...KORA_ALLOWED_PROGRAMS], allowedTokens: [USDC_DEVNET_MINT], maxAllowedLamports: 1 },
+        feePayerSecretKey: new Uint8Array(64),
+        apiKey: "k",
+      }),
+    ).rejects.toThrow(/exited during startup/);
+
+    const given = readFileSync(join(directory, "arguments"), "utf8");
+    expect(given).toContain("signers.toml");
+    expect(given).not.toContain("devnet.provider.example");
+    expect(given).not.toContain("SECRETKEY");
+    expect(readFileSync(join(directory, "rpc-url"), "utf8")).toBe(KEYED);
   });
 });
