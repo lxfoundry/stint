@@ -17,6 +17,7 @@ import {
   HEADERS,
   SCHEME,
   X402_VERSION,
+  associatedTokenAddress,
   buildCloseRequirements,
   buildCloseTransaction,
   buildOpenOffer,
@@ -174,6 +175,10 @@ const CLOSE_LOOKUP_MS = 2_000;
  * and a connect then must not adopt the session again. Far longer than a node lags; the memory is pruned as it is used.
  */
 const ENDED_MEMORY_MS = 10 * 60_000;
+
+/** What the `409` tells the buyer (spec §7.1, §7.3). */
+const REFUND_ACCOUNT_CLOSED =
+  "The buyer's refund account is closed, and this close would refund it. The session goes on, and settles at the end of its paid time: what is left in it then goes to the seller, unless the refund account exists again by then.";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -970,6 +975,27 @@ export function createGate<U>(config: GateConfig<U>): Gate {
   const closeKind = (tracked: Tracked<U>, plan: ClosePlan): CloseKind =>
     tracked.outage && plan.kind === CloseKind.Standard ? CloseKind.WaiveMinimum : plan.kind;
 
+  /**
+   * Whether a close failed because the buyer's `refund_to` is gone (spec §4.3, §7.3): before `paid_until`, a close that
+   * pays a residual to a refund account that no longer exists fails. The gate learns it from the failure: it reads
+   * `refund_to` only once a close has failed in simulation, before `paid_until` on its session clock. It does not check
+   * before each close: that would add a read to every close; whether a close pays `refund_to` depends on the chain's clock
+   * when it runs, which can lag the gate's, so near `paid_until` such a check would refuse closes that land; and the buyer
+   * can close or recreate the account between the read and the close, so the handling here would be needed whatever.
+   * The facilitator's simulation already ran the program against the chain's state; this read only names the cause. A
+   * read that fails names nothing: the close is then answered as any other failure.
+   */
+  async function refundAccountClosed(tracked: Tracked<U>): Promise<boolean> {
+    if (sessionClock() >= Number(tracked.paidUntil) * 1000) return false;
+    try {
+      const refundTo = await associatedTokenAddress(tracked.stored.refundOwner, tracked.stored.mint);
+      return await config.chain.accountGone(refundTo);
+    } catch (error) {
+      logError(error);
+      return false;
+    }
+  }
+
   async function performClose(tracked: Tracked<U>, plan: ClosePlan): Promise<CloseOutcome> {
     const session = tracked.info.session;
     // Read before any await: an outage reported while the close waits does not change the kind it was started with.
@@ -994,6 +1020,11 @@ export function createGate<U>(config: GateConfig<U>): Gate {
     log({ event: "close", session, success: settled.success, reason: settled.errorReason });
     if (!settled.success) {
       if (settled.errorReason === "settlement_pending") return { status: 202, body: { transaction: settled.transaction }, ended: false };
+      // The session continues, and nothing sends this close again (spec §7.3).
+      if (settled.errorReason === "simulation_failed" && (await refundAccountClosed(tracked))) {
+        log({ event: "refund_account_closed", session });
+        return { status: 409, body: { error: "refund_account_closed", message: REFUND_ACCOUNT_CLOSED }, ended: false };
+      }
       const body = { error: settled.errorReason ?? "settlement_failed", message: settled.errorMessage };
       return { status: 502, body, ended: false };
     }
