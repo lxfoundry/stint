@@ -45,7 +45,8 @@ export async function refundAccountClosed(context: ScenarioContext): Promise<voi
     await direct.closeUsdcAccount(buyer);
     // The gate reads the account from its own node, which can be another one: this narrows the window in which a node that lags
     // still shows the account to the gate, and the close would be answered 502, not 409.
-    const closed = await readUntil(context.readRetry, () => context.rpc.getAccountInfo(buyer.usdcAccount, { commitment: "confirmed" }).send(), (read) => read.value === null);
+    const readAccount = () => context.rpc.getAccountInfo(buyer.usdcAccount, { encoding: "base64", commitment: "confirmed" }).send();
+    const closed = await readUntil(context.readRetry, readAccount, (read) => read.value === null);
     expectTrue(closed.value === null, "the node shows the buyer's USDC account closed before the close is asked");
 
     expectTrue(Date.now() < paidUntilMs - 2_000, "the close is asked at least 2 s before paid_until: the steps before it took too long");

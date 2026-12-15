@@ -1,5 +1,6 @@
 import { CloseKind } from "@lxfoundry/stint-program-client";
 import { USDC_DEVNET, associatedTokenAddress, readElapsedPayload, type SettleResponse } from "@lxfoundry/stint-x402";
+import { generateKeyPairSigner } from "@solana/kit";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NOW_MS, closeKindOf, helpers, startHarness, type Harness } from "./harness.js";
 
@@ -21,7 +22,7 @@ describe("a close that would refund a closed refund account (spec §7.3)", () =>
     await new Promise((resolve) => h.server.close(resolve));
   });
 
-  const { open, closeWith, token, connect } = helpers(() => h);
+  const { open, prepareOpen, send, closeWith, token, connect, prepareTopUp, sendTopUp } = helpers(() => h);
 
   /** The buyer's refund account: the harness's buyer is the refund owner, in USDC. */
   const refundTo = () => associatedTokenAddress(h.buyer.address, USDC_DEVNET.mint);
@@ -90,6 +91,31 @@ describe("a close that would refund a closed refund account (spec §7.3)", () =>
     expect(response.status).toBe(502);
     expect(await response.json()).toMatchObject({ error: "simulation_failed" });
     expect(h.reads.accountGone).toBe(1);
+  });
+
+  it("reads the account of the session's refund owner, not its authority's, which an allowance's agent need not have", async () => {
+    const owner = (await generateKeyPairSigner()).address;
+    const { session, payload } = await prepareOpen();
+    h.sessions.set(session, { ...h.sessions.get(session)!, refundOwner: owner });
+    expect((await send(payload)).status).toBe(201);
+    h.goneAccounts.add(await refundTo()); // the authority's own account
+    closesFail();
+
+    expect((await closeWith(session)).status).toBe(502);
+
+    h.goneAccounts.clear();
+    h.goneAccounts.add(await associatedTokenAddress(owner, USDC_DEVNET.mint));
+    expect((await closeWith(session)).status).toBe(409);
+  });
+
+  it("answers 409 after the first end of a session whose paid time a top-up extended", async () => {
+    const { session } = await open();
+    expect((await sendTopUp(session, await prepareTopUp(session))).status).toBe(200);
+    h.goneAccounts.add(await refundTo());
+    closesFail();
+    h.clock.now = END_DUE + 5_000; // the top-up bought 10 s
+
+    expect((await closeWith(session)).status).toBe(409);
   });
 
   it("answers 502 without reading the refund account from paid_until on, when the program redirects the residual", async () => {

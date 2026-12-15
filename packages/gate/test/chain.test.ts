@@ -136,6 +136,18 @@ describe("the RPC chain's read of a payout account", () => {
     const down = { getAccountInfo: () => ({ send: async () => Promise.reject(new Error("rpc down")) }) } as unknown as Rpc<SolanaRpcApi>;
     await expect(createRpcChain(down).accountGone(await someAddress())).rejects.toThrow("rpc down");
   });
+
+  it("reads at confirmed: finalized lags, and would still show an account just closed", async () => {
+    const reads: unknown[] = [];
+    const recording = {
+      getAccountInfo: (account: Address, config: unknown) => (reads.push({ account, config }), rpcHolding(null).getAccountInfo(account)),
+    } as unknown as Rpc<SolanaRpcApi>;
+    const account = await someAddress();
+
+    await createRpcChain(recording).accountGone(account);
+
+    expect(reads).toEqual([{ account, config: expect.objectContaining({ commitment: "confirmed" }) }]);
+  });
 });
 
 /** An account notification as the node sends it, in base64. */
