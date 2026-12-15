@@ -101,7 +101,7 @@ export interface Harness {
   goneAccounts: Set<Address>;
   /** Faults and pauses a test switches on. */
   fail: { supported: boolean; settleClose: boolean; closedEvent: boolean; provision: boolean; teardown: boolean; watch: boolean; lastClose: boolean; accountGone: boolean };
-  hold: { provision?: Promise<void>; settleClose?: Promise<void>; settleTopUp?: Promise<void>; readSession?: Promise<void>; lastClose?: Promise<void> };
+  hold: { provision?: Promise<void>; settleClose?: Promise<void>; settleTopUp?: Promise<void>; readSession?: Promise<void>; lastClose?: Promise<void>; accountGone?: Promise<void> };
   /** Runs inside the fake facilitator's close, after `hold` and before `fail`: a test changes the chain here. */
   onSettleClose?: () => void;
   /**
@@ -185,6 +185,7 @@ export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" 
     },
     accountGone: async (account) => {
       harness.reads.accountGone++;
+      await harness.hold.accountGone;
       if (harness.fail.accountGone) throw new Error("rpc down");
       return harness.goneAccounts.has(account);
     },

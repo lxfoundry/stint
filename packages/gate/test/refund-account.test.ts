@@ -57,7 +57,7 @@ describe("a close that would refund a closed refund account (spec §7.3)", () =>
     const response = await closeWith(session);
 
     expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({ error: "refund_account_closed", message: expect.stringContaining("refund account") });
+    expect(await response.json()).toEqual({ error: "refund_account_closed", message: expect.stringContaining("recreate the account and close again before the paid time ends") });
     expect(h.reads.accountGone).toBe(1);
     expect(h.calls.teardown).toEqual([]);
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -118,6 +118,28 @@ describe("a close that would refund a closed refund account (spec §7.3)", () =>
     expect((await closeWith(session)).status).toBe(502);
     expect(h.logs).toContainEqual({ event: "error", error: "rpc down" });
   });
+
+  it("answers 502 within a few seconds when the refund account read never answers, and the session and its connection stay", async () => {
+    const { session, code } = await openWithRefundGone();
+    let release!: () => void;
+    h.hold.accountGone = new Promise<void>((resolve) => (release = resolve));
+    h.fail.accountGone = true;
+    const started = Date.now();
+
+    const response = await closeWith(session);
+
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ error: "simulation_failed" });
+    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(h.logs).toContainEqual({ event: "error", error: expect.stringContaining("refund account") });
+    expect(h.calls.teardown).toEqual([]);
+    expect(code()).toBeUndefined();
+
+    // The read rejects once the bound has passed: nothing is left unhandled (the run fails on an unhandled rejection).
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(h.escaped).toEqual([]);
+  }, 10_000);
 
   it("leaves a session whose idle close failed this way to run to the end of its paid time", async () => {
     const { session } = await open();

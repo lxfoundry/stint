@@ -130,9 +130,9 @@ a session just paid for, the gate closes the session without the minimum charge,
 served. A resource can also end a session through the gate's private admin port, with the same waiver. The [plans](docs/plans/README.md) record how each stage was
 built.
 
-A buyer that has closed its refund account gets `409 refund_account_closed` on a close that would refund it; its
-session goes on and settles at the end of its paid time, when what is left goes to the seller unless the account
-exists again by then.
+A buyer that has closed its refund account gets `409 refund_account_closed` on a close that would refund it, and its
+session goes on. To be refunded for the unused time, it recreates the account and closes again before the paid time
+ends; otherwise the whole paid time is charged.
 
 ### Before a production release
 
