@@ -130,6 +130,10 @@ a session just paid for, the gate closes the session without the minimum charge,
 served. A resource can also end a session through the gate's private admin port, with the same waiver. The [plans](docs/plans/README.md) record how each stage was
 built.
 
+A buyer that has closed its refund account gets `409 refund_account_closed` on a close that would refund it; its
+session goes on and settles at the end of its paid time, when what is left goes to the seller unless the account
+exists again by then.
+
 ### Before a production release
 
 The remaining scenarios of the specification, and what a deployment beyond devnet needs, are tracked as issues in
@@ -138,7 +142,6 @@ the [Production release](https://github.com/lxfoundry/stint/milestone/1) milesto
 
 | Area | What is missing | Scenario | Issue |
 |---|---|---|---|
-| Account edge cases | Answer `409 refund_account_closed` when the buyer's refund account is gone | 21 | [#32](https://github.com/lxfoundry/stint/issues/32) |
 | Account edge cases | Recreate a closed `receiver_token` before a close that pays it | 27 | [#33](https://github.com/lxfoundry/stint/issues/33) |
 | Account edge cases | Frozen accounts: back off in the sweeper, and freeze and thaw in the local harness | 28 | [#34](https://github.com/lxfoundry/stint/issues/34) |
 | Scale and restarts | Run a seller's gate as several instances | 11 | [#35](https://github.com/lxfoundry/stint/issues/35) |
