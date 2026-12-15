@@ -153,6 +153,13 @@ export interface DirectChain {
    * Returns the transaction's signature, and rejects if the program refuses the top-up.
    */
   topUp(options: { readonly buyer: Buyer; readonly session: Address; readonly seconds: number }): Promise<string>;
+  /**
+   * Closes `buyer`'s USDC account, as a buyer may (spec §4.3, scenario 21): what it holds goes to the harness's fee
+   * payer's USDC account, which is created if it does not exist, and its rent to the fee payer. The program then finds
+   * the account gone: the address holds nothing, or a System-owned account. The buyer signs as the owner; the fee payer
+   * pays the fee. Does nothing if the account is already closed.
+   */
+  closeUsdcAccount(buyer: Buyer): Promise<void>;
   /** A new key that holds nothing. */
   newKey(): Promise<KeyPairSigner>;
   /** The harness's second mint: the same one on every call, created at the first call if it does not exist yet. */

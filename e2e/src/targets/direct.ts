@@ -27,7 +27,10 @@ import { associatedTokenAddress, randomSeed, type RetryOptions, type Terms } fro
 import { USDC_DECIMALS, USDC_DEVNET_MINT } from "../fixtures/usdc.js";
 import { sendInstructions, type SendOptions } from "../network/transactions.js";
 
-/** How long `OtherMint.reclaim` waits before it reads a balance again that a node may have shown stale. */
+/**
+ * How long `OtherMint.reclaim` and `closeUsdcAccount` wait before they read a balance again that a node may have shown
+ * stale.
+ */
 const RECLAIM_RETRY_MS = 2_000;
 
 export interface DirectChainOptions {
@@ -243,6 +246,39 @@ export function createDirectChain(options: DirectChainOptions): DirectChain {
         ],
         send,
       );
+    },
+
+    async closeUsdcAccount(buyer) {
+      const destination = await associatedTokenAddress(feePayer.address, USDC_DEVNET_MINT);
+      // A node that lags can show an older balance than the account holds, right after a transfer out of it, and then the
+      // transfer or the close fails: the balance is read again, after a pause, and the close tried once more.
+      for (let attempt = 1; ; attempt++) {
+        const held = await fetchMaybeToken(rpc, buyer.usdcAccount, { commitment: "confirmed" });
+        if (!held.exists) return;
+        const instructions: Instruction[] = [
+          await getCreateAssociatedTokenIdempotentInstructionAsync({ payer: feePayer, owner: feePayer.address, mint: USDC_DEVNET_MINT }),
+        ];
+        if (held.data.amount > 0n) {
+          instructions.push(
+            getTransferCheckedInstruction({
+              source: buyer.usdcAccount,
+              mint: USDC_DEVNET_MINT,
+              destination,
+              authority: buyer.signer,
+              amount: held.data.amount,
+              decimals: USDC_DECIMALS,
+            }),
+          );
+        }
+        instructions.push(getCloseAccountInstruction({ account: buyer.usdcAccount, destination: feePayer.address, owner: buyer.signer }));
+        try {
+          await sendInstructions(rpc, feePayer, instructions, send);
+          return;
+        } catch (error) {
+          if (attempt >= 2) throw error;
+          await new Promise((resolve) => setTimeout(resolve, RECLAIM_RETRY_MS));
+        }
+      }
     },
 
     newKey: () => generateKeyPairSigner(),

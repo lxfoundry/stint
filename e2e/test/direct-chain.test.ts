@@ -2,7 +2,7 @@ import { fetchMaybeToken, fetchMint, fetchToken } from "@solana-program/token";
 import { createStintClient } from "@lxfoundry/stint-client";
 import { rejectedWithProgramError, sleep, type DirectChain } from "@lxfoundry/stint-conformance";
 import { CloseKind, STINT_ERROR__SESSION_EXPIRED, dueAt, fetchMaybeSession, fetchSession, paidUntil } from "@lxfoundry/stint-program-client";
-import { fetchClosedEvent, lamportBalances, tokenBalanceChanges } from "@lxfoundry/stint-x402";
+import { associatedTokenAddress, fetchClosedEvent, lamportBalances, tokenBalanceChanges } from "@lxfoundry/stint-x402";
 import { generateKeyPairSigner, some, type Address, type KeyPairSigner } from "@solana/kit";
 import { fetchSysvarClock } from "@solana/sysvars";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -276,6 +276,25 @@ describe("sessions opened straight on the program, on the local stack", () => {
 
     // The fee payer pays the fee of two signatures, its own and the owner's, and gets the account's rent back.
     expect((await balanceOf(payer.address)) - before).toBe(rent - 10_000n);
+  });
+
+  it("closes a buyer's USDC account, its balance and its rent going to the fee payer, so that the program finds it gone", async () => {
+    const payer = await fundedKey();
+    const chain = directChainPaidBy(payer);
+    const buyer = await buyerWith(25_000n);
+    const before = await balanceOf(payer.address);
+
+    await chain.closeUsdcAccount(buyer);
+
+    expect((await fetchMaybeToken(stack.network.rpc, buyer.usdcAccount, { commitment: "confirmed" })).exists).toBe(false);
+    const payerUsdc = await associatedTokenAddress(payer.address, USDC_DEVNET_MINT);
+    expect((await fetchToken(stack.network.rpc, payerUsdc, { commitment: "confirmed" })).data.amount).toBe(25_000n);
+    // The fee payer's own USDC account costs the rent the buyer's gives back: only the fee of two signatures is spent.
+    expect((await balanceOf(payer.address)) - before).toBe(-10_000n);
+
+    // A second call finds nothing to close, and sends nothing.
+    await chain.closeUsdcAccount(buyer);
+    expect((await balanceOf(payer.address)) - before).toBe(-10_000n);
   });
 
   it("finds the second mint an earlier run made, without creating it again, and mints with it", async () => {
