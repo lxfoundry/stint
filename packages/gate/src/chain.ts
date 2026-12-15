@@ -38,6 +38,12 @@ export interface GateChain {
   readSessionAfter?(session: Address, signature: string): Promise<{ readonly stored: Session | undefined } | undefined>;
   closedEvent(signature: string): Promise<ClosedEvent | undefined>;
   /**
+   * Whether `account` no longer exists, as the program judges a payout account (spec §4.3): no account at the address,
+   * or one the System program owns, whatever its lamports (S12). A token account that its owner has closed reads that
+   * way. Read at `confirmed`. The gate reads the buyer's `refund_to` with it once a close has failed (spec §7.3).
+   */
+  accountGone(account: Address): Promise<boolean>;
+  /**
    * The `Closed` event of the newest successful close of the session at `session` (spec §7.3, "Account closed by another
    * party"), from the address's transactions at `confirmed`, which a node still lists once the account is gone. Undefined
    * while none shows. One look, each listed transaction read once: the gate repeats the look for about 2 s at most,
@@ -61,6 +67,9 @@ function sessionIn(account: MaybeEncodedAccount): Session | undefined {
   return decodeSession(account).data;
 }
 
+/** The System program, which owns an address that holds no account of any other program (spec §4.3). */
+const SYSTEM_PROGRAM_ADDRESS = "11111111111111111111111111111111" as Address;
+
 /** The chain over an RPC client and, to follow session accounts, an RPC subscriptions client. */
 export function createRpcChain(rpc: Rpc<SolanaRpcApi>, subscriptions?: RpcSubscriptions<SolanaRpcSubscriptionsApi>): GateChain {
   const chain: GateChain = {
@@ -82,6 +91,10 @@ export function createRpcChain(rpc: Rpc<SolanaRpcApi>, subscriptions?: RpcSubscr
       }
     },
     closedEvent: (signature) => fetchClosedEvent(rpc, signature),
+    async accountGone(account) {
+      const read = await fetchEncodedAccount(rpc, account, { commitment: "confirmed" });
+      return !read.exists || read.programAddress === SYSTEM_PROGRAM_ADDRESS;
+    },
     lastClose: async (session, notCloses) => (await findClose(rpc, session, undefined, notCloses))?.event,
   };
   if (!subscriptions) return chain;

@@ -18,7 +18,7 @@ expiry", becomes `required` and passes on `local` and on devnet.
 - **The gate learns the cause from the failure.** When a close fails with `simulation_failed` before `paid_until` on the
   gate's session clock, the gate reads `refund_to` at `confirmed`. If no account is there, or the System program owns it
   (the program's own test, spec §4.3), the answer is `409 refund_account_closed`; otherwise it stays `502`, and so does
-  a read that fails. A new `GateChain.accountGone(account)` makes that read.
+  a read that fails or takes more than 2 seconds. A new `GateChain.accountGone(account)` makes that read.
 - **Why not check before each close.** A check of `refund_to` (and of the vault's balance, where a stray transfer
   shows) before sending each close was considered and rejected, for three reasons:
   1. it adds an RPC read to every close, the ones that succeed included, to save work in a case that is rare;
@@ -90,7 +90,7 @@ Leaves out:
 |---|---|
 | `packages/gate/src/chain.ts` | `GateChain.accountGone`, and its RPC implementation |
 | `packages/gate/test/chain.test.ts` | Tests of `accountGone` over a fake RPC |
-| `packages/gate/test/harness.ts` | The fake chain's `accountGone`: `goneAccounts`, `reads.accountGone`, `fail.accountGone` |
+| `packages/gate/test/harness.ts` | The fake chain's `accountGone`: `goneAccounts`, `reads.accountGone`, `fail.accountGone`, `hold.accountGone` |
 | `examples/seller/test/seller.test.ts`, `examples/solana-stream/test/server.test.ts`, `packages/client/test/gate.ts` | Their fake chains gain `accountGone` |
 | `packages/gate/src/gate.ts` | `refundAccountClosed`, and the `409` in `performClose` |
 | `packages/gate/test/refund-account.test.ts` | New: the gate's `409` |
@@ -114,7 +114,8 @@ Leaves out:
 **Interfaces:**
 - Produces: `GateChain.accountGone(account: Address): Promise<boolean>`, required. In the gate's test harness:
   `Harness.goneAccounts: Set<Address>` (the accounts the fake chain reports gone), `Harness.reads.accountGone: number`,
-  `Harness.fail.accountGone: boolean` (the read throws `rpc down`).
+  `Harness.fail.accountGone: boolean` (the read throws `rpc down`), `Harness.hold.accountGone?: Promise<void>` (the read
+  waits for it).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -141,6 +142,18 @@ describe("the RPC chain's read of a payout account", () => {
   it("still rejects when the node cannot be reached", async () => {
     const down = { getAccountInfo: () => ({ send: async () => Promise.reject(new Error("rpc down")) }) } as unknown as Rpc<SolanaRpcApi>;
     await expect(createRpcChain(down).accountGone(await someAddress())).rejects.toThrow("rpc down");
+  });
+
+  it("reads at confirmed: finalized lags, and would still show an account just closed", async () => {
+    const reads: unknown[] = [];
+    const recording = {
+      getAccountInfo: (account: Address, config: unknown) => (reads.push({ account, config }), rpcHolding(null).getAccountInfo(account)),
+    } as unknown as Rpc<SolanaRpcApi>;
+    const account = await someAddress();
+
+    await createRpcChain(recording).accountGone(account);
+
+    expect(reads).toEqual([{ account, config: expect.objectContaining({ commitment: "confirmed" }) }]);
   });
 });
 ```
@@ -182,8 +195,8 @@ and in `createRpcChain`'s `chain` object, after `closedEvent`:
 - [ ] **Step 4: Give every fake chain the method**
 
 In `packages/gate/test/harness.ts`, in the `Harness` interface, add to `fail` the member `accountGone: boolean`, to
-`reads` the member `accountGone: number`, and after `closes: Map<Address, ClosedEvent>;` the member (the code blocks
-of this step are indented as they go in the file):
+`hold` the member `accountGone?: Promise<void>`, to `reads` the member `accountGone: number`, and after
+`closes: Map<Address, ClosedEvent>;` the member (the code blocks of this step are indented as they go in the file):
 
 ```ts
   /** The accounts the fake chain reports gone (`GateChain.accountGone`): a test adds the buyer's refund account here. */
@@ -198,6 +211,7 @@ member, add:
 ```ts
     accountGone: async (account) => {
       harness.reads.accountGone++;
+      await harness.hold.accountGone;
       if (harness.fail.accountGone) throw new Error("rpc down");
       return harness.goneAccounts.has(account);
     },
@@ -250,6 +264,7 @@ Create `packages/gate/test/refund-account.test.ts`:
 ```ts
 import { CloseKind } from "@lxfoundry/stint-program-client";
 import { USDC_DEVNET, associatedTokenAddress, readElapsedPayload, type SettleResponse } from "@lxfoundry/stint-x402";
+import { generateKeyPairSigner } from "@solana/kit";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NOW_MS, closeKindOf, helpers, startHarness, type Harness } from "./harness.js";
 
@@ -271,7 +286,7 @@ describe("a close that would refund a closed refund account (spec §7.3)", () =>
     await new Promise((resolve) => h.server.close(resolve));
   });
 
-  const { open, closeWith, token, connect } = helpers(() => h);
+  const { open, prepareOpen, send, closeWith, token, connect, prepareTopUp, sendTopUp } = helpers(() => h);
 
   /** The buyer's refund account: the harness's buyer is the refund owner, in USDC. */
   const refundTo = () => associatedTokenAddress(h.buyer.address, USDC_DEVNET.mint);
@@ -307,7 +322,7 @@ describe("a close that would refund a closed refund account (spec §7.3)", () =>
     const response = await closeWith(session);
 
     expect(response.status).toBe(409);
-    expect(await response.json()).toEqual({ error: "refund_account_closed", message: expect.stringContaining("refund account") });
+    expect(await response.json()).toEqual({ error: "refund_account_closed", message: expect.stringContaining("recreate the account and close again before the paid time ends") });
     expect(h.reads.accountGone).toBe(1);
     expect(h.calls.teardown).toEqual([]);
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -342,6 +357,31 @@ describe("a close that would refund a closed refund account (spec §7.3)", () =>
     expect(h.reads.accountGone).toBe(1);
   });
 
+  it("reads the account of the session's refund owner, not its authority's, which an allowance's agent need not have", async () => {
+    const owner = (await generateKeyPairSigner()).address;
+    const { session, payload } = await prepareOpen();
+    h.sessions.set(session, { ...h.sessions.get(session)!, refundOwner: owner });
+    expect((await send(payload)).status).toBe(201);
+    h.goneAccounts.add(await refundTo()); // the authority's own account
+    closesFail();
+
+    expect((await closeWith(session)).status).toBe(502);
+
+    h.goneAccounts.clear();
+    h.goneAccounts.add(await associatedTokenAddress(owner, USDC_DEVNET.mint));
+    expect((await closeWith(session)).status).toBe(409);
+  });
+
+  it("answers 409 after the first end of a session whose paid time a top-up extended", async () => {
+    const { session } = await open();
+    expect((await sendTopUp(session, await prepareTopUp(session))).status).toBe(200);
+    h.goneAccounts.add(await refundTo());
+    closesFail();
+    h.clock.now = END_DUE + 5_000; // the top-up bought 10 s
+
+    expect((await closeWith(session)).status).toBe(409);
+  });
+
   it("answers 502 without reading the refund account from paid_until on, when the program redirects the residual", async () => {
     const { session } = await openWithRefundGone();
     h.clock.now = END_DUE;
@@ -368,6 +408,28 @@ describe("a close that would refund a closed refund account (spec §7.3)", () =>
     expect((await closeWith(session)).status).toBe(502);
     expect(h.logs).toContainEqual({ event: "error", error: "rpc down" });
   });
+
+  it("answers 502 within a few seconds when the refund account read never answers, and the session and its connection stay", async () => {
+    const { session, code } = await openWithRefundGone();
+    let release!: () => void;
+    h.hold.accountGone = new Promise<void>((resolve) => (release = resolve));
+    h.fail.accountGone = true;
+    const started = Date.now();
+
+    const response = await closeWith(session);
+
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ error: "simulation_failed" });
+    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(h.logs).toContainEqual({ event: "error", error: expect.stringContaining("refund account") });
+    expect(h.calls.teardown).toEqual([]);
+    expect(code()).toBeUndefined();
+
+    // The read rejects once the bound has passed: nothing is left unhandled (the run fails on an unhandled rejection).
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(h.escaped).toEqual([]);
+  }, 10_000);
 
   it("leaves a session whose idle close failed this way to run to the end of its paid time", async () => {
     const { session } = await open();
@@ -401,21 +463,33 @@ describe("a close that would refund a closed refund account (spec §7.3)", () =>
 - [ ] **Step 2: Run them to verify they fail**
 
 Run: `pnpm --filter @lxfoundry/stint-gate exec vitest run test/refund-account.test.ts`
-Expected: FAIL, 6 of the 8 tests. The tests that expect `409` get `502`; the two that expect `502` and also expect a read
-of `refund_to` (one that finds the account there, one that fails) fail for the missing read; the two that expect no
-read (from `paid_until` on, and another reason) pass already.
+Expected: FAIL, 9 of the 11 tests. The tests that expect `409` get `502`; the two that expect `502` and also expect a read
+of `refund_to` (one that finds the account there, one that fails) fail for the missing read; the one whose read never
+answers fails for the missing log of the bound; the two that expect no read (from `paid_until` on, and another reason)
+pass already.
 
 - [ ] **Step 3: Implement**
 
 In `packages/gate/src/gate.ts`, add `associatedTokenAddress` to the import from `@lxfoundry/stint-x402`, between
 `X402_VERSION` and `buildCloseRequirements`.
 
+After `const CLOSE_LOOKUP_MS = 2_000;` add:
+
+```ts
+/**
+ * The longest the read of a buyer's `refund_to`, after a close has failed, takes (spec §7.3). The close has already failed
+ * and the session's `closing` is held while the read waits, so the end timer and an outage close wait on it: a read that
+ * has not answered by then names nothing, and the close is answered as any other failure.
+ */
+const REFUND_ACCOUNT_READ_MS = 2_000;
+```
+
 After `const ENDED_MEMORY_MS = 10 * 60_000;` add:
 
 ```ts
 /** What the `409` tells the buyer (spec §7.1, §7.3). */
 const REFUND_ACCOUNT_CLOSED =
-  "The buyer's refund account is closed, and this close would refund it. The session goes on, and settles at the end of its paid time: what is left in it then goes to the seller, unless the refund account exists again by then.";
+  "The buyer's refund account is closed, so this close cannot pay the refund. The session goes on. To be refunded for the unused time, recreate the account and close again before the paid time ends; otherwise the whole paid time is charged.";
 ```
 
 Before `performClose`, add:
@@ -429,13 +503,19 @@ Before `performClose`, add:
    * when it runs, which can lag the gate's, so near `paid_until` such a check would refuse closes that land; and the buyer
    * can close or recreate the account between the read and the close, so the handling here would be needed whatever.
    * The facilitator's simulation already ran the program against the chain's state; this read only names the cause. A
-   * read that fails names nothing: the close is then answered as any other failure.
+   * read that fails, or has not answered within `REFUND_ACCOUNT_READ_MS`, names nothing: the close is then answered as any
+   * other failure.
    */
   async function refundAccountClosed(tracked: Tracked<U>): Promise<boolean> {
     if (sessionClock() >= Number(tracked.paidUntil) * 1000) return false;
     try {
       const refundTo = await associatedTokenAddress(tracked.stored.refundOwner, tracked.stored.mint);
-      return await config.chain.accountGone(refundTo);
+      const gone = await within(config.chain.accountGone(refundTo), REFUND_ACCOUNT_READ_MS);
+      if (gone === undefined) {
+        logError(new Error(`the read of the refund account did not answer within ${REFUND_ACCOUNT_READ_MS} ms`));
+        return false;
+      }
+      return gone;
     } catch (error) {
       logError(error);
       return false;
@@ -456,7 +536,8 @@ with:
 ```ts
     if (!settled.success) {
       if (settled.errorReason === "settlement_pending") return { status: 202, body: { transaction: settled.transaction }, ended: false };
-      // The session continues, and nothing sends this close again (spec §7.3).
+      // The session continues, and nothing sends this close again, except in an outage, whose close
+      // is retried (spec §7.3).
       if (settled.errorReason === "simulation_failed" && (await refundAccountClosed(tracked))) {
         log({ event: "refund_account_closed", session });
         return { status: 409, body: { error: "refund_account_closed", message: REFUND_ACCOUNT_CLOSED }, ended: false };
@@ -672,6 +753,11 @@ export async function refundAccountClosed(context: ScenarioContext): Promise<voi
   try {
     await context.sendUsdc(buyer, vault, STRAY);
     await direct.closeUsdcAccount(buyer);
+    // The gate reads the account from its own node, which can be another one: this narrows the window in which a node that lags
+    // still shows the account to the gate, and the close would be answered 502, not 409.
+    const readAccount = () => context.rpc.getAccountInfo(buyer.usdcAccount, { encoding: "base64", commitment: "confirmed" }).send();
+    const closed = await readUntil(context.readRetry, readAccount, (read) => read.value === null);
+    expectTrue(closed.value === null, "the node shows the buyer's USDC account closed before the close is asked");
 
     expectTrue(Date.now() < paidUntilMs - 2_000, "the close is asked at least 2 s before paid_until: the steps before it took too long");
     const refused = await closeWith(context.gateUrl, session.id, await tokenFor(buyer.signer, context.gateUrl, session.id, "close"));
@@ -790,7 +876,7 @@ Replace the row:
 with:
 
 ```markdown
-| A close before `paid_until` fails because the buyer's `refund_to` is closed and the close pays it | The gate learns it from the failure. When the facilitator answers a close `simulation_failed` before `paid_until` on the gate's session clock, the gate reads `refund_to` at `confirmed`: if no account is there, or the System program owns it (section 4.3), the buyer's close is answered `409 refund_account_closed`; otherwise `502`, and so is a read that fails. Keep the connections, and do not retry: a failed idle close leaves the session to run to the end of its paid time, and the buyer's next close is tried anew, so it lands if the buyer has recreated the account. The session settles at expiry with `AtExpiry`, which pays any residual to the receiver (section 4.3). In an outage, the row "A session in outage" applies. The gate does not check `refund_to` before each close: that would add a read to every close for a rare case; whether a close pays `refund_to` depends on the chain's clock when it runs, which can lag the gate's, so near `paid_until` such a check would refuse closes that land; and the buyer can close or recreate the account between the read and the close, so a close the check let through can still fail this way. The facilitator's simulation already runs the program against the chain's state before anything is signed or sent; the read after it only names the cause | — |
+| A close before `paid_until` fails because the buyer's `refund_to` is closed and the close pays it | The gate learns it from the failure. When the facilitator answers a close `simulation_failed` before `paid_until` on the gate's session clock, the gate reads `refund_to` at `confirmed`: if no account is there, or the System program owns it (section 4.3), the buyer's close is answered `409 refund_account_closed`; otherwise `502`, and so is a read that fails or takes more than 2 seconds. The gate does not work out whether the close had anything to refund: when it had nothing, a close that failed for another reason is still answered `409` while `refund_to` is gone, and a later close lands once that other cause clears. Keep the connections, and do not retry: a failed idle close leaves the session to run to the end of its paid time, and the buyer's next close is tried anew, so it lands if the buyer has recreated the account. The session settles at expiry with `AtExpiry`, which pays any residual to the receiver (section 4.3). In an outage, the row "A session in outage" applies. The gate does not check `refund_to` before each close: that would add a read to every close for a rare case; whether a close pays `refund_to` depends on the chain's clock when it runs, which can lag the gate's, so near `paid_until` such a check would refuse closes that land; and the buyer can close or recreate the account between the read and the close, so a close the check let through can still fail this way. The facilitator's simulation already runs the program against the chain's state before anything is signed or sent; the read after it only names the cause | — |
 ```
 
 - [ ] **Step 3: Sections 12.2 and 12.7**
@@ -815,9 +901,9 @@ In "Status", after the sentence "A resource can also end a session through the g
 waiver.", add:
 
 ```markdown
-A buyer that has closed its refund account gets `409 refund_account_closed` on a close that would refund it; its
-session goes on and settles at the end of its paid time, when what is left goes to the seller unless the account
-exists again by then.
+A buyer that has closed its refund account gets `409 refund_account_closed` on a close that would refund it, and its
+session goes on. To be refunded for the unused time, it recreates the account and closes again before the paid time
+ends; otherwise the whole paid time is charged.
 ```
 
 In "Before a production release", delete the row:
@@ -890,7 +976,8 @@ git commit -m "Record scenario 21 on devnet"
 - [ ] `GateChain.accountGone` reads "no account, or System-owned" at `confirmed`, in `createRpcChain` and every fake.
 - [ ] A close that fails with `simulation_failed` before `paid_until`, with `refund_to` gone, is answered
       `409 refund_account_closed`; the connections and the session are kept; nothing sends that close again; the
-      buyer's next close is tried anew. Any other failure, a close from `paid_until` on, or a read that fails is `502`.
+      buyer's next close is tried anew. Any other failure, a close from `paid_until` on, or a read that fails or takes more than 2 seconds is
+      `502`.
 - [ ] During an outage, the buyer's close gets the `409` and the outage close is still tried again.
 - [ ] `DirectChain.closeUsdcAccount` closes a buyer's USDC account on `local` and devnet, with its balance and rent back
       to the harness.

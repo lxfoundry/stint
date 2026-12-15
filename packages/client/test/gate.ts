@@ -157,6 +157,7 @@ export async function startTestGate(buyer: Address, onAttach: (socket: WebSocket
     chain: {
       latestBlockhash: async () => ({ blockhash: BLOCKHASH, lastValidBlockHeight: 100n }),
       readSession: async () => (testGate.sessionOpen ? (stored as unknown as Session) : undefined),
+      accountGone: async () => false,
       closedEvent: async () =>
         testGate.hideClosedEvent
           ? undefined

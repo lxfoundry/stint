@@ -116,6 +116,40 @@ describe("the RPC chain's session read", () => {
   });
 });
 
+describe("the RPC chain's read of a payout account", () => {
+  const someAddress = async () => (await generateKeyPairSigner()).address;
+
+  it("finds the account gone where none exists", async () => {
+    expect(await createRpcChain(rpcHolding(null)).accountGone(await someAddress())).toBe(true);
+  });
+
+  it("finds the account gone where the System program owns it, whatever its lamports", async () => {
+    // `rpcHolding` gives every account 1,000,000 lamports: someone sent lamports to the closed address (S12).
+    expect(await createRpcChain(rpcHolding({ owner: SYSTEM_PROGRAM, data: new Uint8Array() })).accountGone(await someAddress())).toBe(true);
+  });
+
+  it("finds a token account there", async () => {
+    expect(await createRpcChain(rpcHolding({ owner: TOKEN_PROGRAM, data: new Uint8Array(165) })).accountGone(await someAddress())).toBe(false);
+  });
+
+  it("still rejects when the node cannot be reached", async () => {
+    const down = { getAccountInfo: () => ({ send: async () => Promise.reject(new Error("rpc down")) }) } as unknown as Rpc<SolanaRpcApi>;
+    await expect(createRpcChain(down).accountGone(await someAddress())).rejects.toThrow("rpc down");
+  });
+
+  it("reads at confirmed: finalized lags, and would still show an account just closed", async () => {
+    const reads: unknown[] = [];
+    const recording = {
+      getAccountInfo: (account: Address, config: unknown) => (reads.push({ account, config }), rpcHolding(null).getAccountInfo(account)),
+    } as unknown as Rpc<SolanaRpcApi>;
+    const account = await someAddress();
+
+    await createRpcChain(recording).accountGone(account);
+
+    expect(reads).toEqual([{ account, config: expect.objectContaining({ commitment: "confirmed" }) }]);
+  });
+});
+
 /** An account notification as the node sends it, in base64. */
 const notification = (account: { owner: Address; data: Uint8Array }) => ({
   context: { slot: 1n },
