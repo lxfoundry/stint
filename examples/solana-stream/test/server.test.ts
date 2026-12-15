@@ -40,6 +40,7 @@ async function gateConfig(): Promise<StreamConfig["gate"]> {
   const chain: GateChain = {
     latestBlockhash: async () => ({ blockhash: "EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N", lastValidBlockHeight: 100n }),
     readSession: async () => undefined,
+    accountGone: async () => false,
     closedEvent: async () => undefined,
   };
   return {
