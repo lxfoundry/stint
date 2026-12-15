@@ -35,8 +35,8 @@ async function freePort(): Promise<number> {
 
 /**
  * Runs Kora in a fresh working directory: Kora reads a `.env` file from its working directory, so
- * a clean one keeps the developer's environment out. Its key reaches it only through its
- * environment.
+ * a clean one keeps the developer's environment out. Its key and the RPC URL, which can carry one,
+ * reach it only through its environment: `ps` shows a command line to every user of the machine.
  */
 export async function startKora(options: KoraOptions): Promise<KoraProcess> {
   const directory = mkdtempSync(join(tmpdir(), "stint-kora-"));
@@ -50,7 +50,7 @@ export async function startKora(options: KoraOptions): Promise<KoraProcess> {
 
     const child = spawn(
       binary,
-      ["--config", "kora.toml", "--rpc-url", options.rpcUrl, "rpc", "start", "--signers-config", "signers.toml", "--port", String(port)],
+      ["--config", "kora.toml", "rpc", "start", "--signers-config", "signers.toml", "--port", String(port)],
       {
         cwd: directory,
         env: {
@@ -58,6 +58,7 @@ export async function startKora(options: KoraOptions): Promise<KoraProcess> {
           HOME: process.env.HOME ?? directory,
           KORA_PRIVATE_KEY: JSON.stringify(Array.from(options.feePayerSecretKey)),
           KORA_API_KEY: options.apiKey,
+          RPC_URL: options.rpcUrl,
         },
         stdio: ["ignore", "pipe", "pipe"],
       },

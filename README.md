@@ -359,8 +359,8 @@ Then it funds the keys it needs from the funding key, runs the scenarios, and cl
 does the clean-up alone. Run one at a time per seed: the clean-up closes every session that the seed's
 keys have open, whichever run opened it. A session that an outside key opened, naming the seed's seller
 as its receiver, is reported and left alone. If the start-up clean-up fails, the run does not start; `pnpm e2e:devnet --force` goes
-on regardless. The report is written to `e2e/report/`. Kora is started with the RPC
-URL on its command line, so a URL that carries an API key is visible to other users of the machine (`ps`).
+on regardless. The report is written to `e2e/report/`. Kora is given the RPC
+URL, which may carry an API key, in its environment and not on its command line, which `ps` shows to every user of the machine.
 Its log, which a failed run writes to `e2e/report/kora.log` (git-ignored), has every URL cut to its scheme and host.
 
 ## Licence
