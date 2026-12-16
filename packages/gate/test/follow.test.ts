@@ -172,6 +172,9 @@ describe("the gate's subscription to the session account (spec §7.3)", () => {
       closedBy: h.buyer.address,
       paidUntil: AT_END,
       at,
+      receiverWaiting: 0n,
+      refundWaiting: 0n,
+      waitsUntil: 0n,
     });
     const closesSent = () => h.calls.settle.filter((payload) => readElapsedPayload(payload)?.type === "close");
     /** A promise that a test resolves when it chooses, to hold a call of the fakes in flight. */

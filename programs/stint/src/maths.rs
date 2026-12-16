@@ -57,12 +57,6 @@ pub fn owed(claimed: u64, due: u64) -> u64 {
     claimed.max(due) - claimed
 }
 
-/// Whether a close sends the residual to the receiver: from `paid_until` on (`now >= paid_until`),
-/// when there is a residual and the refund account no longer exists.
-pub fn redirects(residual: u64, now: i64, paid_until: i64, refund_account_gone: bool) -> bool {
-    residual > 0 && now >= paid_until && refund_account_gone
-}
-
 /// What a claim moves: `amount` from the vault to the receiver, after which the session's
 /// `claimed` is `claimed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,34 +74,87 @@ pub fn claim_amounts(session: &Session, now: i64) -> Result<ClaimAmounts> {
     Ok(ClaimAmounts { amount: owed(session.claimed, earned), claimed: session.claimed.max(earned) })
 }
 
-/// What a close moves: `owed` to the receiver for the time charged, then the residual, either
-/// `refunded` or `redirected` to the receiver. Together they are the vault's whole balance.
+/// What a close at `now` still owes the receiver (spec section 4.3): the time charged, with the minimum waived or not,
+/// less what claims have paid.
+pub fn close_owed(session: &Session, now: i64, waive_minimum: bool) -> Result<u64> {
+    let paid_until = paid_until(session.started_at, session.deposited, session.rate)?;
+    let elapsed = elapsed(session.started_at, paid_until, now);
+    let due = due(session.deposited, session.rate, charged(session.min_seconds, elapsed, waive_minimum));
+    Ok(owed(session.claimed, due))
+}
+
+/// What a party's token account can do for a payout (spec section 4.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CloseAmounts {
-    pub owed: u64,
+pub enum TokenState {
+    Usable,
+    Closed,
+    Frozen,
+}
+
+/// What `close` and `claim` move out of an ended session's vault: the receiver's share, `paid` to the receiver or
+/// `returned` to the refund account, and the buyer's, `refunded` to the refund account or `redirected` to the receiver.
+/// A share that waits is in neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Payouts {
+    pub paid: u64,
+    pub returned: u64,
     pub refunded: u64,
     pub redirected: u64,
 }
 
-/// A close at `now` of a vault holding `vault` (spec section 4.3): the time charged, with the
-/// minimum waived or not, what that still owes the receiver, and where the residual goes.
-pub fn close_amounts(
+impl Payouts {
+    pub fn to_receiver(&self) -> Result<u64> {
+        self.paid.checked_add(self.redirected).ok_or_else(|| error!(StintError::MathOverflow))
+    }
+
+    pub fn to_refund(&self) -> Result<u64> {
+        self.refunded.checked_add(self.returned).ok_or_else(|| error!(StintError::MathOverflow))
+    }
+}
+
+/// What can be paid at `now` from the vault of an ended session, which holds `vault` (spec section 4.3). Each share goes
+/// to its owner when its account is usable. Otherwise it waits, until its deadline: from then on it goes to the other
+/// party, if that one's account is usable. What is left of a session that ended at or after `paid_until` is no unused
+/// time, only a rounding remainder and uncredited tokens, so it has no deadline to wait for. Nothing leaves a frozen
+/// vault.
+pub fn payouts(
     session: &Session,
     vault: u64,
+    vault_frozen: bool,
+    receiver: TokenState,
+    refund: TokenState,
     now: i64,
-    waive_minimum: bool,
-    refund_account_gone: bool,
-) -> Result<CloseAmounts> {
+) -> Result<Payouts> {
+    let receiver_share = session.receiver_waiting;
+    let buyer_share = vault.checked_sub(receiver_share).ok_or_else(|| error!(StintError::MathOverflow))?;
+    if vault_frozen {
+        return Ok(Payouts::default());
+    }
     let paid_until = paid_until(session.started_at, session.deposited, session.rate)?;
-    let elapsed = elapsed(session.started_at, paid_until, now);
-    let due = due(session.deposited, session.rate, charged(session.min_seconds, elapsed, waive_minimum));
-    let owed = owed(session.claimed, due);
-    let residual = vault.checked_sub(owed).ok_or_else(|| error!(StintError::MathOverflow))?;
-    Ok(if redirects(residual, now, paid_until, refund_account_gone) {
-        CloseAmounts { owed, refunded: 0, redirected: residual }
-    } else {
-        CloseAmounts { owed, refunded: residual, redirected: 0 }
-    })
+    let (receiver_usable, refund_usable) = (receiver == TokenState::Usable, refund == TokenState::Usable);
+
+    let mut payouts = Payouts::default();
+    if receiver_usable {
+        payouts.paid = receiver_share;
+    } else if refund_usable && past_deadline(session, receiver, now) {
+        payouts.returned = receiver_share;
+    }
+    if refund_usable {
+        payouts.refunded = buyer_share;
+    } else if receiver_usable && (session.ended_at >= paid_until || past_deadline(session, refund, now)) {
+        payouts.redirected = buyer_share;
+    }
+    Ok(payouts)
+}
+
+/// Whether a share owed to an account in `state` has waited long enough, at `now`, to go to the other party.
+fn past_deadline(session: &Session, state: TokenState, now: i64) -> bool {
+    let seconds = match state {
+        TokenState::Usable => return false,
+        TokenState::Closed => session.closed_claim_seconds,
+        TokenState::Frozen => session.frozen_claim_seconds,
+    };
+    now >= session.ended_at.saturating_add(i64::from(seconds))
 }
 
 /// What a top-up credits: `added` reached the vault since the last credit, after which the session's `deposited` is
@@ -161,6 +208,10 @@ fn opened(rate: u64, min_seconds: u32, started_at: i64, deposited: u64) -> Sessi
         started_at,
         deposited,
         claimed: 0,
+        ended_at: 0,
+        receiver_waiting: 0,
+        closed_claim_seconds: crate::state::CLOSED_CLAIM_SECONDS,
+        frozen_claim_seconds: crate::state::FROZEN_CLAIM_SECONDS,
     }
 }
 
@@ -221,16 +272,6 @@ mod tests {
     }
 
     #[test]
-    fn redirects_only_from_paid_until_with_a_residual_and_a_missing_refund_account() {
-        assert!(redirects(1, 1_030, 1_030, true));
-        assert!(redirects(1, 5_000, 1_030, true));
-        // One second early, no residual, or an account that exists: the refund is paid as before.
-        assert!(!redirects(1, 1_029, 1_030, true));
-        assert!(!redirects(0, 1_030, 1_030, true));
-        assert!(!redirects(1, 1_030, 1_030, false));
-    }
-
-    #[test]
     fn earned_is_zero_before_any_time_has_elapsed() {
         assert_eq!(earned(30_000, 1_000, 0), 0);
         // A clock behind `started_at` gives zero elapsed time, so nothing is earned.
@@ -276,21 +317,103 @@ mod tests {
     }
 
     #[test]
-    fn a_close_pays_what_is_owed_then_refunds_or_redirects_the_residual() {
+    fn a_close_owes_the_time_charged_less_what_claims_paid() {
         let mut session = opened(1_000, 5, 1_000, 30_000);
         session.claimed = 8_000;
-        // Before `paid_until`, with the minimum: 12 s charged, 8,000 already claimed; the vault holds the rest.
-        let before = close_amounts(&session, 22_000, 1_012, false, true).unwrap();
-        assert_eq!(before, CloseAmounts { owed: 4_000, refunded: 18_000, redirected: 0 });
+        assert_eq!(close_owed(&session, 1_012, false).unwrap(), 4_000);
+        // The time stops at `paid_until`: what is left of the deposit, and no more.
+        assert_eq!(close_owed(&session, 9_000, true).unwrap(), 22_000);
         // 2 s in, the minimum of 5 s is charged unless it is waived.
         let fresh = opened(1_000, 5, 1_000, 30_000);
-        assert_eq!(close_amounts(&fresh, 30_000, 1_002, false, false).unwrap().owed, 5_000);
-        assert_eq!(close_amounts(&fresh, 30_000, 1_002, true, false).unwrap().owed, 2_000);
-        // From `paid_until` on, a residual owed to a missing refund account goes to the receiver.
-        let after = close_amounts(&session, 22_100, 1_030, true, true).unwrap();
-        assert_eq!(after, CloseAmounts { owed: 22_000, refunded: 0, redirected: 100 });
-        // A vault holding less than is owed is an error, not a partial payment.
-        assert!(close_amounts(&session, 3_999, 1_012, false, false).is_err());
+        assert_eq!(close_owed(&fresh, 1_002, false).unwrap(), 5_000);
+        assert_eq!(close_owed(&fresh, 1_002, true).unwrap(), 2_000);
+    }
+
+    use TokenState::{Closed, Frozen, Usable};
+
+    /// A session of 30 s at 1,000 per second, ended at `ended_at`, whose receiver is still owed 12,000.
+    fn ended(ended_at: i64) -> Session {
+        let mut session = opened(1_000, 5, 1_000, 30_000);
+        session.ended_at = ended_at;
+        session.receiver_waiting = 12_000;
+        session
+    }
+
+    const PAID: Payouts = Payouts { paid: 12_000, returned: 0, refunded: 0, redirected: 0 };
+    const REFUNDED: Payouts = Payouts { paid: 0, returned: 0, refunded: 18_000, redirected: 0 };
+    const NOTHING: Payouts = Payouts { paid: 0, returned: 0, refunded: 0, redirected: 0 };
+
+    #[test]
+    fn each_share_is_paid_to_its_owner_when_its_account_is_usable() {
+        let session = ended(1_012);
+        let both = Payouts { refunded: 18_000, ..PAID };
+        assert_eq!(payouts(&session, 30_000, false, Usable, Usable, 1_012).unwrap(), both);
+        // However late: the deadline only adds a second destination.
+        assert_eq!(payouts(&session, 30_000, false, Usable, Usable, i64::MAX).unwrap(), both);
+        for state in [Closed, Frozen] {
+            assert_eq!(payouts(&session, 30_000, false, Usable, state, 1_012).unwrap(), PAID);
+            assert_eq!(payouts(&session, 30_000, false, state, Usable, 1_012).unwrap(), REFUNDED);
+        }
+    }
+
+    #[test]
+    fn a_share_goes_to_the_other_party_from_its_accounts_deadline_on() {
+        let session = ended(1_012);
+        for (state, seconds) in [(Closed, 2_592_000), (Frozen, 31_536_000)] {
+            let deadline = 1_012 + seconds;
+            let redirected = Payouts { redirected: 18_000, ..PAID };
+            assert_eq!(payouts(&session, 30_000, false, Usable, state, deadline - 1).unwrap(), PAID);
+            assert_eq!(payouts(&session, 30_000, false, Usable, state, deadline).unwrap(), redirected);
+            let returned = Payouts { returned: 12_000, ..REFUNDED };
+            assert_eq!(payouts(&session, 30_000, false, state, Usable, deadline - 1).unwrap(), REFUNDED);
+            assert_eq!(payouts(&session, 30_000, false, state, Usable, deadline).unwrap(), returned);
+        }
+    }
+
+    #[test]
+    fn a_share_waits_past_its_deadline_while_the_other_account_is_unusable_too() {
+        let session = ended(1_012);
+        for receiver in [Closed, Frozen] {
+            for refund in [Closed, Frozen] {
+                assert_eq!(payouts(&session, 30_000, false, receiver, refund, i64::MAX).unwrap(), NOTHING);
+            }
+        }
+    }
+
+    #[test]
+    fn a_remainder_does_not_wait_once_the_paid_time_is_over() {
+        for state in [Closed, Frozen] {
+            // One second before `paid_until` there is unused time: it waits. From `paid_until` on there is none.
+            assert_eq!(payouts(&ended(1_029), 12_100, false, Usable, state, 1_029).unwrap(), PAID);
+            let redirected = Payouts { redirected: 100, ..PAID };
+            assert_eq!(payouts(&ended(1_030), 12_100, false, Usable, state, 1_030).unwrap(), redirected);
+            assert_eq!(payouts(&ended(1_030), 12_100, false, state, state, 1_030).unwrap(), NOTHING);
+        }
+    }
+
+    #[test]
+    fn nothing_leaves_a_frozen_vault() {
+        assert_eq!(payouts(&ended(1_012), 30_000, true, Usable, Usable, i64::MAX).unwrap(), NOTHING);
+    }
+
+    #[test]
+    fn the_deadlines_are_those_stored_at_the_open() {
+        let session = Session { closed_claim_seconds: 10, frozen_claim_seconds: 20, ..ended(1_012) };
+        for (state, seconds) in [(Closed, 10), (Frozen, 20)] {
+            assert_eq!(payouts(&session, 30_000, false, Usable, state, 1_011 + seconds).unwrap(), PAID);
+            assert_eq!(payouts(&session, 30_000, false, Usable, state, 1_012 + seconds).unwrap().redirected, 18_000);
+        }
+    }
+
+    #[test]
+    fn a_vault_holding_less_than_the_receiver_is_owed_is_an_error() {
+        assert!(fails_with(payouts(&ended(1_012), 11_999, false, Usable, Usable, 1_012), code(StintError::MathOverflow)));
+    }
+
+    #[test]
+    fn a_deadline_that_overflows_is_never_reached() {
+        let session = Session { ended_at: i64::MAX - 1, started_at: i64::MAX - 31, ..ended(0) };
+        assert_eq!(payouts(&session, 12_000, false, Closed, Usable, i64::MAX - 1).unwrap(), NOTHING);
     }
 
     /// The code of a program error: Anchor numbers the errors of spec section 4.5 from 6000.
@@ -357,11 +480,12 @@ mod tests {
 }
 
 /// Property tests of spec section 12.1, run on the functions `claim`, `top_up` and `close` call: claims and top-ups at
-/// a sequence of moments, then a close.
+/// a sequence of moments, then a close, then claims of what waits.
 #[cfg(test)]
 mod properties {
     use super::{
-        charged, claim_amounts, close_amounts, cost, due, earned, elapsed, opened, paid_until, top_up_amounts, CloseAmounts,
+        charged, claim_amounts, close_owed, cost, due, earned, elapsed, opened, paid_until, payouts, top_up_amounts, Payouts,
+        TokenState,
     };
     use crate::state::Session;
     use proptest::prelude::*;
@@ -393,14 +517,26 @@ mod properties {
         }
     }
 
-    /// `steps`, in that order, then one close at `close_time`.
+    /// What the close, or a later claim, finds: `stray` tokens more in the vault, and the state of the three accounts.
+    #[derive(Clone, Copy, Debug)]
+    struct Attempt {
+        /// Seconds after the close.
+        after: i64,
+        stray: u64,
+        vault_frozen: bool,
+        receiver: TokenState,
+        refund: TokenState,
+    }
+
+    /// `steps`, in that order, then one close at `close_time`, which makes the first attempt to pay, then the claims that
+    /// make the others.
     #[derive(Clone, Debug)]
     struct Scenario {
         terms: Terms,
         steps: Vec<Step>,
         close_time: i64,
         waive_minimum: bool,
-        refund_account_gone: bool,
+        attempts: Vec<Attempt>,
     }
 
     impl Scenario {
@@ -458,15 +594,38 @@ mod properties {
         }
     }
 
+    fn any_state() -> impl Strategy<Value = TokenState> {
+        prop_oneof![Just(TokenState::Usable), Just(TokenState::Closed), Just(TokenState::Frozen)]
+    }
+
+    // Up to about two years after the close, often within seconds of a deadline.
+    prop_compose! {
+        fn any_attempt()(
+            after in prop_oneof![
+                0i64..=100,
+                2_591_998i64..=2_592_002,
+                31_535_998i64..=31_536_002,
+                0i64..=63_072_000,
+            ],
+            stray in prop_oneof![3 => Just(0u64), 1 => 1u64..=1_000],
+            vault_frozen in prop::bool::weighted(0.2),
+            receiver in any_state(),
+            refund in any_state(),
+        ) -> Attempt {
+            Attempt { after, stray, vault_frozen, receiver, refund }
+        }
+    }
+
     prop_compose! {
         fn any_scenario()(terms in any_terms())(
             steps in proptest::collection::vec(any_step(terms), 0..24),
             raw_close in any::<u64>(),
             waive_minimum in any::<bool>(),
-            refund_account_gone in any::<bool>(),
+            mut attempts in proptest::collection::vec(any_attempt(), 1..8),
             terms in Just(terms),
         ) -> Scenario {
-            Scenario { terms, steps, close_time: moment(&terms, raw_close), waive_minimum, refund_account_gone }
+            attempts[0].after = 0;
+            Scenario { terms, steps, close_time: moment(&terms, raw_close), waive_minimum, attempts }
         }
     }
 
@@ -481,7 +640,11 @@ mod properties {
         topped_up: u64,
         /// The session as the close finds it.
         session: Session,
-        close: CloseAmounts,
+        /// What the close charges beyond what the claims paid.
+        owed: u64,
+        /// Each attempt made before the vault was empty, with what it paid and what then waits for the receiver and for
+        /// the buyer.
+        payments: Vec<(Attempt, Payouts, u64, u64)>,
         /// `earned` and `due` at the close, by the formulas of spec section 4.2: the reference the amounts are checked
         /// against.
         earned_at_close: u64,
@@ -500,7 +663,7 @@ mod properties {
 
     /// The program's sequence: each claim applied as `claim` applies it (the vault pays `amount`, the session stores
     /// `claimed`), each top-up as its transaction lands (the funding and `top_up` together, or neither), then the close
-    /// on what the vault still holds, as `close` computes it.
+    /// and the later claims on what the vault still holds, until it is empty.
     fn run(scenario: &Scenario) -> Outcome {
         let terms = scenario.terms;
         let mut session = opened(terms.rate, terms.min_seconds, terms.started_at, terms.deposited);
@@ -534,12 +697,25 @@ mod properties {
         }
 
         let now = scenario.close_time;
-        let close = close_amounts(&session, vault, now, scenario.waive_minimum, scenario.refund_account_gone)
-            .expect("a close owes no more than the vault holds");
+        let owed = close_owed(&session, now, scenario.waive_minimum).unwrap();
+        let mut ended = Session { ended_at: now, receiver_waiting: owed, ..session.clone() };
+        let mut payments = Vec::new();
+        for &attempt in &scenario.attempts {
+            vault += attempt.stray;
+            let Attempt { after, vault_frozen, receiver, refund, .. } = attempt;
+            let paid = payouts(&ended, vault, vault_frozen, receiver, refund, now + after)
+                .expect("a close owes no more than the vault holds");
+            vault -= paid.to_receiver().unwrap() + paid.to_refund().unwrap();
+            ended.receiver_waiting -= paid.paid + paid.returned;
+            payments.push((attempt, paid, ended.receiver_waiting, vault - ended.receiver_waiting));
+            if vault == 0 {
+                break;
+            }
+        }
         let elapsed_now = elapsed(session.started_at, end_of(&session), now);
         let earned_at_close = earned_at(&session, now);
         let due_at_close = due(session.deposited, session.rate, charged(session.min_seconds, elapsed_now, scenario.waive_minimum));
-        Outcome { claims, top_ups, paid_by_claims, topped_up, session, close, earned_at_close, due: due_at_close }
+        Outcome { claims, top_ups, paid_by_claims, topped_up, session, owed, payments, earned_at_close, due: due_at_close }
     }
 
     proptest! {
@@ -550,7 +726,7 @@ mod properties {
         fn claimed_plus_owed_never_exceeds_the_deposit(scenario in any_scenario()) {
             let outcome = run(&scenario);
             prop_assert!(
-                u128::from(outcome.session.claimed) + u128::from(outcome.close.owed) <= u128::from(outcome.session.deposited)
+                u128::from(outcome.session.claimed) + u128::from(outcome.owed) <= u128::from(outcome.session.deposited)
             );
         }
 
@@ -572,23 +748,69 @@ mod properties {
                 prop_assert!(claimed <= earned_then);
             }
             prop_assert!(outcome.session.claimed <= outcome.earned_at_close);
-            prop_assert_eq!(outcome.session.claimed + outcome.close.owed, outcome.due);
+            prop_assert_eq!(outcome.session.claimed + outcome.owed, outcome.due);
         }
 
-        // Every token that entered the vault leaves it exactly once, on any clock: what the claims moved is what the
-        // session records as claimed, and the close moves the rest, the funding of every top-up included.
+        // Every token that entered the vault leaves it exactly once or waits in it, on any clock: what the claims moved is
+        // what the session records as claimed, and the close and the later claims move the rest, the funding of every
+        // top-up and the tokens sent after the end included.
         #[test]
-        fn every_token_that_entered_the_vault_leaves_it_once(scenario in any_scenario()) {
+        fn every_token_that_entered_the_vault_leaves_it_once_or_waits(scenario in any_scenario()) {
             let outcome = run(&scenario);
             let terms = scenario.terms;
             prop_assert_eq!(outcome.paid_by_claims, outcome.session.claimed);
-            prop_assert_eq!(
-                u128::from(outcome.session.claimed)
-                    + u128::from(outcome.close.owed)
-                    + u128::from(outcome.close.refunded)
-                    + u128::from(outcome.close.redirected),
-                u128::from(terms.deposited) + u128::from(terms.uncredited) + u128::from(outcome.topped_up)
-            );
+            let entered = u128::from(terms.deposited) + u128::from(terms.uncredited) + u128::from(outcome.topped_up);
+            let (mut strays, mut left) = (0, 0);
+            for &(attempt, paid, receiver_waiting, refund_waiting) in &outcome.payments {
+                strays += u128::from(attempt.stray);
+                left += u128::from(paid.paid) + u128::from(paid.returned) + u128::from(paid.refunded) + u128::from(paid.redirected);
+                let waiting = u128::from(receiver_waiting) + u128::from(refund_waiting);
+                prop_assert_eq!(u128::from(outcome.session.claimed) + left + waiting, entered + strays);
+            }
+        }
+
+        // The close fixes the charge: whatever is paid later, and to whom, the receiver's share is what the close owed.
+        #[test]
+        fn no_claim_changes_the_charge_a_close_fixed(scenario in any_scenario()) {
+            let outcome = run(&scenario);
+            let mut settled = 0;
+            for &(_, paid, receiver_waiting, _) in &outcome.payments {
+                settled += paid.paid + paid.returned;
+                prop_assert_eq!(settled + receiver_waiting, outcome.owed);
+            }
+        }
+
+        // A share only goes to the other party when its owner's account is unusable, and past that account's deadline; the
+        // buyer's, also when the session had no unused time left.
+        #[test]
+        fn a_share_goes_to_the_other_party_only_past_its_deadline(scenario in any_scenario()) {
+            let outcome = run(&scenario);
+            let past = |state, after| match state {
+                TokenState::Usable => false,
+                TokenState::Closed => after >= 2_592_000,
+                TokenState::Frozen => after >= 31_536_000,
+            };
+            let over = scenario.close_time >= end_of(&outcome.session);
+            for &(attempt, paid, ..) in &outcome.payments {
+                prop_assert!(paid.returned == 0 || past(attempt.receiver, attempt.after));
+                prop_assert!(
+                    paid.redirected == 0 || attempt.refund != TokenState::Usable && (over || past(attempt.refund, attempt.after))
+                );
+            }
+        }
+
+        // No transfer is tried that SPL Token would refuse, and a share whose owner can receive it never waits.
+        #[test]
+        fn only_usable_accounts_are_paid_and_they_always_are(scenario in any_scenario()) {
+            let outcome = run(&scenario);
+            for &(attempt, paid, receiver_waiting, refund_waiting) in &outcome.payments {
+                let pays = !attempt.vault_frozen;
+                let (receiver, refund) = (attempt.receiver == TokenState::Usable, attempt.refund == TokenState::Usable);
+                prop_assert!(paid.to_receiver().unwrap() == 0 || pays && receiver);
+                prop_assert!(paid.to_refund().unwrap() == 0 || pays && refund);
+                prop_assert!(receiver_waiting == 0 || !(pays && receiver));
+                prop_assert!(refund_waiting == 0 || !(pays && refund));
+            }
         }
 
         // A top-up lands only before `paid_until`, so a buyer never pays for a gap, and it never brings the end closer.

@@ -47,7 +47,7 @@ async function sessionArgs(): Promise<SessionArgs> {
     Array.from({ length: 6 }, async () => (await generateKeyPairSigner()).address),
   );
   return {
-    version: 1,
+    version: 2,
     bump: 255,
     authority: authority!,
     seed: 7n,
@@ -62,6 +62,10 @@ async function sessionArgs(): Promise<SessionArgs> {
     startedAt: 1_800_000_000n,
     deposited: 30_000n,
     claimed: 0n,
+    endedAt: 0n,
+    receiverWaiting: 0n,
+    closedClaimSeconds: 2_592_000,
+    frozenClaimSeconds: 31_536_000,
   };
 }
 
@@ -258,6 +262,9 @@ function closedEventData(session: Address, at: bigint): string {
     closedBy: session,
     paidUntil: 1_800_000_030n,
     at,
+    receiverWaiting: 0n,
+    refundWaiting: 0n,
+    waitsUntil: 0n,
   });
   return getBase58Decoder().decode(Uint8Array.from([...EVENT_IX_TAG, ...event]));
 }

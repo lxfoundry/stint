@@ -71,6 +71,9 @@ function closeTransaction(session: Address, closedBy: Address) {
     closedBy,
     paidUntil: 1_800_000_030n,
     at: 1_800_000_008n,
+    receiverWaiting: 0n,
+    refundWaiting: 0n,
+    waitsUntil: 0n,
   });
   const data = getBase58Decoder().decode(Uint8Array.from([...EVENT_IX_TAG, ...event]));
   return {

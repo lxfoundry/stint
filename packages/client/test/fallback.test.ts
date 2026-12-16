@@ -367,6 +367,9 @@ describe("the client's own close on the chain (spec §9.3, step 3)", () => {
     closedBy: buyer.address,
     paidUntil: BigInt(gate.stored.startedAt) + 30n,
     at: BigInt(gate.stored.startedAt) + 8n,
+    receiverWaiting: 0n,
+    refundWaiting: 0n,
+    waitsUntil: 0n,
   });
 
   /** Time limits small enough for a test to wait them out: a read is given up after 200 ms, a close after 300 ms. */

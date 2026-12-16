@@ -338,7 +338,7 @@ describe("verifyPayment (spec §5.4)", () => {
       owner: STINT_PROGRAM_ADDRESS,
       data: Uint8Array.from(
         getSessionEncoder().encode({
-          version: 1,
+          version: 2,
           bump: 255,
           authority: buyer.address,
           seed: 1n,
@@ -353,6 +353,10 @@ describe("verifyPayment (spec §5.4)", () => {
           startedAt: 1_800_000_000n,
           deposited: 30_000n,
           claimed: 0n,
+          endedAt: 0n,
+          receiverWaiting: 0n,
+          closedClaimSeconds: 2_592_000,
+          frozenClaimSeconds: 31_536_000,
         }),
       ),
     });
@@ -429,7 +433,7 @@ describe("verifyPayment (spec §5.4)", () => {
       owner: STINT_PROGRAM_ADDRESS,
       data: Uint8Array.from(
         getSessionEncoder().encode({
-          version: 1,
+          version: 2,
           bump: 255,
           authority: buyer.address,
           seed: 1n,
@@ -444,6 +448,10 @@ describe("verifyPayment (spec §5.4)", () => {
           startedAt: STARTED_AT,
           deposited: overrides.deposited ?? 30_000n,
           claimed: 0n,
+          endedAt: 0n,
+          receiverWaiting: 0n,
+          closedClaimSeconds: 2_592_000,
+          frozenClaimSeconds: 31_536_000,
         }),
       ),
     });

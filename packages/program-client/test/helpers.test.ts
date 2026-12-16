@@ -4,6 +4,7 @@ import {
   CloseKind,
   EVENT_IX_TAG,
   STINT_PROGRAM_ADDRESS,
+  claimDeadline,
   dueAt,
   earnedAt,
   elapsedAt,
@@ -12,11 +13,38 @@ import {
   getClaimedEventEncoder,
   getClosedEventEncoder,
   getToppedUpEventEncoder,
+  payoutsAt,
   type ProgramInstruction,
 } from "../src/index.js";
 
 // 30 s bought at 1,000 per second from t = 1,000, with a minimum charge of 5 s.
 const session = { startedAt: 1_000n, deposited: 30_000n, rate: 1_000n, minSeconds: 5 };
+
+describe("the deadlines of a waiting share (spec §4.3)", () => {
+  // Ended 12 s in, with periods that are not the program's own: an upgrade may change those, and never a session's.
+  const ended = { ...session, endedAt: 1_012n, receiverWaiting: 12_000n, closedClaimSeconds: 10, frozenClaimSeconds: 20 };
+
+  it.each([["closed", 1_022n], ["frozen", 1_032n]] as const)("are those the session stores, for a %s account: %s", (refund, deadline) => {
+    expect(claimDeadline(ended, "refund", refund)).toBe(deadline);
+    expect(claimDeadline(ended, "receiver", refund)).toBe(deadline);
+    const at = (now: bigint) => payoutsAt({ session: ended, vault: { amount: 30_000n, frozen: false }, receiver: "usable", refund, now });
+    expect(at(deadline - 1n)).toMatchObject({ redirected: 0n, finished: false });
+    expect(at(deadline)).toMatchObject({ redirected: 18_000n, finished: true });
+  });
+
+  it("do not protect the remainder of a session that ended at its paid_until, only the receiver's share", () => {
+    const expired = { ...ended, endedAt: 1_030n };
+    expect(claimDeadline(expired, "refund", "closed")).toBe(1_030n);
+    expect(claimDeadline(expired, "receiver", "closed")).toBe(1_040n);
+    expect(claimDeadline(expired, "refund", "usable")).toBeUndefined();
+  });
+
+  it("give that remainder to the receiver at any time, as the program does, even by a clock that is behind the end", () => {
+    const expired = { ...ended, endedAt: 1_030n, receiverWaiting: 0n };
+    const vault = { amount: 500n, frozen: false };
+    expect(payoutsAt({ session: expired, vault, receiver: "usable", refund: "closed", now: 1_000n })).toMatchObject({ redirected: 500n, finished: true });
+  });
+});
 
 describe("the amounts of spec §4.2, at a given moment", () => {
   it.each([
@@ -42,7 +70,15 @@ describe("the amounts of spec §4.2, at a given moment", () => {
 
 describe("findClaimedEvent", () => {
   const key = address("11111111111111111111111111111111");
-  const claimed = getClaimedEventEncoder().encode({ session: key, amount: 8_000n, claimed: 8_000n });
+  const claimed = getClaimedEventEncoder().encode({
+    session: key,
+    amount: 8_000n,
+    claimed: 8_000n,
+    refunded: 0n,
+    redirected: 0n,
+    returned: 0n,
+    finished: false,
+  });
   const closed = getClosedEventEncoder().encode({
     session: key,
     kind: CloseKind.Standard,
@@ -53,6 +89,9 @@ describe("findClaimedEvent", () => {
     closedBy: key,
     paidUntil: 0n,
     at: 0n,
+    receiverWaiting: 0n,
+    refundWaiting: 0n,
+    waitsUntil: 2_592_000n,
   });
 
   /** An `emit_cpi!` instruction as it appears among a transaction's inner instructions. */
@@ -64,7 +103,7 @@ describe("findClaimedEvent", () => {
   }
 
   it("decodes the Claimed event that the program emitted, among other events", () => {
-    const expected = { session: key, amount: 8_000n, claimed: 8_000n };
+    const expected = { session: key, amount: 8_000n, claimed: 8_000n, refunded: 0n, redirected: 0n, returned: 0n, finished: false };
     expect(findClaimedEvent([emitted(claimed)])).toEqual(expected);
     expect(findClaimedEvent([emitted(closed), emitted(claimed)])).toEqual(expected);
   });
@@ -83,7 +122,15 @@ describe("findClaimedEvent", () => {
 describe("findToppedUpEvent", () => {
   const key = address("11111111111111111111111111111111");
   const toppedUp = getToppedUpEventEncoder().encode({ session: key, added: 10_000n, deposited: 40_000n, paidUntil: 1_040n });
-  const claimed = getClaimedEventEncoder().encode({ session: key, amount: 8_000n, claimed: 8_000n });
+  const claimed = getClaimedEventEncoder().encode({
+    session: key,
+    amount: 8_000n,
+    claimed: 8_000n,
+    refunded: 0n,
+    redirected: 0n,
+    returned: 0n,
+    finished: false,
+  });
 
   function emitted(payload: ReadonlyUint8Array, programAddress: Address = STINT_PROGRAM_ADDRESS): ProgramInstruction {
     const data = new Uint8Array(EVENT_IX_TAG.length + payload.length);

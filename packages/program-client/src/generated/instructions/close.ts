@@ -155,7 +155,7 @@ export type CloseInput<
   closer: TAccountCloser;
   session: TAccountSession;
   vault: TAccountVault;
-  /** a System-owned one (S12); SPL Token validates it whenever a non-zero amount moves. */
+  /** a System-owned one (S12): its share then waits. */
   receiverToken: TAccountReceiverToken;
   refundTo: TAccountRefundTo;
   rentPayer: TAccountRentPayer;
@@ -360,7 +360,7 @@ export type ParsedCloseInstruction<
     closer: TAccountMetas[0];
     session: TAccountMetas[1];
     vault: TAccountMetas[2];
-    /** a System-owned one (S12); SPL Token validates it whenever a non-zero amount moves. */
+    /** a System-owned one (S12): its share then waits. */
     receiverToken: TAccountMetas[3];
     refundTo: TAccountMetas[4];
     rentPayer: TAccountMetas[5];

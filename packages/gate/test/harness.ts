@@ -335,6 +335,10 @@ export function helpers(get: () => Harness) {
       startedAt: BigInt(NOW_MS / 1000),
       deposited: 30_000n,
       claimed: 0n,
+      endedAt: 0n,
+      receiverWaiting: 0n,
+      closedClaimSeconds: 2_592_000,
+      frozenClaimSeconds: 31_536_000,
     } as Session);
     const payload: PaymentPayload = {
       x402Version: 2,

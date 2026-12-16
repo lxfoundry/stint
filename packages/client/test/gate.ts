@@ -105,7 +105,7 @@ export async function startTestGate(buyer: Address, onAttach: (socket: WebSocket
   const escaped: unknown[] = [];
   const now = Date.now();
   const stored: SessionArgs = {
-    version: 1,
+    version: 2,
     bump: 255,
     authority: buyer,
     seed: 7n,
@@ -120,6 +120,10 @@ export async function startTestGate(buyer: Address, onAttach: (socket: WebSocket
     startedAt: BigInt(Math.floor(now / 1000)),
     deposited: 30_000n,
     claimed: 0n,
+    endedAt: 0n,
+    receiverWaiting: 0n,
+    closedClaimSeconds: 2_592_000,
+    frozenClaimSeconds: 31_536_000,
   };
   const gateHost = await listening();
   const facilitatorHost = await listening();

@@ -8,7 +8,7 @@ export async function sessionAccount(fields: { readonly authority: Address; read
   const rentPayer = (await generateKeyPairSigner()).address;
   const data = new Uint8Array(
     getSessionEncoder().encode({
-      version: 1,
+      version: 2,
       bump: 255,
       authority: fields.authority,
       seed: 1n,
@@ -23,6 +23,10 @@ export async function sessionAccount(fields: { readonly authority: Address; read
       startedAt: 0n,
       deposited: 30_000n,
       claimed: 0n,
+      endedAt: 0n,
+      receiverWaiting: 0n,
+      closedClaimSeconds: 2_592_000,
+      frozenClaimSeconds: 31_536_000,
     }),
   );
   return { owner: STINT_PROGRAM_ADDRESS, data, receiver, rentPayer };

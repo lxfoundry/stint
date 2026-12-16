@@ -4,8 +4,8 @@ import { isAddressText, isBlockhashText, isRecord, isU32, isU64String } from "./
 import { buildCloseTransaction } from "./transactions.js";
 
 /**
- * A session's stored fields (spec §4.1) other than `version` and `bump`, as `GET /close?session=` answers them: `u64`
- * values as decimal strings, `u32` values as numbers, `startedAt` in Unix seconds.
+ * A running session's terms and totals (spec §4.1), as `GET /close?session=` answers them: `u64` values as decimal
+ * strings, `u32` values as numbers, `startedAt` in Unix seconds.
  */
 export interface StoredSessionFields {
   readonly address: string;
@@ -41,7 +41,10 @@ export type SponsoredCloseResponse =
   | { readonly success: true; readonly transaction: string; readonly paid?: string; readonly refunded?: string }
   | { readonly success: false; readonly errorReason: string; readonly errorMessage?: string; readonly transaction: string };
 
-export function storedSessionFields(session: Address, stored: Omit<Session, "discriminator" | "version" | "bump">): StoredSessionFields {
+/** The stored fields a close needs nothing of: the layout's own, and those that only an ended session uses. */
+type StoredElsewhere = "discriminator" | "version" | "bump" | "endedAt" | "receiverWaiting" | "closedClaimSeconds" | "frozenClaimSeconds";
+
+export function storedSessionFields(session: Address, stored: Omit<Session, StoredElsewhere>): StoredSessionFields {
   return {
     address: session,
     authority: stored.authority,

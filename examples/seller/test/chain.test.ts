@@ -222,7 +222,7 @@ const account = (data: ReadonlyUint8Array, owner: Address) => ({
 /** A session of 100 s from 1,000 at 1000 base units a second (paid until 1,100), opened with `rentPayer` for `receiverAuthorizer`. */
 const sessionBytes = (rentPayer: Address, receiverAuthorizer: Address, fields: Partial<SessionArgs> = {}) =>
   getSessionEncoder().encode({
-    version: 1,
+    version: 2,
     bump: 255,
     authority: REFUND_OWNER,
     seed: 1n,
@@ -237,6 +237,10 @@ const sessionBytes = (rentPayer: Address, receiverAuthorizer: Address, fields: P
     startedAt: 1_000n,
     deposited: 100_000n,
     claimed: 0n,
+    endedAt: 0n,
+    receiverWaiting: 0n,
+    closedClaimSeconds: 2_592_000,
+    frozenClaimSeconds: 31_536_000,
     ...fields,
   });
 

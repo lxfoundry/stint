@@ -26,6 +26,7 @@ pub struct TopUp<'info> {
 }
 
 pub fn top_up_handler(ctx: Context<TopUp>) -> Result<()> {
+    require!(!ctx.accounts.session.has_ended(), StintError::SessionEnded);
     let now = Clock::get()?.unix_timestamp;
     // Refused from `paid_until` on, when nothing new has arrived, and past `max_seconds` (spec section 4.3).
     let maths::TopUpAmounts { added, deposited, paid_until } =

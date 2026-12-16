@@ -5,7 +5,7 @@ use anchor_spl::token::{Mint, Token, TokenAccount};
 use crate::errors::StintError;
 use crate::events::Opened;
 use crate::maths;
-use crate::state::{Session, SESSION_SEED, SESSION_VERSION};
+use crate::state::{Session, CLOSED_CLAIM_SECONDS, FROZEN_CLAIM_SECONDS, SESSION_SEED, SESSION_VERSION};
 
 /// Opens a session (spec section 4.3). The vault is funded by an earlier instruction of the same
 /// transaction; `open` credits what the vault holds.
@@ -95,6 +95,10 @@ pub fn open_handler(
         started_at,
         deposited,
         claimed: 0,
+        ended_at: 0,
+        receiver_waiting: 0,
+        closed_claim_seconds: CLOSED_CLAIM_SECONDS,
+        frozen_claim_seconds: FROZEN_CLAIM_SECONDS,
     });
 
     emit_cpi!(Opened {

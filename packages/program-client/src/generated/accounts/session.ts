@@ -71,7 +71,15 @@ export type Session = {
   maxSeconds: number;
   startedAt: bigint;
   deposited: bigint;
+  /** What the receiver has been paid for the session's time, by the claims and by the close. */
   claimed: bigint;
+  /** The chain's clock at the close that ended the session; 0 while it runs. */
+  endedAt: bigint;
+  /** What the receiver is still owed since the end. The rest of the vault is the buyer's share. */
+  receiverWaiting: bigint;
+  /** `CLOSED_CLAIM_SECONDS` and `FROZEN_CLAIM_SECONDS` at the open: a later upgrade never shortens a deadline given. */
+  closedClaimSeconds: number;
+  frozenClaimSeconds: number;
 };
 
 export type SessionArgs = {
@@ -89,7 +97,15 @@ export type SessionArgs = {
   maxSeconds: number;
   startedAt: number | bigint;
   deposited: number | bigint;
+  /** What the receiver has been paid for the session's time, by the claims and by the close. */
   claimed: number | bigint;
+  /** The chain's clock at the close that ended the session; 0 while it runs. */
+  endedAt: number | bigint;
+  /** What the receiver is still owed since the end. The rest of the vault is the buyer's share. */
+  receiverWaiting: number | bigint;
+  /** `CLOSED_CLAIM_SECONDS` and `FROZEN_CLAIM_SECONDS` at the open: a later upgrade never shortens a deadline given. */
+  closedClaimSeconds: number;
+  frozenClaimSeconds: number;
 };
 
 /** Gets the encoder for {@link SessionArgs} account data. */
@@ -112,6 +128,10 @@ export function getSessionEncoder(): FixedSizeEncoder<SessionArgs> {
       ["startedAt", getI64Encoder()],
       ["deposited", getU64Encoder()],
       ["claimed", getU64Encoder()],
+      ["endedAt", getI64Encoder()],
+      ["receiverWaiting", getU64Encoder()],
+      ["closedClaimSeconds", getU32Encoder()],
+      ["frozenClaimSeconds", getU32Encoder()],
     ]),
     (value) => ({ ...value, discriminator: SESSION_DISCRIMINATOR }),
   );
@@ -136,6 +156,10 @@ export function getSessionDecoder(): FixedSizeDecoder<Session> {
     ["startedAt", getI64Decoder()],
     ["deposited", getU64Decoder()],
     ["claimed", getU64Decoder()],
+    ["endedAt", getI64Decoder()],
+    ["receiverWaiting", getU64Decoder()],
+    ["closedClaimSeconds", getU32Decoder()],
+    ["frozenClaimSeconds", getU32Decoder()],
   ]);
 }
 
@@ -214,5 +238,5 @@ export async function fetchAllMaybeSession(
 }
 
 export function getSessionSize(): number {
-  return 250;
+  return 274;
 }

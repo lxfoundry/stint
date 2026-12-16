@@ -30,6 +30,9 @@ const closedFields = getStructEncoder([
   ["closedBy", getAddressEncoder()],
   ["paidUntil", getI64Encoder()],
   ["at", getI64Encoder()],
+  ["receiverWaiting", getU64Encoder()],
+  ["refundWaiting", getU64Encoder()],
+  ["waitsUntil", getI64Encoder()],
 ]);
 
 /** The inner instruction a close emits, as `getTransaction` returns it: base58 data. */
@@ -44,6 +47,9 @@ function closedEventData(session: Address): string {
     closedBy: SELLER,
     paidUntil: 1_800_000_100n,
     at: 1_800_000_030n,
+    receiverWaiting: 0n,
+    refundWaiting: 0n,
+    waitsUntil: 1_802_592_030n,
   });
   const data = new Uint8Array(EVENT_IX_TAG.length + CLOSED_DISCRIMINATOR.length + fields.length);
   data.set(EVENT_IX_TAG, 0);

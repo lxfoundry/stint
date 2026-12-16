@@ -49,7 +49,7 @@ describe("checkPayerFunding (spec §5.4)", () => {
   /** The two accounts an honest open creates, each funded by the rent payer inside a program. */
   const honestOpen = () => [
     create(keys.rentPayer, vault, VAULT_RENT, 165, TOKEN_PROGRAM_ADDRESS),
-    create(keys.rentPayer, session, SESSION_RENT, 250, STINT_PROGRAM_ADDRESS),
+    create(keys.rentPayer, session, SESSION_RENT, 274, STINT_PROGRAM_ADDRESS),
   ];
 
   it("passes an honest open: the rent payer creates the vault and the session, within the budget", () => {
@@ -67,7 +67,7 @@ describe("checkPayerFunding (spec §5.4)", () => {
   it("passes the same open in the node's jsonParsed form", () => {
     const instructions = [
       parsedCreate(vault, VAULT_RENT, 165, TOKEN_PROGRAM_ADDRESS),
-      parsedCreate(session, SESSION_RENT, 250, STINT_PROGRAM_ADDRESS),
+      parsedCreate(session, SESSION_RENT, 274, STINT_PROGRAM_ADDRESS),
     ];
     expect(checkPayerFunding(instructions, keys, funding)).toEqual({ ok: true, value: null });
   });
@@ -75,7 +75,7 @@ describe("checkPayerFunding (spec §5.4)", () => {
   it("reads jsonParsed lamports given as a number: accepted within the budget, refused above it", () => {
     const within = [
       parsedCreate(vault, Number(VAULT_RENT), 165, TOKEN_PROGRAM_ADDRESS),
-      parsedCreate(session, Number(SESSION_RENT), 250, STINT_PROGRAM_ADDRESS),
+      parsedCreate(session, Number(SESSION_RENT), 274, STINT_PROGRAM_ADDRESS),
     ];
     expect(checkPayerFunding(within, keys, funding)).toEqual({ ok: true, value: null });
     const above = [...within, parsed("transfer", { source: keys.rentPayer, destination: session, lamports: 1 })];
@@ -141,7 +141,7 @@ describe("checkPayerFunding (spec §5.4)", () => {
     });
 
     it("refuses a parsed funding instruction that names the rent payer in any other field", () => {
-      const create = parsedCreate(session, SESSION_RENT, 250, keys.rentPayer);
+      const create = parsedCreate(session, SESSION_RENT, 274, keys.rentPayer);
       expect(checkPayerFunding([create], keys, funding)).toMatchObject({ ok: false, reason: "payer_misuse" });
     });
   });

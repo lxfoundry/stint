@@ -113,6 +113,9 @@ function closeTransaction(session: Address, closedBy: Address) {
     closedBy,
     paidUntil: 1_800_000_030n,
     at: 1_800_000_008n,
+    receiverWaiting: 0n,
+    refundWaiting: 0n,
+    waitsUntil: 0n,
   });
   const data = getBase58Decoder().decode(Uint8Array.from([...EVENT_IX_TAG, ...event]));
   return {
@@ -145,7 +148,7 @@ describe("the sponsored close (spec §6.1)", () => {
   const sessionData = (rentPayerOf: Address) =>
     Uint8Array.from(
       getSessionEncoder().encode({
-        version: 1,
+        version: 2,
         bump: 255,
         authority: buyer.address,
         seed: 1n,
@@ -160,6 +163,10 @@ describe("the sponsored close (spec §6.1)", () => {
         startedAt: 1_800_000_000n,
         deposited: 30_000n,
         claimed: 0n,
+        endedAt: 0n,
+        receiverWaiting: 0n,
+        closedClaimSeconds: 2_592_000,
+        frozenClaimSeconds: 31_536_000,
       }),
     );
 

@@ -73,7 +73,7 @@ describe("the sweeper inside startFacilitator (spec §6.4, §12.4)", () => {
     kora = koraEndpoint;
     const key = (await generateKeyPairSigner()).address;
     const data = getSessionEncoder().encode({
-      version: 1,
+      version: 2,
       bump: 255,
       authority: key,
       seed: 1n,
@@ -88,6 +88,10 @@ describe("the sweeper inside startFacilitator (spec §6.4, §12.4)", () => {
       startedAt: 1_000_000n,
       deposited: 30_000n,
       claimed: 0n,
+      endedAt: 0n,
+      receiverWaiting: 0n,
+      closedClaimSeconds: 2_592_000,
+      frozenClaimSeconds: 31_536_000,
     });
     expired = {
       pubkey: (await generateKeyPairSigner()).address,

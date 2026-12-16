@@ -4,8 +4,10 @@ import {
   TOKEN_PROGRAM_ADDRESS,
   findAssociatedTokenPda,
   getCreateAssociatedTokenIdempotentInstruction,
+  getFreezeAccountInstruction,
   getMintEncoder,
   getMintSize,
+  getThawAccountInstruction,
   getTokenDecoder,
   getTokenEncoder,
   getTokenSize,
@@ -40,6 +42,7 @@ import {
   getSessionDecoder,
   getTopUpInstruction,
   type ProgramInstruction,
+  type Session,
 } from "../../src/index.js";
 
 const STINT_SO = fileURLToPath(new URL("../../../../target/deploy/stint.so", import.meta.url));
@@ -90,6 +93,8 @@ export interface ClaimOptions {
   readonly session: Address;
   readonly vault?: Address;
   readonly receiverToken?: Address;
+  readonly refundTo?: Address;
+  readonly rentPayer?: Address;
 }
 
 export interface TopUpOptions {
@@ -154,6 +159,10 @@ export class Fixture {
 
   static async create(): Promise<Fixture> {
     const svm = new LiteSVM();
+    // LiteSVM's clock starts at 0, which the program reads as "still running" in `ended_at`: no cluster's clock is there.
+    const clock = svm.getClock();
+    clock.unixTimestamp = 1_800_000_000n;
+    svm.setClock(clock);
     svm.addProgramFromFile(STINT_PROGRAM_ADDRESS, STINT_SO);
     const payer = await generateKeyPairSigner();
     const rentPayer = await generateKeyPairSigner();
@@ -165,7 +174,7 @@ export class Fixture {
       supply: 0n,
       decimals: DECIMALS,
       isInitialized: true,
-      freezeAuthority: none(),
+      freezeAuthority: some(payer.address),
     });
     svm.setAccount({
       address: mint,
@@ -197,6 +206,25 @@ export class Fixture {
       executable: false,
       space: 0n,
     });
+  }
+
+  /** Freezes a token account, as the mint's freeze authority, the fixture's payer (spec S10). */
+  async freeze(account: Address): Promise<void> {
+    const sent = await this.send([getFreezeAccountInstruction({ account, mint: this.mint, owner: this.payer })]);
+    if (!sent.ok) throw new Error(`the freeze of ${account} failed: ${sent.logs.join("\n")}`);
+  }
+
+  /** Thaws a token account that `freeze` froze. */
+  async thaw(account: Address): Promise<void> {
+    const sent = await this.send([getThawAccountInstruction({ account, mint: this.mint, owner: this.payer })]);
+    if (!sent.ok) throw new Error(`the thaw of ${account} failed: ${sent.logs.join("\n")}`);
+  }
+
+  /** The session account as it is stored. */
+  stored(session: Address): Session {
+    const account = this.svm.getAccount(session);
+    if (!account.exists) throw new Error(`no session at ${session}`);
+    return getSessionDecoder().decode(account.data);
   }
 
   /** The token amount at an address, or undefined when no token account is there. */
@@ -328,23 +356,25 @@ export class Fixture {
    * fixture's payer signs as the fee payer and nothing else.
    */
   async claim(options: ClaimOptions): Promise<Sent> {
-    const account = this.svm.getAccount(options.session);
-    if (!account.exists) throw new Error(`no session at ${options.session}`);
-    const stored = getSessionDecoder().decode(account.data);
-    const instruction = getClaimInstruction({
+    return this.send([await this.claimInstruction(options)]);
+  }
+
+  /** The instruction `claim` sends, for a transaction that holds others. */
+  async claimInstruction(options: ClaimOptions): Promise<Instruction> {
+    const stored = this.stored(options.session);
+    return getClaimInstruction({
       session: options.session,
       vault: options.vault ?? (await this.ata(options.session)),
       receiverToken: options.receiverToken ?? (await this.ata(stored.receiver)),
+      refundTo: options.refundTo ?? (await this.ata(stored.refundOwner)),
+      rentPayer: options.rentPayer ?? stored.rentPayer,
       ...(await eventAccounts()),
     });
-    return this.send([instruction]);
   }
 
   /** `close`, with each account derived from the stored session unless overridden. */
   async close(options: CloseOptions): Promise<Sent> {
-    const account = this.svm.getAccount(options.session);
-    if (!account.exists) throw new Error(`no session at ${options.session}`);
-    const stored = getSessionDecoder().decode(account.data);
+    const stored = this.stored(options.session);
     const instruction = getCloseInstruction({
       closer: options.closer,
       session: options.session,

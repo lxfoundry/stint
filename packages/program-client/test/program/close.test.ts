@@ -182,25 +182,6 @@ describe("close (Standard)", () => {
       expect(fixture.tokenAmount(fixture.seller.token)).toBe(30_000n);
     });
 
-    it("fails when a refund is due and the refund account is closed, and changes nothing", async () => {
-      const { session, vault } = await openAndWait(8n);
-      fixture.removeAccount(buyer.token);
-      const sent = await fixture.close({ session, closer: buyer.signer });
-      expect(sent.ok).toBe(false);
-      expect(fixture.exists(session)).toBe(true);
-      expect(fixture.tokenAmount(vault)).toBe(30_000n);
-      expect(fixture.tokenAmount(fixture.seller.token)).toBe(0n);
-    });
-
-    it("fails when the receiver's account is closed and an amount is owed", async () => {
-      const { session, vault } = await openAndWait(8n);
-      fixture.removeAccount(fixture.seller.token);
-      const sent = await fixture.close({ session, closer: buyer.signer });
-      expect(sent.ok).toBe(false);
-      expect(fixture.exists(session)).toBe(true);
-      expect(fixture.tokenAmount(vault)).toBe(30_000n);
-    });
-
     // From paid_until on, a residual owed to a refund account that no longer exists goes to the
     // receiver (spec section 4.3), so that account's owner cannot keep a session open by closing it
     // and sending the vault one base unit.
@@ -273,36 +254,6 @@ describe("close (Standard)", () => {
         expect(sent.ok, sent.logs.join("\n")).toBe(true);
         expect(findClosedEvent(sent.inner)).toMatchObject({ owed: 30_000n, refunded: 1n, redirected: 0n });
         expect(fixture.tokenAmount(buyer.token)).toBe(1n);
-      });
-
-      it("is not redirected before paid_until: the close fails and changes nothing", async () => {
-        const { session, vault } = await openWithClosedRefundAccount(30_500n, 0n);
-        fixture.setNow(startedAt + 29n);
-
-        const sent = await fixture.close({ session, closer: buyer.signer });
-
-        expect(sent.ok).toBe(false);
-        expect(fixture.exists(session)).toBe(true);
-        expect(fixture.tokenAmount(vault)).toBe(30_500n);
-        expect(fixture.tokenAmount(fixture.seller.token)).toBe(0n);
-
-        // The failure is the missing refund account and nothing else: with the account back, the same close goes through.
-        fixture.writeTokenAccount(buyer.token, buyer.signer.address, 0n);
-        const retried = await fixture.close({ session, closer: buyer.signer });
-        expect(retried.ok, retried.logs.join("\n")).toBe(true);
-        expect(fixture.exists(session)).toBe(false);
-      });
-
-      it("fails, and changes nothing, when the receiver's account is closed too", async () => {
-        const { session, vault } = await openWithClosedRefundAccount(30_000n, 1n);
-        fixture.removeAccount(fixture.seller.token);
-        fixture.setNow(startedAt + 60n);
-
-        const sent = await fixture.close({ session, closer: await generateKeyPairSigner() });
-
-        expect(sent.ok).toBe(false);
-        expect(fixture.exists(session)).toBe(true);
-        expect(fixture.tokenAmount(vault)).toBe(30_001n);
       });
     });
   });

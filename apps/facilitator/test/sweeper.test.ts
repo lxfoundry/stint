@@ -214,7 +214,7 @@ describe("the sweeper (spec §6.4)", () => {
   const sessionData = (options: { rentPayer?: Address; deposited?: bigint; startedAt?: bigint }): Uint8Array =>
     Uint8Array.from(
       getSessionEncoder().encode({
-        version: 1,
+        version: 2,
         bump: 255,
         authority: buyer,
         seed: 1n,
@@ -229,6 +229,10 @@ describe("the sweeper (spec §6.4)", () => {
         startedAt: options.startedAt ?? STARTED_AT,
         deposited: options.deposited ?? 30_000n,
         claimed: 0n,
+        endedAt: 0n,
+        receiverWaiting: 0n,
+        closedClaimSeconds: 2_592_000,
+        frozenClaimSeconds: 31_536_000,
       }),
     );
 
@@ -253,7 +257,7 @@ describe("the sweeper (spec §6.4)", () => {
           commitment: "confirmed",
           encoding: "base64",
           filters: [
-            { dataSize: 250n },
+            { dataSize: 274n },
             { memcmp: { offset: 0n, bytes: getBase58Decoder().decode(SESSION_DISCRIMINATOR), encoding: "base58" } },
             { memcmp: { offset: 178n, bytes: rentPayer.address, encoding: "base58" } },
           ],

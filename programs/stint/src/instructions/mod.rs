@@ -1,6 +1,7 @@
 pub mod claim;
 pub mod close;
 pub mod open;
+pub mod payout;
 pub mod top_up;
 
 pub use claim::*;
