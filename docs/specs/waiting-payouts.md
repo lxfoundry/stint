@@ -1,6 +1,6 @@
 # Waiting payouts: a close that always ends the session
 
-**Status: agreed, not built yet.** It changes sections 1, 2 (S12), 4, 5.3, 6.4, 6.5, 7, 9, 11 and 12 of
+**Status: agreed, not built yet.** It changes sections 1, 2 (S12), 4 to 7, and 9 to 12 of
 [stint-system.md](stint-system.md), which stays the reference until this is built. Facts cited as (S1) to (S16) are
 those of its section 2.
 
@@ -112,7 +112,8 @@ share goes to the other party.
 
 **`close(kind)`**: signers, kinds, accounts and the amount charged do not change. Effects:
 1. `ended_at = now`, and `receiver_waiting = owed` (section 4.2 of the system specification);
-2. pays what can be paid, by the table above, and lowers `receiver_waiting` by what left the receiver's share;
+2. pays what can be paid, by the table above, raises `claimed` by what the receiver was paid of its own share, and lowers
+   `receiver_waiting` by what left that share;
 3. if the vault is empty, closes the vault and the session and returns their lamports to `rent_payer`;
    otherwise both stay;
 4. emits `Closed`.
@@ -129,10 +130,11 @@ On a session that has ended it fails with `SessionEnded`.
 **`top_up`** fails with `SessionEnded` on an ended session. **`open`** sets the four new fields. It fails at the
 address of a session whose payouts still wait, since the account exists.
 
-**Events.** `Closed` gains `receiver_waiting` and `refund_waiting`, both 0 in the usual case. It is emitted once per
-session, by the close that ends it. `Claimed` gains `refunded` (the buyer's share, paid to the buyer), `redirected` (the
-buyer's share, paid to the receiver), `returned` (the receiver's share, paid to the buyer) and `finished` (the accounts
-are closed).
+**Events.** `Closed` gains `receiver_waiting` and `refund_waiting`, both 0 in the usual case, and `waits_until`, which is
+`at + closed_claim_seconds`: the earliest moment at which a share can go to the other party, whatever the account's state
+becomes. It is emitted once per session, by the close that ends it. `Claimed` gains `refunded` (the buyer's share, paid to
+the buyer), `redirected` (the buyer's share, paid to the receiver), `returned` (the receiver's share, paid to the buyer)
+and `finished` (the accounts are closed).
 
 **Errors.** `SessionEnded` and `NothingToClaim`, added at the end so that existing codes keep their numbers.
 
@@ -180,7 +182,7 @@ anyone else's: whoever pays, the money goes to the same account.
 **A command for both parties:**
 
 ```
-pnpm stint claim --keypair <keypair> [--wallet <address>] [--list] [--replace-frozen]
+pnpm stint claim --keypair <keypair> [--wallet <address>] [--session <address>] [--list] [--replace-frozen]
 ```
 
 - It finds the ended sessions in which `--wallet` (by default the keypair's own address) is the refund owner, the
@@ -192,8 +194,8 @@ pnpm stint claim --keypair <keypair> [--wallet <address>] [--list] [--replace-fr
   the wallet's keypair, and an empty account. It is never done without the option: it takes the account out of a freeze.
 - `--list` only prints what waits, why, and until when.
 
-Finding the sessions takes `getProgramAccounts`, which some providers refuse: the command takes a second endpoint for
-it, as the owner's close does. The same functions are exported by the client package.
+Finding the sessions takes `getProgramAccounts`, which some providers refuse: `--session` names one session and needs no
+listing, as for the owner's close. The same functions are exported by the client package.
 
 ### 5.1 Small amounts: the facilitator recovers its rent
 
@@ -215,6 +217,9 @@ no price and no minimum amount:
 - the program still decides who is paid: a share waits until its deadline here too;
 - it never recreates an account, since a buyer could close it again and keep the deposit.
 
+Where one account must be recreated by hand, the operator runs `stint claim` with its own keypair and `--wallet` set to
+the party whose account is closed: the command recreates that account, then claims.
+
 This serves the facilitator, not the parties. They may be paid by it, but nothing promises when, and a party that wants
 its money claims it.
 
@@ -226,7 +231,7 @@ facilitator's checks, the sweeper, the client's look-ups and the owner's close.
 
 | Component | Change |
 |---|---|
-| Gate | The buyer's close is answered `200`, with `waiting: {refund, receiver, until}` when something waits, and connections drop with `4410`. `409 refund_account_closed` and the read of `refund_to` behind it are removed. The end timer's close no longer fails on a closed or frozen account, so it does not repeat for as long as a freeze lasts |
+| Gate | The buyer's close is answered `200`, with `waiting: {refund, receiver, until}` when something waits, `until` being the event's `waits_until`, and connections drop with `4410`. `409 refund_account_closed` and the read of `refund_to` behind it are removed. The end timer's close no longer fails on a closed or frozen account, so it does not repeat for as long as a freeze lasts |
 | Facilitator | Refuses an open while `receiver_token` is frozen, as it does when it does not exist. Refuses a top-up or a close of an ended session. The sponsored close reports what waits. It no longer recreates a closed `receiver_token`: no close needs it |
 | Sweeper | Its closes: lists only sessions with `ended_at = 0`, with one more filter in the request. No back-off and no read of accounts after a failure: a freeze does not make its close fail. Its rent: the daily pass of section 5.1, signed by Kora's fee payer alone |
 | Client | The close's result gains what waits. `claim` and the search for ended sessions are added |
@@ -253,7 +258,7 @@ the clients are then updated together.
 | # | Becomes |
 |---|---|
 | 21 | The buyer closes its refund account, then the session: `200`, the refund waits, the connection drops with `4410`. The buyer claims, its account recreated in the same transaction: it is refunded for the unused time and the rent returns |
-| 27 | The seller has closed `receiver_token`: the buyer's close refunds it at once, and the seller's share waits. The seller claims and is paid |
+| 27 | Runs on every target. The seller has closed `receiver_token`: the buyer's close refunds it at once, and the seller's share waits. The seller claims and is paid |
 | 28 | `local` only. The receiver's account frozen: the buyer is refunded at once, and a claim after the thaw pays the seller. The vault frozen: the close ends the session, nothing moves, and a claim after the thaw pays both what they were due at the close. The refund account frozen past `paid_until`: the stray unit goes to the receiver and the rent returns |
 
 ## 9. Alternatives not taken
@@ -273,7 +278,7 @@ the clients are then updated together.
 ## 10. Limits
 
 - When neither account is usable and one of them is closed, the rent comes back only if somebody recreates one. The
-  operator does it by hand, with the command of section 5 and the rent payer's address.
+  operator does it by hand, as section 5.1 says.
 - A frozen vault holds both shares and the rent until it is thawed: SPL Token refuses to move or burn its tokens, and to
   close an account that holds some. The same goes for a session whose two token accounts stay frozen.
 - Whether a party may receive what is owed to one whose account is frozen is a legal question, to settle before a
