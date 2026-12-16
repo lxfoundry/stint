@@ -198,9 +198,14 @@ pnpm stint claim --keypair <keypair> [--wallet <address>] [--session <address>] 
 - If the vault is frozen, it can pay nothing, but still recreates the closed account of a wallet that is owed a share, so
   that the deadline no longer counts.
 - It never sends a claim that would pay the wallet's own share to the other party, which is what any claim does past the
-  deadline of an account that cannot receive. It says so, and whether `--replace-frozen` can help.
+  deadline of an account that cannot receive. Nor does it in the last 5 minutes before that deadline: a transaction stays
+  valid for over a minute, so a claim sent before it can land after it. It says so, and whether `--replace-frozen` can help.
+- It reads the chain's clock again for each session, since the claims before it take time.
 - If nothing can be paid, it says why (which account is frozen or closed, and until when the share waits for it), and
-  sends nothing for that session.
+  sends nothing for that session. Past a deadline, what blocks a share can be the account of the other party, which may be
+  owed nothing: the command names that account too and, if it is closed, the `--wallet` that frees the session.
+- A claim that reports an error can still have landed, or somebody else's has. The command then says that nothing waits any
+  more, and not that the wallet was paid: past the deadline, the share may have gone to the other party.
 - `--replace-frozen` closes the wallet's own frozen account, creates it again and claims, in one transaction. It needs
   the wallet's keypair, and an empty account with no other close authority. It is never done without the option: it takes the account out of a freeze.
 - `--list` only prints what waits, why, and until when.
@@ -231,7 +236,8 @@ no price and no minimum amount:
 - it never recreates an account, since a buyer could close it again and keep the deposit.
 
 Where one account must be recreated by hand, the operator runs `stint claim` with its own keypair and `--wallet` set to
-the party whose account is closed: the command recreates that account, then claims.
+the party whose account is closed: the command recreates that account, then claims. Run without `--wallet`, it says which
+party that is.
 
 This serves the facilitator, not the parties. They may be paid by it, but nothing promises when, and a party that wants
 its money claims it.
