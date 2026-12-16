@@ -38,6 +38,9 @@ In the usual case nothing waits, and a close does exactly what it does today, in
 | Frozen | Ends | Waits for the thaw; after one year, the other party can claim it | Paid |
 | The vault is frozen | Ends | Waits for the thaw | Waits for the thaw |
 
+While the vault is frozen nobody can be paid, but the two deadlines run. An owner whose account is closed should create it
+again before its deadline all the same: an account that can receive has no deadline (section 3.2).
+
 ### 2.1 A remainder at the end of the paid time
 
 A session that ends at or after `paid_until` has no unused time. What is left after the receiver's share is a rounding
@@ -91,16 +94,19 @@ receiver_waiting`:
 | The remainder, `left`, when it ended at or after `paid_until` | Paid to `refund_to` | Paid to `receiver_token` if that is usable; waits otherwise | As for closed |
 
 If the vault is frozen, both shares wait. The states are read before any transfer, so no transfer is tried that would
-fail.
+fail. The deadlines do not stop for a frozen vault: after the thaw, a share past its deadline can go to the other party
+if its owner's account still cannot receive. Creating a closed account again needs neither a claim nor a thaw, so its
+owner can always do it in time.
 
 After the deadline, a share still goes to its owner if its account is usable when the claim runs. The deadline only adds
 a second destination.
 
 **The state that counts is the one at the claim.** An account can change state while a share waits:
 - **Frozen to closed.** SPL Token lets the owner of a frozen account close it when it is empty, and an associated token
-  account created again at that address is not frozen. The owner's deadline then becomes the shorter one. Nobody else
-  can do it: closing takes the owner's signature, and an account that holds tokens cannot be closed. So the other party
-  cannot bring its own deadline forward.
+  account created again at that address is not frozen. The owner's deadline then becomes the shorter one. Closing
+  takes the signature of the account's close authority, or of its owner if it has none, and an account that holds tokens
+  cannot be closed. So the other party cannot bring its own deadline forward, unless the owner had earlier made it the
+  close authority of that account.
 - **Closed to frozen.** Only the mint's freeze authority can freeze, so nobody can trade the shorter deadline for the
   longer one to keep rent locked.
 
@@ -155,7 +161,7 @@ The money itself never goes to a third party.
 |---|---|---|
 | **The buyer locks rent** | Closes its refund account, then its sessions, and leaves the refunds waiting | 30 days. After that the seller has a reason to claim them, and the buyer loses them |
 | **The seller locks rent** | Closes `receiver_token`, so that its share of every session waits | The same rule the other way: after 30 days the buyer can claim the seller's share |
-| **The seller takes a refund** | Sees that the buyer's refund account is closed, ends the session at once, and waits 30 days | Only if the buyer does nothing for 30 days. Anyone can recreate the account and claim, and the seller cannot prevent it |
+| **The seller takes a refund** | Sees that the buyer's refund account is closed, ends the session at once, and waits 30 days | Only if the buyer's account stays closed for 30 days. Anyone can recreate it, at any time and even while the vault is frozen, and the seller cannot prevent it |
 | Buyer and seller together lock rent | Both close their accounts | The deadline has no usable destination. The facilitator can recreate one account (754,475 lamports) and claim: that frees every session the account blocks |
 
 **On the third row.** The seller does gain from a buyer that stays away, which is why the close's answer must tell the
@@ -187,11 +193,16 @@ pnpm stint claim --keypair <keypair> [--wallet <address>] [--session <address>] 
 
 - It finds the ended sessions in which `--wallet` (by default the keypair's own address) is the refund owner, the
   receiver or the rent payer, and claims each of them. The keypair pays.
-- If the wallet is owed a share and its token account is closed, the same transaction recreates it first.
+- If the wallet's token account is closed, the same transaction recreates it first, when the wallet is owed a share or
+  when that lets it be paid one of the other party's that is past its deadline.
+- If the vault is frozen, it can pay nothing, but still recreates the closed account of a wallet that is owed a share, so
+  that the deadline no longer counts.
+- It never sends a claim that would pay the wallet's own share to the other party, which is what any claim does past the
+  deadline of an account that cannot receive. It says so, and whether `--replace-frozen` can help.
 - If nothing can be paid, it says why (which account is frozen or closed, and until when the share waits for it), and
   sends nothing for that session.
 - `--replace-frozen` closes the wallet's own frozen account, creates it again and claims, in one transaction. It needs
-  the wallet's keypair, and an empty account. It is never done without the option: it takes the account out of a freeze.
+  the wallet's keypair, and an empty account with no other close authority. It is never done without the option: it takes the account out of a freeze.
 - `--list` only prints what waits, why, and until when.
 
 Finding the sessions takes `getProgramAccounts`, which some providers refuse: `--session` names one session and needs no
@@ -213,7 +224,9 @@ locked. The facilitator has one whatever the amount, since a claim that closes t
 So once a day (configurable), the sweeper lists the ended sessions that name its rent payer, reads the vault and the two
 token accounts of each, and sends a claim **when, and only when, that claim would close the accounts**. The rule needs
 no price and no minimum amount:
-- it never pays a fee without getting the rent back, so a stray token sent to a waiting session cannot make it pay;
+- it does not pay a fee for a claim that leaves the accounts open, so a stray token sent to a waiting session is no reason
+  to pay one. A token that arrives between the read and the claim can still cost it one fee, as it costs its sender one;
+  the next pass looks at the session again;
 - the program still decides who is paid: a share waits until its deadline here too;
 - it never recreates an account, since a buyer could close it again and keep the deposit.
 
@@ -231,17 +244,18 @@ facilitator's checks, the sweeper, the client's look-ups and the owner's close.
 
 | Component | Change |
 |---|---|
-| Gate | The buyer's close is answered `200`, with `waiting: {refund, receiver, until}` when something waits, `until` being the event's `waits_until`, and connections drop with `4410`. `409 refund_account_closed` and the read of `refund_to` behind it are removed. The end timer's close no longer fails on a closed or frozen account, so it does not repeat for as long as a freeze lasts |
+| Gate | The buyer's close is answered `200`, with `waiting: {refund, receiver, until}` when something waits, `until` being the event's `waits_until`, and connections drop with `4410`. The answer to a close that the resource asks for on the admin port, and the one to an open whose resource could not start, carry it too. `409 refund_account_closed` and the read of `refund_to` behind it are removed. The end timer's close no longer fails on a closed or frozen account, so it does not repeat for as long as a freeze lasts |
 | Facilitator | Refuses an open while `receiver_token` is frozen, as it does when it does not exist. Refuses a top-up or a close of an ended session. The sponsored close reports what waits. It no longer recreates a closed `receiver_token`: no close needs it |
 | Sweeper | Its closes: lists only sessions with `ended_at = 0`, with one more filter in the request. No back-off and no read of accounts after a failure: a freeze does not make its close fail. Its rent: the daily pass of section 5.1, signed by Kora's fee payer alone |
 | Client | The close's result gains what waits. `claim` and the search for ended sessions are added |
-| MCP tools | `stint_close_session` says that a refund waits, why that can be, and until when |
+| MCP tools | `stint_close_session` says that a refund waits, why that can be, and until when. When another party closed the session, it points to the command above |
 | Owner's close | Reports what waits; the owner claims with the command above |
 
 ## 7. Upgrade
 
 No session needs to survive the upgrade. Version 1 accounts are not read by the new program, so before it is upgraded
-the operator stops the sellers, closes every session with the tools of the version being replaced, and checks that the
+the operator takes the sellers off the network, closes every session with the sellers and the tools of the version being
+replaced, since it is a seller's own sweeper that closes a session at the end of its paid time, and checks that the
 program has no account left. The sellers and the clients are then updated together.
 
 ## 8. Tests

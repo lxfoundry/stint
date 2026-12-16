@@ -39,7 +39,8 @@ changes, and scenarios 27 and 28 become `required`.
 - **A close charges the same as before.** Who may close, when, and how much is charged do not change; only what happens
   when a payout cannot be made does.
 - **Before its deadline, a waiting share is only ever paid to its owner:** 2,592,000 seconds (30 days) after the end for
-  a closed account, 31,536,000 (365 days) for a frozen one. Both are copied into the session at open.
+  a closed account, 31,536,000 (365 days) for a frozen one. Both are copied into the session at open, and the program
+  reads them from there. The remainder of a session that ended at or after its `paid_until` has no deadline.
 - **New fields go at the end** of the account and of each event, and new error codes after the existing ones: no
   existing offset or code changes.
 - After any change under `programs/`, run `program_autofixer` (the Solana docs MCP) on the changed file and address its
@@ -57,13 +58,16 @@ Builds:
   in the scheme package.
 - The facilitator's refusals (a frozen `receiver_token` at open; a top-up or a close of an ended session) and a sweeper
   that lists running sessions only.
-- `waiting` in the gate's and the facilitator's answers and in the client's receipt.
+- `waiting` in the gate's and the facilitator's answers, the admin port's included, in the client's receipt, and in its
+  error when another party closed the session.
 - On the local target, freezing and thawing USDC accounts; `claim` and a closed seller account for the scenarios.
 - Scenarios 21 (changed), 27 and 28; the specification and the README; the devnet upgrade.
 
 Leaves out, for [part 3](09-claim-and-rent.md):
 - the `stint claim` command and the client functions behind it;
 - the facilitator's daily recovery of the rent of ended sessions.
+
+The demos' panels (`examples/claude-demo*`) keep showing what was paid and refunded, without what waits.
 
 Until part 3, a claim is sent with the program client's `getClaimInstruction`.
 
@@ -82,7 +86,7 @@ set.
 | `packages/program-client/test/program/waiting.test.ts` | New: every case of the design's tables, with the clock moved |
 | `packages/x402/src/payouts.ts` | New: what waits as the answers carry it; the state of a token account |
 | `apps/facilitator/src/{close,settle,sweeper,verify}.ts` | Ended sessions; a frozen `receiver_token`; what waits |
-| `packages/gate/src/{chain,gate}.ts` | Ended sessions; `waiting` in the answer; the `409` removed |
+| `packages/gate/src/{chain,gate,types,admin}.ts` | Ended sessions; `waiting` in the answers, the admin port's included; the `409` removed |
 | `packages/client/src/{client,owner-close,allowance-command,index}.ts` | Ended sessions; `waiting` in the receipt |
 | `examples/seller/src/chain.ts` | The start-up close no longer recreates token accounts |
 | `e2e/src/fixtures/freeze.ts` | New: `createChainControl` |
@@ -115,7 +119,7 @@ throughout.
   - `type TokenState = "usable" | "closed" | "frozen"`;
   - `payoutsAt(input: PayoutInput): Payouts`, with `Payouts = { amount, returned, refunded, redirected: bigint; finished:
     boolean }`;
-  - `claimDeadline(session, state: TokenState): bigint | undefined`;
+  - `claimDeadline(session, party: "receiver" | "refund", state: TokenState): bigint | undefined`;
   - generated: `Session` with `endedAt`, `receiverWaiting`, `closedClaimSeconds`, `frozenClaimSeconds`; `ClosedEvent` with
     `receiverWaiting`, `refundWaiting`, `waitsUntil`; `ClaimedEvent` with `refunded`, `redirected`, `returned`,
     `finished`; `getClaimInstruction` with `refundTo` and `rentPayer`; `STINT_ERROR__SESSION_ENDED` and
@@ -807,7 +811,49 @@ In `packages/program-client/test/helpers.test.ts`:
 ```diff
 --- a/packages/program-client/test/helpers.test.ts
 +++ b/packages/program-client/test/helpers.test.ts
-@@ -42,7 +42,15 @@ describe("the amounts of spec §4.2, at a given moment", () => {
+@@ -4,6 +4,7 @@ import {
+   CloseKind,
+   EVENT_IX_TAG,
+   STINT_PROGRAM_ADDRESS,
++  claimDeadline,
+   dueAt,
+   earnedAt,
+   elapsedAt,
+@@ -12,12 +13,33 @@ import {
+   getClaimedEventEncoder,
+   getClosedEventEncoder,
+   getToppedUpEventEncoder,
++  payoutsAt,
+   type ProgramInstruction,
+ } from "../src/index.js";
+ 
+ // 30 s bought at 1,000 per second from t = 1,000, with a minimum charge of 5 s.
+ const session = { startedAt: 1_000n, deposited: 30_000n, rate: 1_000n, minSeconds: 5 };
+ 
++describe("the deadlines of a waiting share (spec §4.3)", () => {
++  // Ended 12 s in, with periods that are not the program's own: an upgrade may change those, and never a session's.
++  const ended = { ...session, endedAt: 1_012n, receiverWaiting: 12_000n, closedClaimSeconds: 10, frozenClaimSeconds: 20 };
++
++  it.each([["closed", 1_022n], ["frozen", 1_032n]] as const)("are those the session stores, for a %s account: %s", (refund, deadline) => {
++    expect(claimDeadline(ended, "refund", refund)).toBe(deadline);
++    expect(claimDeadline(ended, "receiver", refund)).toBe(deadline);
++    const at = (now: bigint) => payoutsAt({ session: ended, vault: { amount: 30_000n, frozen: false }, receiver: "usable", refund, now });
++    expect(at(deadline - 1n)).toMatchObject({ redirected: 0n, finished: false });
++    expect(at(deadline)).toMatchObject({ redirected: 18_000n, finished: true });
++  });
++
++  it("do not protect the remainder of a session that ended at its paid_until, only the receiver's share", () => {
++    const expired = { ...ended, endedAt: 1_030n };
++    expect(claimDeadline(expired, "refund", "closed")).toBe(1_030n);
++    expect(claimDeadline(expired, "receiver", "closed")).toBe(1_040n);
++    expect(claimDeadline(expired, "refund", "usable")).toBeUndefined();
++  });
++});
++
+ describe("the amounts of spec §4.2, at a given moment", () => {
+   it.each([
+     // now, elapsed, earned, due
+@@ -42,7 +64,15 @@ describe("the amounts of spec §4.2, at a given moment", () => {
  
  describe("findClaimedEvent", () => {
    const key = address("11111111111111111111111111111111");
@@ -824,7 +870,7 @@ In `packages/program-client/test/helpers.test.ts`:
    const closed = getClosedEventEncoder().encode({
      session: key,
      kind: CloseKind.Standard,
-@@ -53,6 +61,9 @@ describe("findClaimedEvent", () => {
+@@ -53,6 +83,9 @@ describe("findClaimedEvent", () => {
      closedBy: key,
      paidUntil: 0n,
      at: 0n,
@@ -834,7 +880,7 @@ In `packages/program-client/test/helpers.test.ts`:
    });
  
    /** An `emit_cpi!` instruction as it appears among a transaction's inner instructions. */
-@@ -64,7 +75,7 @@ describe("findClaimedEvent", () => {
+@@ -64,7 +97,7 @@ describe("findClaimedEvent", () => {
    }
  
    it("decodes the Claimed event that the program emitted, among other events", () => {
@@ -843,7 +889,7 @@ In `packages/program-client/test/helpers.test.ts`:
      expect(findClaimedEvent([emitted(claimed)])).toEqual(expected);
      expect(findClaimedEvent([emitted(closed), emitted(claimed)])).toEqual(expected);
    });
-@@ -83,7 +94,15 @@ describe("findClaimedEvent", () => {
+@@ -83,7 +116,15 @@ describe("findClaimedEvent", () => {
  describe("findToppedUpEvent", () => {
    const key = address("11111111111111111111111111111111");
    const toppedUp = getToppedUpEventEncoder().encode({ session: key, added: 10_000n, deposited: 40_000n, paidUntil: 1_040n });
@@ -866,8 +912,8 @@ In `packages/program-client/test/helpers.test.ts`:
 
 Run: `anchor build && pnpm --filter @lxfoundry/stint-program-client test`
 
-Expected: FAIL, 87 of the 175 tests: every test of `waiting.test.ts`, since the program does not know the new accounts and
-fields, and five in `claim.test.ts`, `open.test.ts` and `helpers.test.ts`.
+Expected: FAIL, 90 of the 178 tests: every test of `waiting.test.ts`, since the program does not know the new accounts and
+fields, and eight in `claim.test.ts`, `open.test.ts` and `helpers.test.ts`.
 
 - [ ] **Step 4: The account, the events and the errors**
 
@@ -1149,7 +1195,7 @@ In `programs/stint/src/maths.rs`:
      #[test]
      fn earned_is_zero_before_any_time_has_elapsed() {
          assert_eq!(earned(30_000, 1_000, 0), 0);
-@@ -276,21 +317,94 @@ mod tests {
+@@ -276,21 +317,103 @@ mod tests {
      }
  
      #[test]
@@ -1244,6 +1290,15 @@ In `programs/stint/src/maths.rs`:
 +    }
 +
 +    #[test]
++    fn the_deadlines_are_those_stored_at_the_open() {
++        let session = Session { closed_claim_seconds: 10, frozen_claim_seconds: 20, ..ended(1_012) };
++        for (state, seconds) in [(Closed, 10), (Frozen, 20)] {
++            assert_eq!(payouts(&session, 30_000, false, Usable, state, 1_011 + seconds).unwrap(), PAID);
++            assert_eq!(payouts(&session, 30_000, false, Usable, state, 1_012 + seconds).unwrap().redirected, 18_000);
++        }
++    }
++
++    #[test]
 +    fn a_vault_holding_less_than_the_receiver_is_owed_is_an_error() {
 +        assert!(fails_with(payouts(&ended(1_012), 11_999, false, Usable, Usable, 1_012), code(StintError::MathOverflow)));
 +    }
@@ -1255,7 +1310,7 @@ In `programs/stint/src/maths.rs`:
      }
  
      /// The code of a program error: Anchor numbers the errors of spec section 4.5 from 6000.
-@@ -357,11 +471,12 @@ mod tests {
+@@ -357,11 +480,12 @@ mod tests {
  }
  
  /// Property tests of spec section 12.1, run on the functions `claim`, `top_up` and `close` call: claims and top-ups at
@@ -1270,7 +1325,7 @@ In `programs/stint/src/maths.rs`:
      };
      use crate::state::Session;
      use proptest::prelude::*;
-@@ -393,14 +508,26 @@ mod properties {
+@@ -393,14 +517,26 @@ mod properties {
          }
      }
  
@@ -1299,7 +1354,7 @@ In `programs/stint/src/maths.rs`:
      }
  
      impl Scenario {
-@@ -458,15 +585,38 @@ mod properties {
+@@ -458,15 +594,38 @@ mod properties {
          }
      }
  
@@ -1340,7 +1395,7 @@ In `programs/stint/src/maths.rs`:
          }
      }
  
-@@ -481,7 +631,11 @@ mod properties {
+@@ -481,7 +640,11 @@ mod properties {
          topped_up: u64,
          /// The session as the close finds it.
          session: Session,
@@ -1353,7 +1408,7 @@ In `programs/stint/src/maths.rs`:
          /// `earned` and `due` at the close, by the formulas of spec section 4.2: the reference the amounts are checked
          /// against.
          earned_at_close: u64,
-@@ -500,7 +654,7 @@ mod properties {
+@@ -500,7 +663,7 @@ mod properties {
  
      /// The program's sequence: each claim applied as `claim` applies it (the vault pays `amount`, the session stores
      /// `claimed`), each top-up as its transaction lands (the funding and `top_up` together, or neither), then the close
@@ -1362,7 +1417,7 @@ In `programs/stint/src/maths.rs`:
      fn run(scenario: &Scenario) -> Outcome {
          let terms = scenario.terms;
          let mut session = opened(terms.rate, terms.min_seconds, terms.started_at, terms.deposited);
-@@ -534,12 +688,25 @@ mod properties {
+@@ -534,12 +697,25 @@ mod properties {
          }
  
          let now = scenario.close_time;
@@ -1391,7 +1446,7 @@ In `programs/stint/src/maths.rs`:
      }
  
      proptest! {
-@@ -550,7 +717,7 @@ mod properties {
+@@ -550,7 +726,7 @@ mod properties {
          fn claimed_plus_owed_never_exceeds_the_deposit(scenario in any_scenario()) {
              let outcome = run(&scenario);
              prop_assert!(
@@ -1400,7 +1455,7 @@ In `programs/stint/src/maths.rs`:
              );
          }
  
-@@ -572,23 +739,69 @@ mod properties {
+@@ -572,23 +748,69 @@ mod properties {
                  prop_assert!(claimed <= earned_then);
              }
              prop_assert!(outcome.session.claimed <= outcome.earned_at_close);
@@ -1958,9 +2013,14 @@ export interface Payouts {
   readonly finished: boolean;
 }
 
-/** The moment from which a share owed to an account in `state` can go to the other party; undefined for a usable one. */
-export function claimDeadline(session: PayoutInput["session"], state: TokenState): bigint | undefined {
+/**
+ * The moment from which the share owed to `party`, whose account is in `state`, can go to the other party; undefined for a
+ * usable one. What a session that ended at or after its `paid_until` leaves the buyer is no unused time, only a remainder:
+ * it has no deadline to wait for, so that moment is the end.
+ */
+export function claimDeadline(session: PayoutInput["session"], party: "receiver" | "refund", state: TokenState): bigint | undefined {
   if (state === "usable") return undefined;
+  if (party === "refund" && session.endedAt >= paidUntil(session)) return session.endedAt;
   return session.endedAt + BigInt(state === "closed" ? session.closedClaimSeconds : session.frozenClaimSeconds);
 }
 
@@ -1968,16 +2028,15 @@ export function claimDeadline(session: PayoutInput["session"], state: TokenState
 export function payoutsAt({ session, vault, receiver, refund, now }: PayoutInput): Payouts {
   const receiverShare = session.receiverWaiting;
   const buyerShare = vault.amount - receiverShare;
-  const past = (state: TokenState) => {
-    const deadline = claimDeadline(session, state);
+  const past = (party: "receiver" | "refund", state: TokenState) => {
+    const deadline = claimDeadline(session, party, state);
     return deadline !== undefined && now >= deadline;
   };
   const pays = (condition: boolean, share: bigint) => (!vault.frozen && condition ? share : 0n);
   const amount = pays(receiver === "usable", receiverShare);
-  const returned = pays(receiver !== "usable" && refund === "usable" && past(receiver), receiverShare);
+  const returned = pays(receiver !== "usable" && refund === "usable" && past("receiver", receiver), receiverShare);
   const refunded = pays(refund === "usable", buyerShare);
-  const noUnusedTime = session.endedAt >= paidUntil(session);
-  const redirected = pays(refund !== "usable" && receiver === "usable" && (noUnusedTime || past(refund)), buyerShare);
+  const redirected = pays(refund !== "usable" && receiver === "usable" && past("refund", refund), buyerShare);
   return { amount, returned, refunded, redirected, finished: amount + returned + refunded + redirected === vault.amount };
 }
 ```
@@ -2524,7 +2583,7 @@ anchor build && cargo test -p stint
 pnpm --filter @lxfoundry/stint-program-client test
 ```
 
-Expected: PASS, 37 tests in Rust and 175 in the program client.
+Expected: PASS, 38 tests in Rust and 178 in the program client.
 
 - [ ] **Step 12: Commit (commit level)**
 
@@ -3010,7 +3069,10 @@ export interface WaitingPayouts {
   readonly refund: string;
   /** The receiver's. */
   readonly receiver: string;
-  /** Unix seconds. Until then a waiting share can only be paid to its owner; from then on it may go to the other party. */
+  /**
+   * Unix seconds. Until then a waiting share can only be paid to its owner; from then on it may go to the other party. The
+   * remainder of a session that ended at or after its `paid_until` is the exception: it has no deadline to wait for.
+   */
   readonly until: number;
 }
 
@@ -3210,7 +3272,7 @@ In `apps/facilitator/src/close.ts`:
    }
  
 -  // `submitSettlement` reports `owed + redirected` only; the buyer's answer needs the claims and the refund as well.
-+  // `submitSettlement` reports `owed + redirected` only; the buyer's answer needs the claims, the refund and
++  // `submitSettlement` reports `owed - receiver_waiting + redirected` only; the buyer's answer needs the claims, the refund and
 +  // what waits as well.
    const event = await readUntilFound(
      () => fetchClosedEvent(ctx.rpc, signature).catch(() => undefined),
@@ -3347,13 +3409,14 @@ git commit -m "Treat an ended session as over in the facilitator, and report wha
 ### Task 3: The gate
 
 **Files:**
-- Modify: `packages/gate/src/{chain,gate}.ts`
+- Modify: `packages/gate/src/{chain,gate,types,admin}.ts`
 - Delete: `packages/gate/test/refund-account.test.ts`
-- Test: `packages/gate/test/waiting-payouts.test.ts` (new), `packages/gate/test/{chain.test,harness}.ts`
+- Test: `packages/gate/test/waiting-payouts.test.ts` (new), `packages/gate/test/{admin.test,chain.test,harness}.ts`
 
 **Interfaces:**
 - Consumes: `hasEnded` (Task 1), `closeAmountsOf` (Task 2).
-- Produces: the gate's `200` to a close may carry `waiting: { refund, receiver, until }`. `accountGone`, on the gate's
+- Produces: the gate's `200` to a close may carry `waiting: { refund, receiver, until }`, and so may the admin port's.
+  `ResourceCloseOutcome`, what `Gate.closeByResource` resolves to, has it too, with `bigint` amounts. `accountGone`, on the gate's
   chain reads, and the `409 refund_account_closed` are gone.
 
 - [ ] **Step 1: Write the failing tests**
@@ -3413,6 +3476,19 @@ describe("a close that leaves a share waiting in the vault (spec §4.3, §7.3)",
       paid: "8000",
       refunded: "22000",
       waiting: { refund: "0", receiver: "8000", until: WAITS_UNTIL },
+      transaction: "sig",
+    });
+  });
+
+  it("tells the resource what waits when it ends the session itself (spec §7.7)", async () => {
+    const { session } = await open();
+    h.closedEvent = { ...h.closedEvent, refunded: 0n, refundWaiting: 22_000n, waitsUntil: BigInt(WAITS_UNTIL) };
+
+    expect(await h.gate.closeByResource(session)).toEqual({
+      status: "closed",
+      paid: 8_000n,
+      refunded: 0n,
+      waiting: { refund: 22_000n, receiver: 0n, until: WAITS_UNTIL },
       transaction: "sig",
     });
   });
@@ -3588,6 +3664,34 @@ In `packages/gate/test/chain.test.ts`:
      ["ends", "end" as const, /notifications ended/],
 ```
 
+In `packages/gate/test/admin.test.ts`:
+
+```diff
+--- a/packages/gate/test/admin.test.ts
++++ b/packages/gate/test/admin.test.ts
+@@ -56,6 +56,20 @@ describe("the admin port (spec §7.7)", () => {
+     expect(asked).toEqual([session]);
+   });
+ 
++  it("says what the close left waiting", async () => {
++    await start();
++    const session = await anySession();
++    outcome = { status: "closed", paid: 8_000n, refunded: 0n, waiting: { refund: 22_000n, receiver: 0n, until: 1_802_592_008 }, transaction: "sig" };
++
++    expect((await post(closePath(session), KEY)).body).toEqual({
++      session,
++      paid: "8000",
++      refunded: "0",
++      waiting: { refund: "22000", receiver: "0", until: 1_802_592_008 },
++      transaction: "sig",
++    });
++  });
++
+   it("answers 200 with the session alone when another party's close ended it", async () => {
+     await start();
+     const session = await anySession();
+```
+
 Delete the tests of the `409`:
 
 ```bash
@@ -3598,8 +3702,8 @@ git rm packages/gate/test/refund-account.test.ts
 
 Run: `pnpm --filter @lxfoundry/stint-gate test`
 
-Expected: FAIL, 4 of the 228 tests: an ended session is still read as running, twice, and the answer has no `waiting`,
-twice.
+Expected: FAIL, 6 of the 230 tests: an ended session is still read as running, twice, and no answer has `waiting`, the
+admin port's included.
 
 - [ ] **Step 3: Implement**
 
@@ -3697,7 +3801,30 @@ In `packages/gate/src/gate.ts`:
    decodePaymentSignatureHeader,
    encodePaymentRequiredHeader,
    encodePaymentResponseHeader,
-@@ -170,22 +170,12 @@ const END_RETRY_MAX_MS = 60_000;
+@@ -34,6 +34,7 @@ import {
+   sendJson,
+   sessionMatches,
+   verifySessionToken,
++  type CloseAmounts,
+   type ElapsedRequirements,
+   type FacilitatorExtra,
+   type OfferInput,
+@@ -147,11 +148,13 @@ async function upstream<T>(call: () => Promise<T>): Promise<T> {
+ 
+ /** `closeByResource`'s answer once the session has ended: what the close that ended it answered, if the gate sent or joined it. */
+ function closedOutcome(outcome: CloseOutcome | undefined): ResourceCloseOutcome {
+-  const body = (outcome?.ended ? outcome.body : {}) as { paid?: string; refunded?: string; transaction?: string };
++  const body = (outcome?.ended ? outcome.body : {}) as Partial<CloseAmounts> & { transaction?: string };
++  const { waiting } = body;
+   return {
+     status: "closed",
+     ...(body.paid === undefined ? {} : { paid: BigInt(body.paid) }),
+     ...(body.refunded === undefined ? {} : { refunded: BigInt(body.refunded) }),
++    ...(waiting ? { waiting: { refund: BigInt(waiting.refund), receiver: BigInt(waiting.receiver), until: waiting.until } } : {}),
+     ...(body.transaction === undefined ? {} : { transaction: body.transaction }),
+   };
+ }
+@@ -170,22 +173,12 @@ const END_RETRY_MAX_MS = 60_000;
   * connections are muted by then, and the session clock decides their close code without the event.
   */
  const CLOSE_LOOKUP_MS = 2_000;
@@ -3720,7 +3847,16 @@ In `packages/gate/src/gate.ts`:
  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
  
  /** What `promise` gives, or undefined if it has not settled within `ms`: the caller goes on without it. */
-@@ -981,33 +971,6 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -353,7 +346,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+ 
+   /**
+    * The open settled, but the resource failed (spec §7.1, §7.3): `503 resource_unavailable`, once the outage close has
+-   * confirmed (with what a close answers: `paid`, `refunded`, `transaction`) or failed (`closing: true`: the gate tries
++   * confirmed (with what a close answers: `paid`, `refunded`, `waiting`, `transaction`) or failed (`closing: true`: the gate tries
+    * it again while it runs). The payment settled, so the answer carries `PAYMENT-RESPONSE`. The client takes the answer as final.
+    */
+   async function resourceUnavailable(response: ServerResponse, tracked: Tracked<U>, headers: Record<string, string>): Promise<void> {
+@@ -981,33 +974,6 @@ export function createGate<U>(config: GateConfig<U>): Gate {
    const closeKind = (tracked: Tracked<U>, plan: ClosePlan): CloseKind =>
      tracked.outage && plan.kind === CloseKind.Standard ? CloseKind.WaiveMinimum : plan.kind;
  
@@ -3754,7 +3890,7 @@ In `packages/gate/src/gate.ts`:
    async function performClose(tracked: Tracked<U>, plan: ClosePlan): Promise<CloseOutcome> {
      const session = tracked.info.session;
      // Read before any await: an outage reported while the close waits does not change the kind it was started with.
-@@ -1034,10 +997,6 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -1034,10 +1000,6 @@ export function createGate<U>(config: GateConfig<U>): Gate {
        if (settled.errorReason === "settlement_pending") return { status: 202, body: { transaction: settled.transaction }, ended: false };
        // The session continues, and nothing sends this close again, except in an outage, whose close
        // is retried (spec §7.3).
@@ -3765,7 +3901,7 @@ In `packages/gate/src/gate.ts`:
        const body = { error: settled.errorReason ?? "settlement_failed", message: settled.errorMessage };
        return { status: 502, body, ended: false };
      }
-@@ -1053,12 +1012,8 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -1053,12 +1015,8 @@ export function createGate<U>(config: GateConfig<U>): Gate {
      }
      // A confirmed close is a success. Without the event the amounts are unknown, so only the transaction is returned.
      if (!event) return { status: 200, body: { transaction: settled.transaction }, ended: true };
@@ -3780,6 +3916,55 @@ In `packages/gate/src/gate.ts`:
    }
  
    /**
+```
+
+In `packages/gate/src/types.ts`:
+
+```diff
+--- a/packages/gate/src/types.ts
++++ b/packages/gate/src/types.ts
+@@ -36,15 +36,21 @@ export type OutageOutcome = "closed" | "closing" | "ignored" | "unknown";
+ /**
+  * What `Gate.closeByResource` did (spec §7.3, §7.7):
+  * - `closed`: the session has ended. When the gate's close, or a close already in flight that it joined, ended it: that
+- *   close's `transaction`, with its `paid` and `refunded` when its `Closed` event could be read. Neither when another
+- *   party's close ended it;
++ *   close's `transaction`, with its `paid` and `refunded` when its `Closed` event could be read, and `waiting` when a
++ *   share could not be paid (spec §4.3; `until` in Unix seconds). None of them when another party's close ended it;
+  * - `closing`: the session is in outage, its connections are dropped, and its close did not confirm: the gate tries it
+  *   again until the session ends;
+  * - `unknown`: as for `reportOutage`: this gate does not track the session, the session has ended, the gate has stopped,
+  *   or the session's `provision()` is still running.
+  */
+ export type ResourceCloseOutcome =
+-  | { readonly status: "closed"; readonly paid?: bigint; readonly refunded?: bigint; readonly transaction?: string }
++  | {
++      readonly status: "closed";
++      readonly paid?: bigint;
++      readonly refunded?: bigint;
++      readonly waiting?: { readonly refund: bigint; readonly receiver: bigint; readonly until: number };
++      readonly transaction?: string;
++    }
+   | { readonly status: "closing" }
+   | { readonly status: "unknown" };
+ 
+```
+
+In `packages/gate/src/admin.ts`:
+
+```diff
+--- a/packages/gate/src/admin.ts
++++ b/packages/gate/src/admin.ts
+@@ -60,6 +60,9 @@ function closeAnswer(session: string, outcome: ResourceCloseOutcome): { status:
+           session,
+           ...(outcome.paid === undefined ? {} : { paid: outcome.paid.toString() }),
+           ...(outcome.refunded === undefined ? {} : { refunded: outcome.refunded.toString() }),
++          ...(outcome.waiting === undefined
++            ? {}
++            : { waiting: { refund: outcome.waiting.refund.toString(), receiver: outcome.waiting.receiver.toString(), until: outcome.waiting.until } }),
+           ...(outcome.transaction === undefined ? {} : { transaction: outcome.transaction }),
+         },
+       };
 ```
 
 - [ ] **Step 4: Remove the read from the other packages' test doubles**
@@ -3836,7 +4021,7 @@ In `packages/client/test/gate.ts`:
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run: `pnpm --filter @lxfoundry/stint-gate test`. Expected: PASS, 228 tests.
+Run: `pnpm --filter @lxfoundry/stint-gate test`. Expected: PASS, 230 tests.
 
 - [ ] **Step 6: Commit (commit level)**
 
@@ -3962,6 +4147,21 @@ In `packages/client/test/client.test.ts`:
    it("treats a confirmed close as closed when the gate could not read its amounts", async () => {
      const client = createStintClient({ signer: buyer, policy });
      const session = await client.open(gate.url, { seconds: 30 });
+@@ -232,6 +246,14 @@ describe("session client (spec §9.3, §9.4)", () => {
+       expect(client.remainingBudget()).toBe(32_000n); // 40,000 less the 8,000 the close paid
+     });
+ 
++    it("says that the refund waits when the close that followed the failed open could not pay it", async () => {
++      gate.provisionFails = true;
++      gate.waits = { receiver: 0n, refund: 22_000n };
++      const client = createStintClient({ signer: buyer, policy });
++
++      await expect(client.open(gate.url, { seconds: 30 })).rejects.toThrow(/\(paid 8000, refunded 0, and 22000 base units of the refund wait for a claim/);
++    });
++
+     it("keeps the whole deposit locked while the gate is still closing the session", async () => {
+       gate.provisionFails = true;
+       gate.closeSettlement = { success: false, errorReason: "simulation_failed", transaction: "", network: NETWORK };
 ```
 
 In `packages/client/test/fallback.test.ts`:
@@ -4032,6 +4232,34 @@ In `packages/client/test/fallback.test.ts`:
    it("reports a close that the node refuses with an error answer, passes nothing on, and the session runs on", async () => {
      const refuse = { code: -32002, message: "Transaction simulation failed", data: { accounts: null, logs: [], unitsConsumed: 0, returnData: null } };
      const node: FakeNode = { session: gate.stored, lamports: 1_000_000n, refuse, sent: [] };
+@@ -543,7 +570,26 @@ describe("the client's own close on the chain (spec §9.3, step 3)", () => {
+     const { session } = await bothClosesPending(node);
+     node.landed = fakeSignature(3); // the gate's end close, say: neither pending close landed
+ 
+-    await expect(session.close()).rejects.toMatchObject({ status: 404, message: "The session is already closed" });
++    await expect(session.close()).rejects.toMatchObject({
++      status: 404,
++      message: "The session is already closed: paid 8000, refunded 22000",
++      body: { paid: "8000", refunded: "22000", transaction: node.landed },
++    });
++  });
++
++  it("says that the refund waits, and until when, when another party's close could not pay it", async () => {
++    const node: FakeNode = { lamports: 1_000_000n, sent: [] };
++    const session = await strandedSession(node); // the client sends no close: the chain holds no session
++    node.closed = { ...closedBy(session), refunded: 0n, refundWaiting: 22_000n, waitsUntil: 1_802_592_008n };
++    node.landed = fakeSignature(3); // the gate's idle close, say
++
++    await expect(session.close()).rejects.toMatchObject({
++      status: 404,
++      message:
++        "The session is already closed: paid 8000, refunded 0, and 22000 base units of the refund wait for a claim, because a token account is closed or frozen; from 2027-02-14T08:00:08.000Z on they may go to the seller",
++      body: { waiting: { refund: "22000", receiver: "0", until: 1_802_592_008 } },
++    });
++    expect(node.sent).toEqual([]);
+   });
+ 
+   it("returns the latest pending close, without amounts, when the list of the address's transactions cannot be read", async () => {
 ```
 
 In `packages/client/test/owner-close.test.ts`:
@@ -4152,7 +4380,7 @@ pnpm --filter @lxfoundry/stint-client test
 pnpm --filter @lxfoundry/stint-example-seller test
 ```
 
-Expected: FAIL, 6 of 188 tests in the client and 2 of 63 in the seller.
+Expected: FAIL, 9 of 190 tests in the client and 2 of 63 in the seller.
 
 - [ ] **Step 3: The client**
 
@@ -4178,15 +4406,16 @@ In `packages/client/src/client.ts`:
    createSessionToken,
    decodePaymentRequiredHeader,
    encodePaymentSignatureHeader,
-@@ -37,6 +38,7 @@ import {
+@@ -37,6 +38,8 @@ import {
    type SessionStatus,
    type SponsoredCloseResponse,
    type TokenPurpose,
++  type CloseAmounts,
 +  type WaitingPayouts,
  } from "@lxfoundry/stint-x402";
  import { WebSocket } from "ws";
  import { allowanceShortfall, readAllowance, type AllowanceReport } from "./allowance.js";
-@@ -59,10 +61,22 @@ export class StintError extends Error {
+@@ -59,10 +62,22 @@ export class StintError extends Error {
   */
  export type CloseVia = "gate" | "sponsored" | "unilateral";
  
@@ -4210,7 +4439,7 @@ In `packages/client/src/client.ts`:
    readonly transaction: string;
    readonly via: CloseVia;
  }
-@@ -188,14 +202,16 @@ const SIGNATURE_FEE_LAMPORTS = 5_000n;
+@@ -188,14 +203,16 @@ const SIGNATURE_FEE_LAMPORTS = 5_000n;
  const EVENT_READ_RETRY = { attempts: 5, delayMs: 200 };
  
  /**
@@ -4231,7 +4460,7 @@ In `packages/client/src/client.ts`:
  }
  
  /**
-@@ -224,8 +240,17 @@ const signatureOf = (wire: string): string => getSignatureFromTransaction(getTra
+@@ -224,8 +241,26 @@ const signatureOf = (wire: string): string => getSignatureFromTransaction(getTra
   */
  const refusedByNode = (error: unknown): boolean => isSolanaError(error) && error.context.__code < 0;
  
@@ -4248,10 +4477,19 @@ In `packages/client/src/client.ts`:
 +}
 +
 +const amountsOf = (event: ClosedEvent) => amountsFrom(closeAmountsOf(event));
++
++/** A refund that waits, as an error says it, after the amounts. */
++const refundWaits = (refund: string) => `, and ${refund} base units of the refund wait for a claim, because a token account is closed or frozen`;
++
++/** The amounts of a close that another party sent, as the error of a later close says them. */
++function describeAmounts({ paid, refunded, waiting }: CloseAmounts): string {
++  const until = waiting && `; from ${new Date(waiting.until * 1000).toISOString()} on they may go to the seller`;
++  return `paid ${paid}, refunded ${refunded}${waiting && waiting.refund !== "0" ? `${refundWaits(waiting.refund)}${until}` : ""}`;
++}
  
  /** The longest delay Node's timers keep: `AbortSignal.timeout` takes up to 2^32 - 1, but fires at once past this. */
  const MAX_TIME_LIMIT_MS = 2_147_483_647;
-@@ -257,13 +282,8 @@ const neverSent = (error: unknown): boolean =>
+@@ -257,13 +292,8 @@ const neverSent = (error: unknown): boolean =>
  
  /** The receipt of a close whose answer reports it: the gate's `200`, or the facilitator's successful sponsored close. */
  function receiptFrom(body: unknown, via: CloseVia): CloseReceipt {
@@ -4267,7 +4505,37 @@ In `packages/client/src/client.ts`:
  }
  
  /**
-@@ -439,9 +459,9 @@ export function createStintClient(options: ClientOptions): StintClient {
+@@ -405,20 +435,21 @@ export function createStintClient(options: ClientOptions): StintClient {
+      * The session is closed. A close passed on by an earlier step is the receipt: with the client's `rpc`, the one the
+      * chain shows landed (`findClose`), with its amounts; without it, while the chain shows no close yet, or when the
+      * lookup cannot be read within `requestTimeoutMs`, the latest, without amounts. With none passed on, or when the close
+-     * that landed is none of them, another party closed the session: that is reported, and the session counts as closed.
++     * that landed is none of them, another party closed the session: that is reported, with the amounts the chain shows and
++     * what waits, and the session counts as closed.
+      */
+     async function alreadyClosed(pending: readonly CloseReceipt[]): Promise<CloseReceipt> {
+       let mine = pending.at(-1);
+-      if (options.rpc && mine) {
+-        const landed = await within(findClose(options.rpc, address(opened.session)), requestTimeoutMs).catch(() => undefined);
+-        if (landed) {
+-          const match = pending.find((close) => close.transaction === landed.signature);
+-          mine = match && { ...match, ...amountsOf(landed.event) };
+-        }
++      const landed = options.rpc && (await within(findClose(options.rpc, address(opened.session)), requestTimeoutMs).catch(() => undefined));
++      if (landed && mine) {
++        const match = pending.find((close) => close.transaction === landed.signature);
++        mine = match && { ...match, ...amountsOf(landed.event) };
+       }
+       if (mine) return mine;
+       closed = true;
+-      throw new StintError("The session is already closed", 404);
++      if (!landed) throw new StintError("The session is already closed", 404);
++      const amounts = closeAmountsOf(landed.event);
++      throw new StintError(`The session is already closed: ${describeAmounts(amounts)}`, 404, { ...amounts, transaction: landed.signature });
+     }
+ 
+     /**
+@@ -439,9 +470,9 @@ export function createStintClient(options: ClientOptions): StintClient {
      /**
       * Step 1: the gate's close. `200` is the receipt, and a `202` is waited for. Any other answer moves the chain on, as
       * does a gate that cannot be reached or does not answer within `closeRequestTimeoutMs`: a `404` (it does not track the
@@ -4280,7 +4548,7 @@ In `packages/client/src/client.ts`:
       */
      async function closeThroughGate(): Promise<CloseStep> {
        const authorization = `Bearer ${await token("close")}`;
-@@ -551,7 +571,7 @@ export function createStintClient(options: ClientOptions): StintClient {
+@@ -551,7 +582,7 @@ export function createStintClient(options: ClientOptions): StintClient {
  
      /**
       * Step 3: a close of the client's own, sent with its `rpc`, its fee paid by the signer (spec §9.1, §9.3). The session
@@ -4289,6 +4557,27 @@ In `packages/client/src/client.ts`:
       * signer must hold the fee on top of a rent-exempt balance. The close is a `Standard` close by the authority, built
       * from the stored fields, and nothing else. Each read is given up after `requestTimeoutMs`, which moves the chain on
       * before anything is sent; the send and the wait for its confirmation, after `closeRequestTimeoutMs` together.
+@@ -779,7 +810,7 @@ export function createStintClient(options: ClientOptions): StintClient {
+       // closing it (spec §7.1, §7.3). That is final: the client does not poll. Once the close is confirmed with its
+       // amounts, only what it paid stays locked in the period budget. While the gate is still closing the session, or
+       // when it could not read the close's amounts, the deposit does.
+-      const failed = (answer.body ?? {}) as { error?: unknown; session?: unknown; paid?: unknown; refunded?: unknown; transaction?: unknown; closing?: unknown };
++      const failed = (answer.body ?? {}) as { error?: unknown; session?: unknown; paid?: unknown; refunded?: unknown; transaction?: unknown; closing?: unknown; waiting?: { refund?: unknown } };
+       if (answer.status === 503 && failed.error === "resource_unavailable" && failed.session === built.session) {
+         // What the gate reports is capped at the deposit this open paid: a gate cannot free more of the budget than that.
+         const reported = typeof failed.paid === "string" && /^\d+$/.test(failed.paid) ? BigInt(failed.paid) : undefined;
+@@ -788,9 +819,10 @@ export function createStintClient(options: ClientOptions): StintClient {
+           release();
+           reserve(paid);
+         }
++        const waits = failed.waiting?.refund;
+         const outcome =
+           paid !== undefined
+-            ? `closed without the minimum charge (paid ${paid}, refunded ${String(failed.refunded)})`
++            ? `closed without the minimum charge (paid ${paid}, refunded ${String(failed.refunded)}${typeof waits === "string" && waits !== "0" ? refundWaits(waits) : ""})`
+             : failed.closing === true
+               ? "the gate is closing it without the minimum charge"
+               : `closed without the minimum charge in transaction ${String(failed.transaction)}`;
 ```
 
 In `packages/client/src/owner-close.ts`:
@@ -4534,7 +4823,7 @@ In `examples/seller/README.md`:
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run the commands of Step 2. Expected: PASS, 188 tests in the client and 63 in the seller.
+Run the commands of Step 2. Expected: PASS, 190 tests in the client and 63 in the seller.
 
 - [ ] **Step 6: Commit (commit level)**
 
@@ -5985,7 +6274,7 @@ In `docs/specs/stint-system.md`:
  
  **`close(kind: CloseKind)`**
  
-@@ -481,65 +507,88 @@ instruction that credits it succeed or fail together.
+@@ -481,65 +507,90 @@ instruction that credits it succeed or fail together.
    ends a session through the gate (section 7.7). Only the receiver authorizer, which acts for the
    receiver, may give up the minimum, before or after `paid_until`; any other closer fails with
    `Unauthorized`.
@@ -6054,7 +6343,9 @@ In `docs/specs/stint-system.md`:
 +| The buyer's, when the session ended before `paid_until` | Paid to `refund_to` | From `ended_at + closed_claim_seconds`, paid to `receiver_token` if that is usable; waits otherwise | From `ended_at + frozen_claim_seconds`, the same |
 +| The buyer's, when it ended at or after `paid_until` | Paid to `refund_to` | Paid to `receiver_token` at once if that is usable; waits otherwise | As for closed |
 +
-+- If the vault is frozen, both shares wait.
++- If the vault is frozen, both shares wait. **The deadlines run all the same:** once the vault is thawed, a
++  share past its deadline can go to the other party. A usable account has no deadline, so an owner whose
++  account is closed should create it again before the deadline, which needs neither a claim nor a thaw.
 +- A transfer of zero is skipped, so a party that is owed nothing needs no account.
 +- **Each party is paid on its own:** one whose account is usable is paid at once, whatever the state of
 +  the other's.
@@ -6073,9 +6364,9 @@ In `docs/specs/stint-system.md`:
 +**The state that counts is the one when the claim runs.** An account can change state while its
 +owner's share waits:
 +- **From frozen to closed.** The owner of a frozen account can close it when it is empty, and create it
-+  again: the new one is not frozen (S12). While it is closed, the shorter deadline applies. Nobody else
-+  can do this, since closing takes the owner's signature, so the other party cannot bring its own
-+  deadline forward.
++  again: the new one is not frozen (S12). While it is closed, the shorter deadline applies. Closing
++  takes the signature of the account's close authority, or of its owner if it has none, so the other
++  party cannot bring its own deadline forward, unless the owner had made it the close authority.
 +- **From closed to frozen.** Only the mint's freeze authority can freeze, so a party cannot trade the
 +  shorter deadline for the longer one to keep the rent locked.
 +
@@ -6115,7 +6406,7 @@ In `docs/specs/stint-system.md`:
  
  ### 4.6 Trust properties and limits
  
-@@ -558,13 +607,21 @@ refunded.
+@@ -558,13 +609,23 @@ refunded.
      agent's session.
    - The program does not check `refund_owner` against the funding source. A session opened directly on-chain can
      therefore name any wallet, which may then close it early. Only the opener is affected, since it chose that wallet.
@@ -6131,20 +6422,22 @@ In `docs/specs/stint-system.md`:
 +  - if it freezes `receiver_token` or `refund_to`, the share owed to that account waits for the thaw,
 +    and after a year the other party can claim it. Neither party can cause a freeze, so neither gains a
 +    lever;
-+  - if it freezes the vault itself, both shares and the rent wait for the thaw, with no deadline: SPL
-+    Token refuses to move or burn the tokens of a frozen account, and to close an account that holds
++  - if it freezes the vault itself, both shares and the rent wait for the thaw, however long it takes,
++    while the deadlines run (section 4.3): SPL Token refuses to move or burn the tokens of a frozen account, and to close an account that holds
 +    some. The same goes for a session whose two payout accounts stay frozen.
 +- **A seller gains a refund that its buyer abandons.** A seller that sees that the buyer's refund
 +  account is closed can end the session at once, and claim the refund 30 days later if the buyer has
-+  not. The buyer can prevent it for as long as it lasts: anyone can recreate the account and claim. This
-+  is why every answer to a close says what waits, and until when (section 5.5).
++  not. Until then the buyer can prevent it: anyone can recreate the account, at any time and even while
++  the vault is frozen, and a usable account has no deadline. Afterwards it is soon too late, since the
++  facilitator claims once a day (section 6.4). This is why the gate, the facilitator and the client
++  say, after a close, what waits and until when (section 5.5).
 +- **A party can lock the facilitator's rent for 30 days,** by closing its own token account before its
 +  sessions end. After that, the other party has a reason to claim, and the facilitator has one whatever
 +  the amount (section 6.4).
  - **Upgrades:** the program is upgradeable on devnet, built verifiably. Before any mainnet
    deployment, its upgrade authority MUST move to a multisig or be revoked.
  
-@@ -605,7 +662,7 @@ Standard x402 v2 fields, with the scheme's terms in `extra`.
+@@ -605,7 +666,7 @@ Standard x402 v2 fields, with the scheme's terms in `extra`.
  | Field | Meaning |
  |---|---|
  | `amount` | **The exact deposit** for this entry: `rate × extra.seconds`, in base units |
@@ -6153,7 +6446,7 @@ In `docs/specs/stint-system.md`:
  | `extra.paymentFlow` | `"escrow"`: the deposit is committed before the resource runs, and a second settlement records the final charge. In `elapsed`, that second settlement happens at close, on a later request (section 5.5) |
  | `extra.action` | `"open"`, or `"topUp"` with `extra.session` set to the session address. `"close"` appears only in the requirements the gate sends with a close (section 5.5), never in an offer |
  | `extra.rate`, `seconds`, `minSeconds`, `maxSeconds` | The session's terms |
-@@ -674,30 +731,26 @@ left unsigned by the client: the facilitator pays the fees, and the client holds
+@@ -674,30 +735,26 @@ left unsigned by the client: the facilitator pays the fees, and the client holds
  |---|---|
  | `open` | [compute budget, optional] → create the vault, idempotent (S7), its rent deposit funded by `rentPayer` (S11) → **exactly one** funding instruction: a `TransferChecked` from the authority's associated token account (or one allowance pull, section 10) into the vault for exactly `amount` → `stint.open` |
  | `topUp` | [compute budget, optional] → exactly one funding instruction into the vault for exactly `amount` → `stint.top_up` |
@@ -6193,7 +6486,7 @@ In `docs/specs/stint-system.md`:
  
  ### 5.4 Verification (facilitator `/verify`)
  
-@@ -722,7 +775,7 @@ been submitted, so its payload is verified as any other.
+@@ -722,7 +779,7 @@ been submitted, so its payload is verified as any other.
  - **Simulation** (including inner instructions):
    - the transaction succeeds;
    - the fee payer is debited only the fee;
@@ -6202,7 +6495,7 @@ In `docs/specs/stint-system.md`:
    - for an open or a top-up, the vault receives exactly `amount` (`invalid_amount` otherwise): the token transfers into
      it, less those out of it, among the instructions the transaction executes and those its programs invoke. A pull from
      an allowance moves its tokens in an inner instruction (section 10.2).
-@@ -734,10 +787,10 @@ been submitted, so its payload is verified as any other.
+@@ -734,10 +791,10 @@ been submitted, so its payload is verified as any other.
  
  | Type | Checks |
  |---|---|
@@ -6217,7 +6510,7 @@ In `docs/specs/stint-system.md`:
  
  Refusals return `isValid: false` with one of these reasons. Where x402 defines a standard reason,
  it is used.
-@@ -747,14 +800,14 @@ it is used.
+@@ -747,14 +804,14 @@ it is used.
  | `invalid_x402_version` | `x402Version` is not 2 |
  | `invalid_payload` | The payload or its transaction cannot be decoded, or the transaction's signers or its closer are not the expected ones |
  | `invalid_payment_requirements` | `accepted` differs from the issued entry, or the scheme, network or asset differ |
@@ -6234,7 +6527,7 @@ In `docs/specs/stint-system.md`:
  | `already_processed` | The chain has already processed this message, and the facilitator holds no record of it (section 5.5). **Not final:** the payment may have landed |
  
  ### 5.5 Settlement (facilitator `/settle`)
-@@ -763,7 +816,7 @@ it is used.
+@@ -763,7 +820,7 @@ it is used.
     or record exists for that hash. If one exists, the payload is a retry and is answered as
     described under Idempotency, below.
  2. Re-verify.
@@ -6243,7 +6536,7 @@ In `docs/specs/stint-system.md`:
  4. Kora signs as fee payer.
  5. Complete the record (see Idempotency), then submit the transaction and wait for `confirmed`.
  
-@@ -778,9 +831,9 @@ taken the transaction: the facilitator waits for its outcome as for one it submi
+@@ -778,9 +835,9 @@ taken the transaction: the facilitator waits for its outcome as for one it submi
  The response follows x402 v2:
  - `success`, `transaction`, `network`;
  - **`payer` = the session authority** (not the fee payer);
@@ -6256,7 +6549,7 @@ In `docs/specs/stint-system.md`:
  - `settlement_pending` is a non-final `errorReason`, accompanied by a non-empty `transaction`. The one exception needs
    a store shared by instances: an instance that finds the message claimed by another, which has not recorded its
    transaction yet, has no transaction to give, and answers with an empty one.
-@@ -793,8 +846,15 @@ Servers MUST derive the payer from the signed transaction, not from the response
+@@ -793,8 +850,16 @@ Servers MUST derive the payer from the signed transaction, not from the response
  - `paymentRequirements`: the gate's offer for the session's terms, with `amount: "0"` (a close
    deposits nothing), `extra.action: "close"` and `extra.session` set.
  
@@ -6269,12 +6562,13 @@ In `docs/specs/stint-system.md`:
 +- `waiting` is there only when a share waits (section 4.3): `{refund, receiver, until}`, with the
 +  buyer's waiting share and the receiver's, in base units, as decimal strings, and `until`, the event's
 +  `waits_until` in Unix seconds. Until then a waiting share is only ever paid to its owner; a share
-+  that waits for a frozen account keeps that protection longer.
++  that waits for a frozen account keeps that protection longer. The remainder of a session that ended
++  at or after `paid_until` has no such protection (section 4.3).
 +
  If the event cannot be read after the retries, the close is still a success: the gate ends the
  session and answers with the transaction alone, and the client reports a close without amounts.
  
-@@ -871,8 +931,8 @@ One endpoint for buyers, without an API key:
+@@ -871,8 +936,8 @@ One endpoint for buyers, without an API key:
  
  | Endpoint | Behaviour |
  |---|---|
@@ -6285,7 +6579,7 @@ In `docs/specs/stint-system.md`:
  
  Both are rate-limited per session and per client address. `GET` serves a blockhash cached for a few
  seconds, so unauthenticated requests do not each reach the node.
-@@ -903,30 +963,53 @@ Kora runs beside the facilitator and is reachable only by it, with an API key.
+@@ -903,30 +968,54 @@ Kora runs beside the facilitator and is reachable only by it, with an API key.
  | Cost | Who pays | Amount | Recovered |
  |---|---|---|---|
  | Transaction fees | The fee payer (Kora) | 5,000 lamports per signature. A typical session costs about 3 transactions | No (sponsored) |
@@ -6344,8 +6638,9 @@ In `docs/specs/stint-system.md`:
 +| The vault is frozen, or both payout accounts are | Nobody, until a thaw | Waits |
 +
 +The rule needs no price and no minimum amount. A claim that would pay one party and leave the accounts
-+open is not sent, so a token sent to a waiting session cannot make the facilitator pay a fee for
-+nothing. The program still decides who is paid, so a share waits until its deadline here too. And the
++open is not sent. A token that reaches the vault between the read and the claim can still cost the
++facilitator one fee, as it costs its sender one: the session then stays, and the next pass looks at it
++again. The program still decides who is paid, so a share waits until its deadline here too. And the
 +sweeper recreates no account (section 5.3). This pass serves the facilitator, not the parties: they may
 +be paid by it, but nothing promises when, and a party that wants its money claims it.
 +
@@ -6353,7 +6648,7 @@ In `docs/specs/stint-system.md`:
  
  It lists sessions through an endpoint that may differ from the facilitator's main one (`scanRpcUrl`), because
  a provider's free tier can refuse the listing of a program's accounts.
-@@ -940,7 +1023,7 @@ A Docker Compose stack: the facilitator, Kora and a configuration template.
+@@ -940,7 +1029,7 @@ A Docker Compose stack: the facilitator, Kora and a configuration template.
  | `RPC_URL`, `NETWORK`, `PROGRAM_ID` | Where and what to settle. `RPC_URL` reaches a node, or a proxy that does not send a `sendTransaction` on to another backend: a node's refusal before forwarding, returned after another backend has forwarded the same transaction, would release the claim and answer as refused a payment that can still land (section 5.5) |
  | Key paths | Fee-payer and rent-payer keys |
  | API keys | One per resource server; REQUIRED on `/verify` and `/settle` by default |
@@ -6362,7 +6657,7 @@ In `docs/specs/stint-system.md`:
  | Rate limits | Per API key and per authority; for `/close`, per session and per client address |
  | Seller allowlist | Optional, for hosted operators |
  | Sponsorship policy | Who pays fees (sponsored by default) |
-@@ -956,10 +1039,10 @@ sessions it opens with itself. The API key and the limits per key bound that.
+@@ -956,10 +1045,10 @@ sessions it opens with itself. The API key and the limits per key bound that.
  
  | Endpoint | Purpose | Responses |
  |---|---|---|
@@ -6376,7 +6671,7 @@ In `docs/specs/stint-system.md`:
  | `GET /sessions/:id/ws` | WebSocket upgrade, with a `connect` token | Upgrade; `401`; `402` (the session has ended or is within the margin of its end: offers for a new session); `403`; `404`; `502` (the chain cannot be read for a session the gate does not track); `503` (the gate is stopping, or the resource has failed or has ended the session) |
  | `GET /.well-known/jwks.json` | The gate's assertion keys (section 7.7) | `200` |
  
-@@ -1033,6 +1116,9 @@ A short-lived JWS signed by the session's `authority` with its Ed25519 key.
+@@ -1033,6 +1122,9 @@ A short-lived JWS signed by the session's `authority` with its Ed25519 key.
  session account at `confirmed` commitment. It stays subscribed until the session ends, whether or
  not a connection is live.
  
@@ -6386,7 +6681,7 @@ In `docs/specs/stint-system.md`:
  | Trigger | Gate action | `close` kind |
  |---|---|---|
  | Open settled | Read the session at `confirmed`. If its account is gone, or holds a session this gate has ended (a repeated payment answered after the session closed, read from a node that still shows the account), answer `404` and do nothing more. Otherwise `provision()`; subscribe; start the idle timer and the end timer | — |
-@@ -1043,14 +1129,13 @@ not a connection is live.
+@@ -1043,14 +1135,13 @@ not a connection is live.
  | Connection accepted | `attach()`; stop the idle timer | — |
  | Last connection drops | Start the idle timer (`idleCloseSeconds`), unless forwarding is stopped (see "End timer fires") | — |
  | Idle timer fires (never connected, or not reconnected) | Close | `Standard` |
@@ -6403,7 +6698,7 @@ In `docs/specs/stint-system.md`:
  | The session ends, whatever the cause | `teardown(reason)`, once; unsubscribe | — |
  
  - **Clocks.** The gate has two injectable clocks.
-@@ -1169,7 +1254,7 @@ replacing the hooks:
+@@ -1169,7 +1260,7 @@ replacing the hooks:
      keys, so that a key can be replaced without a moment when neither works. It compares them in
      constant time, and never logs them; it logs each refused request, without the key. A key is
      at least 32 characters long.
@@ -6412,7 +6707,7 @@ In `docs/specs/stint-system.md`:
      (`{session, transaction}` when its `Closed` event cannot be read, `{session}` when another
      party's close ended the session); `202 {session, closing: true}` while the close has not
      confirmed and the gate keeps trying; `404 unknown_session` for a session the gate does not
-@@ -1318,7 +1403,7 @@ then moves on. A gate close that lands later is harmless: the next step first ch
+@@ -1318,7 +1409,7 @@ then moves on. A gate close that lands later is harmless: the next step first ch
  session is still open, and two closes of one session cannot both land.
  
  The client moves to the next step on any answer to the gate's close but `200` and `202`, and
@@ -6421,9 +6716,13 @@ In `docs/specs/stint-system.md`:
  the later steps, which judge the close for themselves. It also moves on when the facilitator
  cannot be reached, answers `GET closeUrl` with anything but the session's fields or `404
  unknown_session`, or does not close the session. A request with no answer is given up: a read
-@@ -1333,7 +1418,9 @@ facilitator refuses with `unknown_session` (another close, such as the gate's pe
+@@ -1331,9 +1422,12 @@ read in time) passes its signature on. The check finds the session closed when t
+ or `GET closeUrl` answers `404 unknown_session`, and so does a sponsored close that the
+ facilitator refuses with `unknown_session` (another close, such as the gate's pending one, landed
  between the `GET` and the `POST`): the latest close passed on is then the receipt, and with none
- the client reports the session closed by another party. When no step closes the session, the
+-the client reports the session closed by another party. When no step closes the session, the
++the client reports the session closed by another party, with that close's amounts and what waits if it
++has an `rpc` to read them. When no step closes the session, the
  client names the closes that may still land. Overlapping closes of one session share one chain.
 -The receipt says which step closed the session.
 +The receipt says which step closed the session, and, when a share could not be paid, what waits and
@@ -6432,7 +6731,7 @@ In `docs/specs/stint-system.md`:
  
  With an `rpc`, the client checks the gate's or the facilitator's word that the session is
  closed with its own read of the account: if the chain still shows the session, the chain goes
-@@ -1364,6 +1451,10 @@ and `stint.allowance()` reads it with `rpc`.
+@@ -1364,6 +1458,10 @@ and `stint.allowance()` reads it with `rpc`.
  allowance's owner list its agent's sessions and close one (section 10.1); `sendInstructions(rpc, payer, instructions)`
  sends a transaction whose fee `payer` pays.
  
@@ -6443,7 +6742,7 @@ In `docs/specs/stint-system.md`:
  ### 9.5 Tools
  
  Exported with strict schemas, for any tool-calling agent. They share one runtime with the MCP
-@@ -1375,7 +1466,7 @@ server.
+@@ -1375,7 +1473,7 @@ server.
  | `stint_session_status` | `sessionId` | `paidUntil`, `timeLeftSeconds`, `spent` (what closing now would pay the seller, the minimum included), `refundable` (what it would return) |
  | `stint_top_up` | `sessionId`, `seconds` | `paidUntil`, cost |
  | `stint_allowance` | — | what the agent pays with; for an allowance, the cap per period, pulled this period, left, when the period ends, the expiry, the owner's balance |
@@ -6452,7 +6751,7 @@ In `docs/specs/stint-system.md`:
  | `stint_send` | `sessionId`, `message` | ok |
  | `stint_receive` | `sessionId`, `max?`, `timeoutSeconds`, `match?` | messages, or a timeout |
  
-@@ -1415,6 +1506,30 @@ the client's policy in code, so content in the stream cannot raise one.
+@@ -1415,6 +1513,35 @@ the client's policy in code, so content in the stream cannot raise one.
  
  The agent's key path and the API key are configured in `.env`.
  
@@ -6470,20 +6769,25 @@ In `docs/specs/stint-system.md`:
 +  owner, the receiver or the rent payer, or the one `--session` names. Finding them takes a listing of the program's
 +  accounts, which a provider's free tier may refuse; `--session` needs none.
 +- **Each is claimed in a transaction of its own.** One that fails is reported, and the others still go.
-+- **A closed account is recreated first,** in the same transaction, when the wallet is owed a share.
++- **A closed account is recreated first,** in the same transaction, when the wallet is owed a share, or when that lets it
++  be paid a share of the other party's that is past its deadline (section 6.4).
++- **While the vault is frozen,** nothing can be paid, but the wallet's closed account is still recreated if it is owed a
++  share: the deadline then no longer counts (section 4.3).
++- **It never gives the wallet's own share away.** Past the deadline of an account that is not usable, a claim would pay
++  the other party. The command does not send it: it says so, and whether the account can be replaced.
 +- **Who pays:** the keypair pays the fee, 5,000 lamports, and the deposit of an account it recreates, which the account's
 +  owner gets back by closing it (S12). An agent that holds no SOL needs some for this, or somebody who does.
 +- **When nothing can be paid,** it sends nothing, and says for each share whose it is, which account is closed or frozen,
 +  and from when the other party can claim it. `--list` only prints this.
 +- **`--replace-frozen`** closes the wallet's own frozen account, creates it again and claims, in one transaction, as
-+  section 4.3 requires. It needs the wallet's own keypair and an empty account. It is never done without the option,
-+  since it takes the account out of a freeze.
++  section 4.3 requires. It needs the wallet's own keypair and an empty account with no other close authority. It is never done
++  without the option, since it takes the account out of a freeze.
 +- It reads its node and protects its URL as the command of section 10.1 does, and sends to devnet only.
 +
  ## 10. Allowance funding
  
  An optional funding mode. An owner grants the agent's key a recurring delegation on the Solana
-@@ -1447,10 +1562,13 @@ authority alone (`closeSubscriptionAuthority`) would leave the approval in place
+@@ -1447,10 +1574,13 @@ authority alone (`closeSubscriptionAuthority`) would leave the approval in place
    funded it, so `close` cannot select sessions by grant, and it refuses `--nonce`;
  - an address that holds an account that is not a session (an account of another program, or of this one with another
    layout) is refused and counts as a failure; an address with no account, or with an empty account of the System
@@ -6498,7 +6802,7 @@ In `docs/specs/stint-system.md`:
  - a session that is already closed when `close` reads it is reported as already closed, not as a failure; one that is
    gone when the send reports an error is reported as closed, without saying whose close ended it, since this
    command's own transaction may have landed; neither is a failure, and the reminder to revoke is printed when this
-@@ -1538,9 +1656,9 @@ Facilitator checks:
+@@ -1538,9 +1668,9 @@ Facilitator checks:
  | End | A top-up lands just as the gate closes at expiry | The `AtExpiry` close fails; the session continues | The top-up counts |
  | Close | Gate unreachable | Sponsored close through the facilitator | Unused time above the minimum refunded |
  | Close | Gate and facilitator unreachable | Unilateral close if the authority holds SOL; otherwise the session runs to expiry | With SOL: unused time refunded. Without: the deposit is spent in full |
@@ -6507,11 +6811,11 @@ In `docs/specs/stint-system.md`:
 -| Close | The mint's freeze authority freezes a payout account that the close pays, or the vault itself (S10) | Closes, and for a frozen vault claims too, fail until it is thawed (S13) | Held in the vault |
 +| Close | The seller closed its `receiver_token` (S12) | The session ends and the buyer is refunded. The seller's share waits: the seller recreates the account and claims it, within 30 days of the end; after that, the buyer can claim it too (section 4.3) | Refunded at once |
 +| Close | The buyer closed its `refund_to` (S12) | The session ends and the seller is paid. Before `paid_until`, the refund waits: the buyer recreates the account and claims it, within 30 days of the end; after that, the seller can claim it too (section 4.3). From `paid_until` on, any residual goes to the receiver at once | Only the time used is charged, as in any close. The unused time is the buyer's to claim |
-+| Close | The mint's freeze authority freezes a payout account, or the vault itself (S10) | The session ends. A frozen payout account's share waits for the thaw, and the other party is paid; after a year, the other party can claim that share too. With a frozen vault, both shares wait, with no deadline (section 4.6) | The charge stops at the close. The refund is paid at once, or claimed after the thaw |
++| Close | The mint's freeze authority freezes a payout account, or the vault itself (S10) | The session ends. A frozen payout account's share waits for the thaw, and the other party is paid; after a year, the other party can claim that share too. With a frozen vault, both shares wait for the thaw, and the deadlines run meanwhile (section 4.6) | The charge stops at the close. The refund is paid at once, or claimed after the thaw |
  | Crash | The agent stops with a session open | On restart, closed via the store or a chain lookup; otherwise at expiry | Bounded by the deposit |
  
  Funds are only ever in the buyer's account, in a session's vault, or paid out by the program's
-@@ -1552,9 +1670,9 @@ maths.
+@@ -1552,9 +1682,9 @@ maths.
  
  | Layer | Tooling | Coverage |
  |---|---|---|
@@ -6523,7 +6827,7 @@ In `docs/specs/stint-system.md`:
  | Gate | Unit tests, plus a fake upstream and injected clocks (section 7.3) | Tokens, close codes, policies, the lifecycle table of section 7.3, assertions, the JWKS, events, timers, restart recovery. The failures that stay inside the gate: a failed `provision()`, a connection replaced with `4429`, `402` on a connect within the margin or after the end, `404` |
  | Client | Unit tests against a fake gate | Policy refusals, closing paths, reconnects, top-up timing, the optional store and RPC |
  | End to end | The harness of section 12.2: the whole stack on Surfpool for every change, and the same scenarios against devnet on demand | The example agent's task, every scenario of section 12.7, and every failure in section 11 |
-@@ -1613,9 +1731,11 @@ receiver authorizer is one of two keys:
+@@ -1613,9 +1743,11 @@ receiver authorizer is one of two keys:
  For scenario 20 it opens the session in a second mint that it holds, of 6 decimals like USDC, so that only the mint
  differs from the gate's terms (S5).
  
@@ -6538,7 +6842,7 @@ In `docs/specs/stint-system.md`:
  
  **The example agent's task, scripted** (scenario 22): `stint_open_session` → `stint_send`
  (subscribe to a watched account) → the harness sends a payment to that account →
-@@ -1728,9 +1848,9 @@ These let the harness run the services. They are part of each component's interf
+@@ -1728,9 +1860,9 @@ These let the harness run the services. They are part of each component's interf
  - **Configuration is passed in.** No service reads a fixed path or a fixed port. Keys are passed
    as values or as paths.
  - **Every timer a scenario exercises is configurable:** the gate's `idleCloseSeconds`, margin and
@@ -6550,7 +6854,7 @@ In `docs/specs/stint-system.md`:
  - **Clocks are injectable:** the gate's session clock and token clock (section 7.3), the client's
    timers, and the facilitator's clock, which runs the sweeper and the top-up margin of section 5.4.
  - **Health and logs.** Each service answers a health check, and writes structured logs to a
-@@ -1781,10 +1901,10 @@ itself):
+@@ -1781,10 +1913,10 @@ itself):
    alone: an open is signed by its `authority` and `rent_payer` only (section 4.3), so anyone may name the
    seller, for as long as they choose to pay for, and such a session is its opener's to close. A close is a
    `Standard` close (section 4.3) signed by the session's authority,
@@ -6565,7 +6869,7 @@ In `docs/specs/stint-system.md`:
    starts from the keys alone, so it is the same after any run, and after none. The harness holds neither
    the authority nor the receiver authorizer of a session that an outside key opened with one of its keys as
    rent payer: from the session's `paid_until` on, anyone may close it (section 4.3), so the funding key,
-@@ -1822,14 +1942,14 @@ section 12.2.
+@@ -1822,14 +1954,14 @@ section 12.2.
  | 18 | *(on `external`, only with `--facilitator` and `--facilitator-key`; otherwise not applicable)* Fee payer or rent payer in a forbidden position | — | Refused (`payer_misuse`) |
  | 19 | *(on `external`, only with `--facilitator` and `--facilitator-key`; otherwise not applicable)* `/verify` of a valid open | — | No change on-chain |
  | 20 | A session opened directly on-chain with the gate's terms but another mint (S5) | — | `403` on connect; not adopted |
@@ -6680,16 +6984,24 @@ The new program does not read version 1 accounts. A session left open would keep
 program is downgraded. No devnet run may be in progress, from this checkout or any other.
 
 1. Stop every seller deployed on devnet, so that no session opens.
-2. Close the sessions that are open, **from a checkout of `main` as it is before this branch**: `pnpm e2e:devnet clean` for
-   the harness's, and the owner's close or the expiry for any other. This branch's tools look for accounts of 274 bytes:
-   they do not see a version 1 session, and would report that nothing is left.
+2. Close the sessions that are open, **from a checkout of `main` as it is before this branch**. This branch's tools look for
+   accounts of 274 bytes: they do not see a version 1 session, and would report that nothing is left.
+   - The harness's: `pnpm e2e:devnet clean`.
+   - A stopped seller's. Nothing else closes them, since its sweeper stopped with it. Run the seller from that checkout,
+     on the operator's machine, with the deployment's own configuration and seed but `HOST=127.0.0.1`, so that no buyer
+     reaches it. Its start-up closes the sessions that are still paid for, and its sweeper those whose time has run out,
+     within a minute. Stop it once the check below lists nothing. The deployed seller must be stopped all that time: two
+     processes on one seed close each other's sessions.
+   - One that an owner funded through an allowance: `pnpm stint allowance close`, with the owner's key.
 3. Check that the program holds no account, of any size. The command reads the program's address from its source:
 
 ```bash
 curl -s https://api.devnet.solana.com -H "Content-Type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getProgramAccounts\",\"params\":[\"$(grep -oP 'declare_id!\("\K[^"]+' programs/stint/src/lib.rs)\",{\"encoding\":\"base64\",\"dataSlice\":{\"offset\":0,\"length\":0}}]}"
 ```
 
-Expected: `"result":[]`. Do not upgrade while it lists an account.
+Expected: `"result":[]`. Do not upgrade while it lists a session of one of the operator's sellers or buyers. Anybody can
+open a session with the program directly; if one of those keeps the list from emptying, the operator decides, knowing that
+the upgraded program cannot pay its deposit or its rent back.
 
 - [ ] **Step 3: Upgrade the program on devnet (the operator, with the program's upgrade authority)**
 
@@ -6717,8 +7029,10 @@ Run `pnpm e2e:devnet` twice. Expected, both times:
 - no session and no delegation is left: the clean-ups at start and end report no problem;
 - the funding key's USDC is unchanged.
 
-Then deploy the sellers again from the same commit. A client of an earlier version cannot read the new accounts: it must
-be updated too.
+Then deploy the sellers again from the same commit. The clients must be updated too. One of an earlier version decodes a
+new session without an error, but knows nothing of `ended_at`: it takes a session that has ended while a share waits for a
+running one, and never tells its buyer that a refund waits. Its searches, which ask for accounts of 250 bytes, find no
+session at all.
 
 - [ ] **Step 5: Record the upgrade**
 
