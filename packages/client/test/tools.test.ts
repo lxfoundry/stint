@@ -122,6 +122,36 @@ describe("session tools (spec §9.5)", () => {
     expect(await tools.stint_close_session.run({ sessionId: opened.sessionId })).toEqual({ transaction: "sig" });
   });
 
+  it("tells the agent that its refund waits, who can claim it and until when, and that a seller's share needs nothing from it", async () => {
+    const buyer = await generateKeyPairSigner();
+    const testGate = (gate = await startTestGate(buyer.address));
+    const client = createStintClient({
+      signer: buyer,
+      policy: { maxRate: 1_000n, maxPerSession: 100_000n, budget: { amount: 100_000n, periodSeconds: 3_600 } },
+    });
+    const { tools } = createSessionTools(client);
+    const open = () => tools.stint_open_session.run({ url: testGate.url, seconds: 30, reason: "test" });
+
+    gate.waits = { receiver: 0n, refund: 22_000n };
+    expect(await tools.stint_close_session.run({ sessionId: (await open()).sessionId })).toEqual({
+      paid: "8000",
+      refunded: "0",
+      transaction: "sig",
+      waiting: {
+        refund: "22000",
+        receiver: "0",
+        until: "2027-02-14T08:00:08.000Z",
+        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*The owner of that account can claim them[\s\S]*From 2027-02-14T08:00:08\.000Z on, the seller/),
+      },
+    });
+
+    gate.waits = { receiver: 8_000n, refund: 0n };
+    expect(await tools.stint_close_session.run({ sessionId: (await open()).sessionId })).toMatchObject({
+      refunded: "22000",
+      waiting: { note: expect.stringMatching(/needs nothing from you/) },
+    });
+  });
+
   it("reports the status of an open session, and refuses it once the session is closed", async () => {
     const buyer = await generateKeyPairSigner();
     gate = await startTestGate(buyer.address);

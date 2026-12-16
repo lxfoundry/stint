@@ -2,6 +2,7 @@ import {
   createKeyPairSignerFromPrivateKeyBytes,
   generateKeyPairSigner,
   getAddressEncoder,
+  getBase58Decoder,
   getSolanaErrorFromJsonRpcError,
   type Address,
   type Instruction,
@@ -16,7 +17,7 @@ import {
   identifySubscriptionsInstruction,
   parseRevokeSubscriptionAuthorityInstruction,
 } from "@lxfoundry/stint-subscriptions-client";
-import { parseCloseInstruction } from "@lxfoundry/stint-program-client";
+import { CloseKind, EVENT_IX_TAG, STINT_PROGRAM_ADDRESS, getClosedEventEncoder, parseCloseInstruction } from "@lxfoundry/stint-program-client";
 import { USDC_DEVNET } from "@lxfoundry/stint-x402";
 import { DEVNET_GENESIS_HASH, runAllowanceCommand } from "../src/allowance-command.js";
 import { accountsRpc } from "./accounts-rpc.js";
@@ -226,6 +227,43 @@ describe("stint allowance (spec §10.1)", () => {
       }
       expect(h.printed.filter((line) => line.startsWith("closed: session "))).toHaveLength(2);
       expect(h.printed.join("\n")).toMatch(/revoke/);
+    });
+
+    it.each([
+      ["from 2027-02-14T08:00:08.000Z on, before the end of the paid time", 1_800_000_008n, "from 2027-02-14T08:00:08.000Z on"],
+      ["at any time, from that end on", 1_800_000_030n, "at any time"],
+    ])("says that a refund waits, and when the seller may claim it, when the owner's account could not be paid: %s", async (_, at, from) => {
+      const { owner, agent, mine1, h } = await setUp();
+      const event = getClosedEventEncoder().encode({
+        session: mine1,
+        kind: CloseKind.Standard,
+        claimed: 0n,
+        owed: 8_000n,
+        refunded: 0n,
+        redirected: 0n,
+        closedBy: owner.address as Address,
+        paidUntil: 1_800_000_030n,
+        at,
+        receiverWaiting: 0n,
+        refundWaiting: 22_000n,
+        waitsUntil: 1_802_592_008n,
+      });
+      const data = getBase58Decoder().decode(Uint8Array.from([...EVENT_IX_TAG, ...event]));
+      const close = {
+        transaction: { message: { accountKeys: [STINT_PROGRAM_ADDRESS], instructions: [] } },
+        meta: { err: null, innerInstructions: [{ index: 0, instructions: [{ programIdIndex: 0, accounts: [], data }] }] },
+      };
+      const deps = h.deps(owner.json);
+      const rpc = { ...deps.rpc, getTransaction: () => ({ send: async () => close }) } as unknown as Rpc<SolanaRpcApi>;
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", mine1], {
+        ...deps,
+        rpc,
+        send: async () => getBase58Decoder().decode(new Uint8Array(64).fill(7)),
+      });
+      expect(code).toBe(0);
+      expect(h.printed).toContain(
+        `22000 base units could not be refunded, because a token account is closed or frozen: they wait for a claim, and the seller may be able to claim them ${from}`,
+      );
     });
 
     it("closes only the session named by --session", async () => {

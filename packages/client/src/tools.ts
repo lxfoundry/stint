@@ -1,5 +1,5 @@
 import type { WebSocket } from "ws";
-import { StintError, type CloseReceipt, type StintClient, type StintSession } from "./client.js";
+import { StintError, type CloseReceipt, type StintClient, type StintSession, type WaitingShares } from "./client.js";
 
 export class ToolError extends Error {
   override name = "ToolError";
@@ -40,10 +40,19 @@ export interface ReceiveOutput {
 export interface CloseInput {
   readonly sessionId: string;
 }
-/** `paid` and `refunded` are absent when the close is confirmed but its amounts could not be read. */
+/** What a close could not pay, in base units, and what to do about a refund that waits. */
+export interface WaitingOutput {
+  readonly refund: string;
+  readonly receiver: string;
+  /** ISO 8601. */
+  readonly until: string;
+  readonly note: string;
+}
+/** `paid` and `refunded` are absent when the close is confirmed but its amounts could not be read; `waiting`, when nothing waits. */
 export interface CloseOutput {
   readonly paid?: string;
   readonly refunded?: string;
+  readonly waiting?: WaitingOutput;
   readonly transaction: string;
 }
 
@@ -130,6 +139,15 @@ const strict = (properties: Record<string, unknown>, required: string[]) => ({
 });
 const sessionIdSchema = { type: "string", description: "The session's address, from stint_open_session" };
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+
+function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOutput {
+  const date = new Date(until * 1000).toISOString();
+  const note =
+    refund > 0n
+      ? `The session is closed, but ${refund} base units could not be refunded: the account the deposit came from, or the session's vault, is closed or frozen. The owner of that account can claim them once it can receive them, and must create it again if it is closed. From ${date} on, the seller may be able to claim them instead.`
+      : "The session is closed. The seller could not be paid yet, because its account is closed or frozen: this needs nothing from you.";
+  return { refund: refund.toString(), receiver: receiver.toString(), until: date, note };
+}
 
 /** The close codes a gate sends only once the session is over on chain (spec §7.4), and what a tool says about each. */
 const ENDED_BY_GATE: ReadonlyMap<number, string> = new Map([
@@ -402,7 +420,7 @@ export function createSessionTools(client: StintClient): SessionTools {
       stint_close_session: {
         name: "stint_close_session",
         description:
-          "Closes the session as soon as your task is done: the seller is paid for the time used and the rest of the deposit is refunded.",
+          "Closes the session as soon as your task is done: the seller is paid for the time used and the rest of the deposit is refunded. If the answer has `waiting`, tell the user what its note says.",
         inputSchema: strict({ sessionId: sessionIdSchema }, ["sessionId"]),
         async run(input) {
           const state = get(input.sessionId);
@@ -413,6 +431,7 @@ export function createSessionTools(client: StintClient): SessionTools {
           return {
             ...(receipt.paid === undefined ? {} : { paid: receipt.paid.toString() }),
             ...(receipt.refunded === undefined ? {} : { refunded: receipt.refunded.toString() }),
+            ...(receipt.waiting === undefined ? {} : { waiting: describeWaiting(receipt.waiting) }),
             transaction: receipt.transaction,
           };
         },

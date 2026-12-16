@@ -14,7 +14,7 @@ import {
   grantInstructions,
   revokeInstructions,
 } from "@lxfoundry/stint-subscriptions-client";
-import { USDC_DEVNET, redactUrls } from "@lxfoundry/stint-x402";
+import { USDC_DEVNET, fetchClosedEvent, redactUrls, waitingOf } from "@lxfoundry/stint-x402";
 import { readAllowance } from "./allowance.js";
 import { parseKeyFile } from "./keypair.js";
 import { OwnerCloseError, findOwnerSessions, isSessionOver, ownerCloseInstruction } from "./owner-close.js";
@@ -210,6 +210,19 @@ async function closedMeanwhile(rpc: Rpc<SolanaRpcApi>, session: Address): Promis
   }
 }
 
+/** Says what a close left waiting, if anything (spec §4.3). A read that fails says nothing: the close has landed. */
+async function printWaiting(deps: CommandDeps, signature: string): Promise<void> {
+  const event = await fetchClosedEvent(deps.rpc, signature, { attempts: 5, delayMs: 400 }).catch(() => undefined);
+  const waiting = event && waitingOf(event);
+  if (!waiting) return;
+  if (waiting.refund !== "0") {
+    // What a session that ended at or after `paid_until` leaves has no deadline.
+    const from = event.at < event.paidUntil ? `from ${new Date(waiting.until * 1000).toISOString()} on` : "at any time";
+    deps.print(`${waiting.refund} base units could not be refunded, because a token account is closed or frozen: they wait for a claim, and the seller may be able to claim them ${from}`);
+  }
+  if (waiting.receiver !== "0") deps.print(`${waiting.receiver} base units wait for the seller, whose account is closed or frozen`);
+}
+
 /**
  * `stint allowance close`: ends the agent's sessions that the owner funds, before their paid time runs out (spec §4.3,
  * §10.1). Each is a `Standard` close signed by the owner as refund owner, in its own transaction, whose fee the owner
@@ -242,6 +255,7 @@ async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Add
       closed += 1;
       deps.print(`closed: session ${target}`);
       deps.print(`transaction ${signature}`);
+      await printWaiting(deps, signature);
     } catch (error) {
       // Another close came first (the gate's, the sweeper's or the agent's): nothing is left to do.
       if (error instanceof OwnerCloseError && error.reason === "closed") {

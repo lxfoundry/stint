@@ -577,16 +577,20 @@ describe("the client's own close on the chain (spec §9.3, step 3)", () => {
     });
   });
 
-  it("says that the refund waits, and until when, when another party's close could not pay it", async () => {
+  it.each([
+    ["from its deadline on", false, "from 2027-02-14T08:00:08.000Z on"],
+    ["at any time, what a close from paid_until on leaves having no deadline", true, "at any time"],
+  ])("says that the refund waits when another party's close could not pay it, and when the seller may get it: %s", async (_, late, when) => {
     const node: FakeNode = { lamports: 1_000_000n, sent: [] };
     const session = await strandedSession(node); // the client sends no close: the chain holds no session
     node.closed = { ...closedBy(session), refunded: 0n, refundWaiting: 22_000n, waitsUntil: 1_802_592_008n };
+    if (late) node.closed = { ...node.closed, at: node.closed.paidUntil };
     node.landed = fakeSignature(3); // the gate's idle close, say
 
     await expect(session.close()).rejects.toMatchObject({
       status: 404,
       message:
-        "The session is already closed: paid 8000, refunded 0, and 22000 base units of the refund wait for a claim, because a token account is closed or frozen; from 2027-02-14T08:00:08.000Z on they may go to the seller",
+        `The session is already closed: paid 8000, refunded 0, and 22000 base units of the refund wait for a claim, because a token account is closed or frozen; ${when} they may go to the seller`,
       body: { waiting: { refund: "22000", receiver: "0", until: 1_802_592_008 } },
     });
     expect(node.sent).toEqual([]);

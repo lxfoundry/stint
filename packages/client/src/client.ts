@@ -259,9 +259,12 @@ const reportedAmount = (value: unknown): string | undefined => (typeof value ===
 /** A refund that waits, as an error says it, after the amounts. */
 const refundWaits = (refund: string) => `, and ${refund} base units of the refund wait for a claim, because a token account is closed or frozen`;
 
-/** The amounts of a close that another party sent, as the error of a later close says them. */
-function describeAmounts({ paid, refunded, waiting }: CloseAmounts): string {
-  const until = waiting && `; from ${new Date(waiting.until * 1000).toISOString()} on they may go to the seller`;
+/**
+ * The amounts of a close that another party sent, as the error of a later close says them. `early`: it came before
+ * `paid_until`. What a later one leaves the buyer has no deadline (spec §4.3).
+ */
+function describeAmounts({ paid, refunded, waiting }: CloseAmounts, early: boolean): string {
+  const until = waiting && `; ${early ? `from ${new Date(waiting.until * 1000).toISOString()} on` : "at any time"} they may go to the seller`;
   return `paid ${paid}, refunded ${refunded}${waiting && waiting.refund !== "0" ? `${refundWaits(waiting.refund)}${until}` : ""}`;
 }
 
@@ -452,7 +455,7 @@ export function createStintClient(options: ClientOptions): StintClient {
       closed = true;
       if (!landed) throw new StintError("The session is already closed", 404);
       const amounts = closeAmountsOf(landed.event);
-      throw new StintError(`The session is already closed: ${describeAmounts(amounts)}`, 404, { ...amounts, transaction: landed.signature });
+      throw new StintError(`The session is already closed: ${describeAmounts(amounts, landed.event.at < landed.event.paidUntil)}`, 404, { ...amounts, transaction: landed.signature });
     }
 
     /**
