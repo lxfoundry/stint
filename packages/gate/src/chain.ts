@@ -17,6 +17,7 @@ import {
   STINT_PROGRAM_ADDRESS,
   decodeSession,
   getSessionSize,
+  hasEnded,
   type ClosedEvent,
   type Session,
 } from "@lxfoundry/stint-program-client";
@@ -25,7 +26,10 @@ import { fetchClosedEvent, findClose } from "@lxfoundry/stint-x402";
 /** The chain reads the gate needs, so tests can replace them. */
 export interface GateChain {
   latestBlockhash(): Promise<{ readonly blockhash: string; readonly lastValidBlockHeight: bigint }>;
-  /** The session at `confirmed`, or undefined when the address holds no Stint session. */
+  /**
+   * The session at `confirmed`, or undefined when the address holds no running Stint session: one that a close has ended
+   * is over, though its account stays while a share waits in the vault (spec §4.3). So it is for every read here.
+   */
   readSession(session: Address): Promise<Session | undefined>;
   /**
    * The session at `confirmed` as it stands once the confirmed transaction `signature` has run (spec §7.3), from a node
@@ -37,12 +41,6 @@ export interface GateChain {
    */
   readSessionAfter?(session: Address, signature: string): Promise<{ readonly stored: Session | undefined } | undefined>;
   closedEvent(signature: string): Promise<ClosedEvent | undefined>;
-  /**
-   * Whether `account` no longer exists, as the program judges a payout account (spec §4.3): no account at the address,
-   * or one the System program owns, whatever its lamports (S12). A token account that its owner has closed reads that
-   * way. Read at `confirmed`. The gate reads the buyer's `refund_to` with it once a close has failed (spec §7.3).
-   */
-  accountGone(account: Address): Promise<boolean>;
   /**
    * The `Closed` event of the newest successful close of the session at `session` (spec §7.3, "Account closed by another
    * party"), from the address's transactions at `confirmed`, which a node still lists once the account is gone. Undefined
@@ -60,15 +58,16 @@ export interface GateChain {
   watchSession?(session: Address, onChange: (stored: Session | undefined) => void, onError: (error: unknown) => void): () => void;
 }
 
-/** The session an account holds, or undefined: no account, a wallet, an account of another program, or a closed one. */
+/**
+ * The running session an account holds, or undefined: no account, a wallet, an account of another program, a closed one, or
+ * a session that has ended.
+ */
 function sessionIn(account: MaybeEncodedAccount): Session | undefined {
   if (!account.exists || account.programAddress !== STINT_PROGRAM_ADDRESS) return undefined;
   if (account.data.length < getSessionSize() || !containsBytes(account.data, SESSION_DISCRIMINATOR, 0)) return undefined;
-  return decodeSession(account).data;
+  const stored = decodeSession(account).data;
+  return hasEnded(stored) ? undefined : stored;
 }
-
-/** The System program, which owns an address that holds no account of any other program (spec §4.3). */
-const SYSTEM_PROGRAM_ADDRESS = "11111111111111111111111111111111" as Address;
 
 /** The chain over an RPC client and, to follow session accounts, an RPC subscriptions client. */
 export function createRpcChain(rpc: Rpc<SolanaRpcApi>, subscriptions?: RpcSubscriptions<SolanaRpcSubscriptionsApi>): GateChain {
@@ -91,10 +90,6 @@ export function createRpcChain(rpc: Rpc<SolanaRpcApi>, subscriptions?: RpcSubscr
       }
     },
     closedEvent: (signature) => fetchClosedEvent(rpc, signature),
-    async accountGone(account) {
-      const read = await fetchEncodedAccount(rpc, account, { commitment: "confirmed" });
-      return !read.exists || read.programAddress === SYSTEM_PROGRAM_ADDRESS;
-    },
     lastClose: async (session, notCloses) => (await findClose(rpc, session, undefined, notCloses))?.event,
   };
   if (!subscriptions) return chain;

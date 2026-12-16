@@ -161,11 +161,10 @@ export async function startTestGate(buyer: Address, onAttach: (socket: WebSocket
     chain: {
       latestBlockhash: async () => ({ blockhash: BLOCKHASH, lastValidBlockHeight: 100n }),
       readSession: async () => (testGate.sessionOpen ? (stored as unknown as Session) : undefined),
-      accountGone: async () => false,
       closedEvent: async () =>
         testGate.hideClosedEvent
           ? undefined
-          : ({ claimed: 0n, owed: 8_000n, refunded: 22_000n, redirected: 0n, kind: CloseKind.Standard } as ClosedEvent),
+          : ({ claimed: 0n, owed: 8_000n, refunded: 22_000n, redirected: 0n, receiverWaiting: 0n, refundWaiting: 0n, kind: CloseKind.Standard } as ClosedEvent),
     },
     adapter: {
       provision: async () => {

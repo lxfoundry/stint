@@ -60,6 +60,9 @@ function closeAnswer(session: string, outcome: ResourceCloseOutcome): { status: 
           session,
           ...(outcome.paid === undefined ? {} : { paid: outcome.paid.toString() }),
           ...(outcome.refunded === undefined ? {} : { refunded: outcome.refunded.toString() }),
+          ...(outcome.waiting === undefined
+            ? {}
+            : { waiting: { refund: outcome.waiting.refund.toString(), receiver: outcome.waiting.receiver.toString(), until: outcome.waiting.until } }),
           ...(outcome.transaction === undefined ? {} : { transaction: outcome.transaction }),
         },
       };

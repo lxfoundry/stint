@@ -56,6 +56,20 @@ describe("the admin port (spec §7.7)", () => {
     expect(asked).toEqual([session]);
   });
 
+  it("says what the close left waiting", async () => {
+    await start();
+    const session = await anySession();
+    outcome = { status: "closed", paid: 8_000n, refunded: 0n, waiting: { refund: 22_000n, receiver: 0n, until: 1_802_592_008 }, transaction: "sig" };
+
+    expect((await post(closePath(session), KEY)).body).toEqual({
+      session,
+      paid: "8000",
+      refunded: "0",
+      waiting: { refund: "22000", receiver: "0", until: 1_802_592_008 },
+      transaction: "sig",
+    });
+  });
+
   it("answers 200 with the session alone when another party's close ended it", async () => {
     await start();
     const session = await anySession();
