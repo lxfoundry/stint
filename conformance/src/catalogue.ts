@@ -22,6 +22,8 @@ import { exampleAgentTask } from "./scenarios/22-example-agent-task.js";
 import { gateUnreachableAtClose } from "./scenarios/24-gate-unreachable-at-close.js";
 import { gateAndFacilitatorUnreachableAtClose } from "./scenarios/25-gate-and-facilitator-unreachable-at-close.js";
 import { expiredSessionNobodyCloses } from "./scenarios/26-expired-session-nobody-closes.js";
+import { receiverAccountClosed } from "./scenarios/27-receiver-account-closed.js";
+import { frozenAccounts } from "./scenarios/28-frozen-accounts.js";
 import { resourceClosesSession } from "./scenarios/30-admin-close.js";
 import { durationsOutOfBounds } from "./scenarios/32-durations-out-of-bounds.js";
 import { topUpWhileClosingAtExpiry } from "./scenarios/34-top-up-while-closing.js";
@@ -71,14 +73,14 @@ export const catalogue: readonly Scenario[] = [
   required(18, "Fee payer or rent payer in a forbidden position", payerMisuse, ["facilitatorApi"]),
   required(19, "/verify of a valid open", verifyValidOpen, ["facilitatorApi"]),
   required(20, "Session opened on-chain with the gate's terms but another mint", otherMintRefused),
-  required(21, "Refund account closed, a stray base unit, then expiry", refundAccountClosed),
+  required(21, "Refund account closed, then the session: the refund waits for a claim", refundAccountClosed),
   required(22, "The example agent's task, scripted", exampleAgentTask, ["stack"]),
   pending(23, "The gate restarts with a session open", ["stack"], "ownStack"),
   required(24, "The gate is unreachable when the buyer closes", gateUnreachableAtClose, ["stack"], "ownStack"),
   required(25, "The gate and the facilitator are unreachable when the buyer closes", gateAndFacilitatorUnreachableAtClose, ["stack"], "ownStack"),
   required(26, "An expired session that nobody closes", expiredSessionNobodyCloses, ["stack"], "ownStack"),
-  pending(27, "The seller has closed its receiver_token before a close that pays it", ["stack"], "ownStack"),
-  pending(28, "A payout account, then the vault, frozen", ["chain", "stack"], "ownStack"),
+  required(27, "The seller has closed its receiver_token before a close that pays it", receiverAccountClosed, [], "ownStack"),
+  required(28, "A payout account, then the vault, frozen", frozenAccounts, ["chain"], "ownStack"),
   pending(29, "The buyer's process restarts with a session open"),
   required(30, "The resource closes a session through the admin port", resourceClosesSession, ["stack"]),
   pending(31, "Network time moved forward to the end of maxSeconds", ["chain", "stack"], "ownNetwork"),
