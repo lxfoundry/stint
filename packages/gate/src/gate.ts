@@ -34,6 +34,7 @@ import {
   sendJson,
   sessionMatches,
   verifySessionToken,
+  waitingOf,
   type CloseAmounts,
   type ElapsedRequirements,
   type FacilitatorExtra,
@@ -608,7 +609,17 @@ export function createGate<U>(config: GateConfig<U>): Gate {
         await end(tracked, "closedElsewhere", ranOut ? CLOSE_CODES.PAID_TIME_ENDED : CLOSE_CODES.SESSION_CLOSED);
         log({ event: "closed_elsewhere", session, found: event !== undefined });
       }
+      if (event) logWaiting(session, event);
     }
+  }
+
+  /**
+   * Logs what a close left waiting (spec §4.3). The seller's own share can be in it, and go to the buyer once its deadline
+   * has passed: nothing else tells the seller.
+   */
+  function logWaiting(session: Address, closed: ClosedEvent): void {
+    const waiting = waitingOf(closed);
+    if (waiting) log({ event: "waiting", session, ...waiting });
   }
 
   /**
@@ -1013,6 +1024,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
     } finally {
       await end(tracked, plan.reason, plan.code);
     }
+    if (event) logWaiting(session, event);
     // A confirmed close is a success. Without the event the amounts are unknown, so only the transaction is returned.
     if (!event) return { status: 200, body: { transaction: settled.transaction }, ended: true };
     // A share that its owner's token account could not take waits in the vault (spec §4.3): the answer says how much.

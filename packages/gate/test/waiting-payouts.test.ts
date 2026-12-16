@@ -40,6 +40,7 @@ describe("a close that leaves a share waiting in the vault (spec §4.3, §7.3)",
     expect(await closed).toBe(4410);
     expect(h.calls.teardown).toEqual(["closed"]);
     expect(h.timers.pending).toEqual([]);
+    expect(h.logs).toContainEqual({ event: "waiting", session, refund: "22000", receiver: "0", until: WAITS_UNTIL });
   });
 
   it("counts the receiver's waiting share in paid: the buyer's cost is the same whether the seller has been paid or not", async () => {
@@ -70,10 +71,11 @@ describe("a close that leaves a share waiting in the vault (spec §4.3, §7.3)",
   it("says nothing of waiting shares when the close paid both parties", async () => {
     const { session } = await open();
     expect(await (await closeWith(session)).json()).toEqual({ paid: "8000", refunded: "22000", transaction: "sig" });
+    expect(h.logs.filter(({ event }) => event === "waiting")).toEqual([]);
   });
 
-  it("ends an expired session once, whatever the close leaves waiting: nothing is sent again", async () => {
-    await open();
+  it("ends an expired session once, whatever the close leaves waiting: nothing is sent again, and the seller's log has its share", async () => {
+    const { session } = await open();
     h.closedEvent = { ...h.closedEvent, receiverWaiting: 8_000n, waitsUntil: BigInt(WAITS_UNTIL) };
     const sent = h.calls.settle.length;
 
@@ -82,5 +84,6 @@ describe("a close that leaves a share waiting in the vault (spec §4.3, §7.3)",
     await expect.poll(() => h.calls.teardown).toEqual(["expired"]);
     expect(h.calls.settle).toHaveLength(sent + 1);
     expect(h.timers.pending).toEqual([]);
+    expect(h.logs).toContainEqual({ event: "waiting", session, refund: "0", receiver: "8000", until: WAITS_UNTIL });
   });
 });

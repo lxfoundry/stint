@@ -191,6 +191,16 @@ describe("the gate's subscription to the session account (spec §7.3)", () => {
       h = await startHarness({ readRetry });
     }
 
+    it("logs what another party's close left waiting, so that the seller knows of its share", async () => {
+      const { session, dropped } = await openConnected();
+      h.closes.set(session, { ...closedAt(session, EARLY), receiverWaiting: 8_000n, waitsUntil: 1_802_592_008n });
+
+      notify(session, "gone");
+
+      expect(await dropped).toBe(4410);
+      await expect.poll(() => h.logs).toContainEqual({ event: "waiting", session, refund: "0", receiver: "8000", until: 1_802_592_008 });
+    });
+
     it("drops the connections with 4410, sends no close, and ends the session, when the close came before paid_until", async () => {
       const { session, dropped } = await openConnected();
       h.closes.set(session, closedAt(session, EARLY));
