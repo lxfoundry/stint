@@ -241,8 +241,8 @@ facilitator's checks, the sweeper, the client's look-ups and the owner's close.
 ## 7. Upgrade
 
 No session needs to survive the upgrade. Version 1 accounts are not read by the new program, so before it is upgraded
-the operator stops the sellers, closes every session, and checks that the program has no account left. The sellers and
-the clients are then updated together.
+the operator stops the sellers, closes every session with the tools of the version being replaced, and checks that the
+program has no account left. The sellers and the clients are then updated together.
 
 ## 8. Tests
 
