@@ -2167,7 +2167,7 @@ In `packages/client/test/allowance-command.test.ts`:
 +        closedBy: owner.address,
          paidUntil: 1_800_000_030n,
          at,
-         receiverWaiting: 0n,
+         receiverWaiting: 8_000n,
 @@ -262,7 +258,7 @@ describe("stint allowance (spec §10.1)", () => {
        });
        expect(code).toBe(0);
@@ -2175,8 +2175,8 @@ In `packages/client/test/allowance-command.test.ts`:
 -        `22000 base units could not be refunded, because a token account is closed or frozen: they wait for a claim, and the seller may be able to claim them ${from}`,
 +        `22000 base units could not be refunded, because a token account is closed or frozen. Run \`stint claim\`: it says which, and pays them or keeps them yours if it can. The seller may be able to claim them ${from}`,
        );
+       expect(h.printed).toContain("8000 base units wait for the seller, because a token account is closed or frozen");
      });
- 
 ```
 
 - [ ] **Step 2: Run them to verify they fail**
@@ -2345,7 +2345,7 @@ export function describeFailure(error: unknown): string[] {
 -    deps.print(`${waiting.refund} base units could not be refunded, because a token account is closed or frozen: they wait for a claim, and the seller may be able to claim them ${from}`);
 +    deps.print(`${waiting.refund} base units could not be refunded, because a token account is closed or frozen. Run \`stint claim\`: it says which, and pays them or keeps them yours if it can. The seller may be able to claim them ${from}`);
    }
-   if (waiting.receiver !== "0") deps.print(`${waiting.receiver} base units wait for the seller, whose account is closed or frozen`);
+   if (waiting.receiver !== "0") deps.print(`${waiting.receiver} base units wait for the seller, because a token account is closed or frozen`);
  }
 ```
 
@@ -2604,13 +2604,13 @@ In `packages/client/test/tools.test.ts`:
          refund: "22000",
          receiver: "0",
          until: "2027-02-14T08:00:08.000Z",
--        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*The owner of that account can claim them[\s\S]*From 2027-02-14T08:00:08\.000Z on, the seller/),
-+        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*stint claim[\s\S]*From 2027-02-14T08:00:08\.000Z on, the seller/),
+-        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*The owner of that account can claim them[\s\S]*The seller may be able to claim them instead from 2027-02-14T08:00:08\.000Z on, or at once if the paid time had run out/),
++        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*stint claim[\s\S]*The seller may be able to claim them instead from 2027-02-14T08:00:08\.000Z on, or at once if the paid time had run out/),
        },
      });
  
-@@ -152,6 +152,20 @@ describe("session tools (spec §9.5)", () => {
-     });
+@@ -158,6 +158,20 @@ describe("session tools (spec §9.5)", () => {
+     expect(waiting).toEqual({ refund: "22000", receiver: "0", note: expect.stringMatching(/claim them instead, after a time, or at once if/) });
    });
  
 +  it.each([
@@ -2645,14 +2645,14 @@ In `packages/client/src/tools.ts`:
 ```diff
 --- a/packages/client/src/tools.ts
 +++ b/packages/client/src/tools.ts
-@@ -144,11 +144,14 @@ function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOut
-   const date = new Date(until * 1000).toISOString();
+@@ -146,11 +146,14 @@ function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOut
+   const date = Number.isNaN(time.getTime()) ? undefined : time.toISOString();
    const note =
      refund > 0n
--      ? `The session is closed, but ${refund} base units could not be refunded: the account the deposit came from, or the session's vault, is closed or frozen. The owner of that account can claim them once it can receive them, and must create it again if it is closed. From ${date} on, the seller may be able to claim them instead.`
-+      ? `The session is closed, but ${refund} base units could not be refunded: the account the deposit came from, or the session's vault, is closed or frozen. The owner of that account must run \`stint claim\`, which says which it is, and collects them once it can. From ${date} on, the seller may be able to claim them instead.`
-       : "The session is closed. The seller could not be paid yet, because its account is closed or frozen: this needs nothing from you.";
-   return { refund: refund.toString(), receiver: receiver.toString(), until: date, note };
+-      ? `The session is closed, but ${refund} base units could not be refunded: the account the deposit came from, or the session's vault, is closed or frozen. The owner of that account can claim them once it can receive them, and must create it again if it is closed. The seller may be able to claim them instead${date === undefined ? ", after a time" : ` from ${date} on`}, or at once if the paid time had run out when the session closed.`
++      ? `The session is closed, but ${refund} base units could not be refunded: the account the deposit came from, or the session's vault, is closed or frozen. The owner of that account must run \`stint claim\`, which says which it is, and collects them once it can. The seller may be able to claim them instead${date === undefined ? ", after a time" : ` from ${date} on`}, or at once if the paid time had run out when the session closed.`
+       : "The session is closed. The seller could not be paid yet, because a token account is closed or frozen: this needs nothing from you.";
+   return { refund: refund.toString(), receiver: receiver.toString(), ...(date === undefined ? {} : { until: date }), note };
  }
  
 +/** What a tool adds when it can only say that another party closed the session. */
@@ -2661,7 +2661,7 @@ In `packages/client/src/tools.ts`:
  /** The close codes a gate sends only once the session is over on chain (spec §7.4), and what a tool says about each. */
  const ENDED_BY_GATE: ReadonlyMap<number, string> = new Map([
    [4402, "The session has ended: the paid time ran out (4402)"],
-@@ -426,8 +429,10 @@ export function createSessionTools(client: StintClient): SessionTools {
+@@ -428,8 +431,10 @@ export function createSessionTools(client: StintClient): SessionTools {
            const state = get(input.sessionId);
            // A close of the buyer's own in flight is answered with its receipt, even when the gate's 4410 arrives before it.
            const ended = state.closing ? undefined : endedByGate(state);
