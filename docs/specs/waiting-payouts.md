@@ -1,8 +1,8 @@
 # Waiting payouts: a close that always ends the session
 
-**Status: agreed, not built yet.** It changes sections 1, 2 (S12), 4 to 7, and 9 to 12 of
-[stint-system.md](stint-system.md), which stays the reference until this is built. Facts cited as (S1) to (S16) are
-those of its section 2.
+**Status: agreed, and built in part.** The program, the facilitator, the gate and the client do what it says. Two things
+are not built yet: the `stint claim` command (section 5), and the facilitator's recovery of its rent (section 5.1).
+[stint-system.md](stint-system.md) is the reference; facts cited as (S1) to (S16) are those of its section 2.
 
 It answers three issues with one change to the program: a frozen account
 ([#34](https://github.com/lxfoundry/stint/issues/34)), the time that keeps running while a close is blocked
@@ -265,6 +265,11 @@ No session needs to survive the upgrade. Version 1 accounts are not read by the 
 the operator takes the sellers off the network, closes every session with the sellers and the tools of the version being
 replaced, since it is a seller's own sweeper that closes a session at the end of its paid time, and checks that the
 program has no account left. The sellers and the clients are then updated together.
+
+**Going back to the previous version is not safe while a share waits.** That version decodes a version 2 account but
+ignores `ended_at`: it takes an ended session for a running one, and a claim, which anyone can send, then pays the buyer's
+waiting share to the seller. So a downgrade needs the same empty program as the upgrade, with every waiting share claimed
+first. While one cannot be claimed, the program is corrected by another upgrade instead.
 
 ## 8. Tests
 
