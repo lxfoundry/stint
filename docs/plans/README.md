@@ -62,7 +62,7 @@ instruction gets its tests in the stage that adds it:
 | 4 | `claim`; `close` (`AtExpiry`); the complete maths of §4.2 with its property tests |
 | 5 | `top_up` |
 | 8 | `close` (`WaiveMinimum`) |
-| 9 | Zero transfers skipped; frozen accounts |
+| 9 | `close`: always ends the session, and leaves in the vault what cannot be paid; `claim`: pays what waits, to the other party after a deadline; `top_up`: refused on an ended session |
 | [owner-close.md](owner-close.md) | `close` (`Standard`): the refund owner as a closer before `paid_until` |
 
 The spec gives `claim` no off-chain caller. Stage 4 adds the instruction and its program-client
