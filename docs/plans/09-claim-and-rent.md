@@ -16,12 +16,13 @@ the facilitator gets its rent back from every ended session that a claim can fin
   fee of 5,000, whatever the shares are worth: the rule needs no price and no minimum amount. It never recreates a token
   account, since its owner could close it again and keep the deposit. The pass runs once a day, on the sweeper's timer but
   not after the sweep, so that a long list of claims does not delay a close.
-- **The command never gives the wallet's own share away.** Anyone's claim pays the other party once a share is past the
-  deadline of an account that cannot receive. `planClaim` plans no such claim for the wallet that would lose by it, from
+- **The command never gives away the wallet's own share, nor the paying keypair's.** Anyone's claim pays the other party once a share is past the
+  deadline of an account that cannot receive. `planClaim` plans no such claim for the wallet or the payer that would lose by it, from
   5 minutes before the deadline on, since a claim sent before it can land after it: it says so (`forfeits`), and why the
   account was not replaced. The command reads the chain's clock again for each session.
 - **The command names what blocks a share.** Past a deadline, that can be the closed account of the party that is owed
-  nothing. `planClaim` reports both parties' accounts, and the command prints the `--wallet` that frees the session.
+  nothing. `planClaim` reports both parties' accounts, and the command prints the `--wallet` that frees the session. To the owner of the share, it says
+  instead what it risks.
 - **A frozen vault does not stop the deadlines.** `planClaim` then recreates the wallet's closed account alone: an account
   that can receive has no deadline.
 - **The command puts everything a claim needs in one transaction:** recreate the wallet's closed account, then claim; or,
@@ -50,8 +51,8 @@ the facilitator gets its rent back from every ended session that a claim can fin
 - **No secrets in any commit, log or error message.** A node's URL can carry a key: every error that is printed or logged
   goes through `redactUrls`. An error about a keypair file quotes nothing of it.
 - **The facilitator sends only claims that would close the accounts,** as it has just read them.
-- **`stint claim` never sends a claim that pays, or could by the time it lands pay, the wallet's own share to the other
-  party.**
+- **`stint claim` never sends a claim that pays, or could by the time it lands pay, the share of the wallet or of the
+  keypair to the other party.**
 - **`--replace-frozen` is never implied.** It takes an account out of a freeze, so the person who runs the command asks for
   it. It needs the wallet's own keypair and an empty account with no other close authority.
 - The program does not change: there is nothing to deploy on devnet.
@@ -1051,9 +1052,11 @@ git commit -m "Recover the rent of ended sessions that a claim can close"
   - `findWaitingSessions(rpc, wallet: Address): Promise<Address[]>`;
   - `planClaim(rpc, options: ClaimOptions): Promise<ClaimPlan | undefined>`, with `ClaimOptions = { session, payer:
     TransactionSigner, wallet: Address, replaceFrozen?: boolean, now: bigint }` and `ClaimPlan = { session, shares:
-    WaitingShare[], accounts: Record<"buyer" | "seller", PartyAccount>, vaultFrozen: boolean, payouts: Payouts, instructions: Instruction[], forfeits: boolean,
+    WaitingShare[], accounts: Record<"buyer" | "seller", PartyAccount>, vaultFrozen: boolean, payouts: Payouts,
+    instructions: Instruction[], forfeits: Party | undefined,
     notReplaced?: string }`. `instructions` is empty when there is nothing to send, only recreates the wallet's account
-    while the vault is frozen, and is empty with `forfeits` when a claim could pay the wallet's share to the other party,
+    while the vault is frozen, and is empty with `forfeits` when a claim could pay the wallet's or the payer's share to the other
+    party,
     which `DEADLINE_MARGIN_SECONDS` (300) before the deadline already counts as; `undefined` means that no ended session is
     at the address.
 
@@ -1296,16 +1299,19 @@ describe("planning a claim", () => {
   it("never plans a claim that would pay the wallet's own share to the other party", async () => {
     await setToken(buyer.address, 7n, AccountState.Frozen);
     const now = ENDED_AT + 365n * DAY;
-    expect(await plan({ now: now - DAY })).toMatchObject({ forfeits: false, instructions: [] });
-    expect(await plan({ now })).toMatchObject({ forfeits: true, instructions: [], payouts: { redirected: 20_000n } });
-    expect(await plan({ now, replaceFrozen: true })).toMatchObject({ forfeits: true, instructions: [], notReplaced: expect.stringContaining("holds 7") });
+    expect(await plan({ now: now - DAY })).toMatchObject({ forfeits: undefined, instructions: [] });
+    expect(await plan({ now })).toMatchObject({ forfeits: "buyer", instructions: [], payouts: { redirected: 20_000n } });
+    expect(await plan({ now, replaceFrozen: true })).toMatchObject({ forfeits: "buyer", instructions: [], notReplaced: expect.stringContaining("holds 7") });
+
+    // Whoever pays.
+    expect(await plan({ payer: await generateKeyPairSigner(), wallet: buyer.address, now })).toMatchObject({ forfeits: "buyer", instructions: [] });
 
     // The seller is not the one who would lose it.
     expect(kinds((await plan({ payer: seller, now }))!.instructions)).toEqual(["Claim"]);
 
     // Empty, the account can be replaced, and the buyer is paid after all.
     await setToken(buyer.address, 0n, AccountState.Frozen);
-    expect(await plan({ now, replaceFrozen: true })).toMatchObject({ forfeits: false, payouts: { refunded: 20_000n, redirected: 0n } });
+    expect(await plan({ now, replaceFrozen: true })).toMatchObject({ forfeits: undefined, payouts: { refunded: 20_000n, redirected: 0n } });
   });
 
   it("plans no claim that could land past the wallet's deadline, though it would only pay the other party's share now", async () => {
@@ -1315,9 +1321,9 @@ describe("planning a claim", () => {
     const margin = ENDED_AT + 365n * DAY - DEADLINE_MARGIN_SECONDS;
 
     const early = (await plan({ now: margin - 1n }))!;
-    expect(early).toMatchObject({ forfeits: false, payouts: { amount: 10_000n, redirected: 0n } });
+    expect(early).toMatchObject({ forfeits: undefined, payouts: { amount: 10_000n, redirected: 0n } });
     expect(kinds(early.instructions)).toEqual(["Claim"]);
-    expect(await plan({ now: margin })).toMatchObject({ forfeits: true, instructions: [] });
+    expect(await plan({ now: margin })).toMatchObject({ forfeits: "buyer", instructions: [] });
 
     // With the account replaced in the claim's transaction, there is no deadline to miss.
     await setToken(buyer.address, 0n, AccountState.Frozen);
@@ -1328,7 +1334,24 @@ describe("planning a claim", () => {
     accounts.set(session, await sessionAccount({ authority: buyer.address, refundOwner: buyer.address, receiver: seller.address, endedAt: ENDED_AT, receiverWaiting: 20_000n }));
     await setToken(seller.address, 7n, AccountState.Frozen);
     await setToken(buyer.address);
-    expect(await plan({ payer: seller, now: ENDED_AT + 365n * DAY })).toMatchObject({ forfeits: true, instructions: [], payouts: { returned: 20_000n } });
+    expect(await plan({ payer: seller, now: ENDED_AT + 365n * DAY })).toMatchObject({ forfeits: "seller", instructions: [], payouts: { returned: 20_000n } });
+  });
+
+  it("never gives up the payer's share either, whatever wallet it names: creating the other party's account would be enough", async () => {
+    accounts.delete(await ata(seller.address));
+    await setToken(buyer.address, 7n, AccountState.Frozen);
+    const late = { wallet: seller.address, now: ENDED_AT + 366n * DAY };
+    expect(await plan(late)).toMatchObject({ forfeits: "buyer", instructions: [] });
+    const stranger = await generateKeyPairSigner();
+    expect(kinds((await plan({ ...late, payer: stranger }))!.instructions)).toEqual(["Create", "Claim"]);
+
+    // With both shares waiting and the vault frozen, the seller's account alone would be created: after the thaw, it could be paid both.
+    accounts.set(session, await sessionAccount({ authority: buyer.address, refundOwner: buyer.address, receiver: seller.address, endedAt: ENDED_AT, receiverWaiting: 10_000n }));
+    await setToken(session, 30_000n, AccountState.Frozen);
+    expect(await plan(late)).toMatchObject({ forfeits: "buyer", instructions: [] });
+    expect(kinds((await plan({ ...late, payer: stranger }))!.instructions)).toEqual(["Create"]);
+    // Before the deadline, the buyer may pay for the seller's claim: it loses nothing by it.
+    expect(kinds((await plan({ ...late, now: ENDED_AT + DAY }))!.instructions)).toEqual(["Create"]);
   });
 
   it("gives the remainder of a session that ran to its end no deadline but its end", async () => {
@@ -1603,10 +1626,10 @@ export interface ClaimPlan {
    */
   readonly instructions: readonly Instruction[];
   /**
-   * A claim sent now could pay the wallet's own share to the other party, its deadline having passed or being less than
-   * `DEADLINE_MARGIN_SECONDS` away: `instructions` is empty.
+   * Whose share could go to the other party if what can be done now were sent, when that party is the wallet or the payer: its
+   * deadline has passed, or is less than `DEADLINE_MARGIN_SECONDS` away. `instructions` is then empty.
    */
-  readonly forfeits: boolean;
+  readonly forfeits: Party | undefined;
   /** Why the wallet's frozen account is not replaced. */
   readonly notReplaced?: string;
 }
@@ -1627,9 +1650,9 @@ export interface ClaimOptions {
  * The claim of what waits in an ended session, as the program would judge it at `now` (spec §4.3), or undefined when no
  * ended session is at the address: the last share may have been paid since it was listed. Nothing is signed or sent.
  *
- * A claim pays whoever the program says, so one that lands past a deadline can pay the wallet's own share to the other party.
- * The plan never risks that: it has no instructions from `DEADLINE_MARGIN_SECONDS` before the deadline on, and says so
- * (`forfeits`).
+ * A claim pays whoever the program says, so one that lands past a deadline can pay a share to the other party. The plan never
+ * risks the wallet's own share, nor the payer's, who may name the other party as the wallet: it has no instructions from
+ * `DEADLINE_MARGIN_SECONDS` before the deadline on, and says so (`forfeits`).
  *
  * The instructions belong in one transaction. With the wallet's account closed or replaced in a transaction of its own, a
  * claim that lands before the next one finds it closed, and past the deadline pays its share to the other party.
@@ -1656,10 +1679,10 @@ export async function planClaim(rpc: Rpc<SolanaRpcApi>, options: ClaimOptions): 
   const side = wallet === stored.refundOwner ? "refund" : wallet === stored.receiver ? "receiver" : undefined;
 
   /** What a claim that lands at `at` would pay, with the wallet's account in `state` if given. */
-  const payoutsWith = (state?: TokenState, at = now) =>
+  const payoutsWith = (state?: TokenState, at = now, vault = accounts.vault) =>
     payoutsAt({
       session: stored,
-      vault: accounts.vault,
+      vault,
       receiver: stored.receiver === wallet ? (state ?? accounts.receiver) : accounts.receiver,
       refund: stored.refundOwner === wallet ? (state ?? accounts.refund) : accounts.refund,
       now: at,
@@ -1686,17 +1709,20 @@ export async function planClaim(rpc: Rpc<SolanaRpcApi>, options: ClaimOptions): 
       }
     }
   }
-  // Judged as late as the claim could land. Once the other party can be paid the share, it always can: this covers `now` too.
-  const latest = payoutsWith(becomes, now + DEADLINE_MARGIN_SECONDS);
-  const forfeits = own !== undefined && (own.party === "buyer" ? latest.redirected : latest.returned) > 0n;
   const pays = payouts.finished || total(payouts) > 0n;
+  const possible = pays ? [...before, await claimInstruction(session, stored)] : before;
+  // Judged as late as the claim could land: once the other party can be paid a share, it always can, so this covers `now` too.
+  // And as if the vault were thawed: an account created while it is frozen can be paid by anyone's claim after the thaw.
+  const latest = payoutsWith(becomes, now + DEADLINE_MARGIN_SECONDS, { ...accounts.vault, frozen: false });
+  const lost = shares.find(({ party, owner }) => (owner === wallet || owner === payer.address) && (party === "buyer" ? latest.redirected : latest.returned) > 0n);
+  const forfeits = possible.length > 0 ? lost?.party : undefined;
   return {
     session,
     shares,
     accounts: parties,
     vaultFrozen: accounts.vault.frozen,
     payouts,
-    instructions: forfeits ? [] : pays ? [...before, await claimInstruction(session, stored)] : before,
+    instructions: forfeits === undefined ? possible : [],
     forfeits,
     ...(notReplaced === undefined ? {} : { notReplaced }),
   };
@@ -1733,7 +1759,7 @@ pnpm --filter @lxfoundry/stint-client test
 pnpm --filter @lxfoundry/stint-e2e test claim
 ```
 
-Expected: PASS, 210 tests in the client and 2 in the end-to-end file.
+Expected: PASS, 211 tests in the client and 2 in the end-to-end file.
 
 - [ ] **Step 6: Commit (commit level)**
 
@@ -1781,7 +1807,7 @@ Create `packages/client/test/claim-command.test.ts`:
 import { AccountState } from "@solana-program/token";
 import { generateKeyPairSigner, unixTimestamp, type Address, type Instruction, type Rpc, type SolanaRpcApi } from "@solana/kit";
 import { SYSVAR_CLOCK_ADDRESS, getSysvarClockEncoder } from "@solana/sysvars";
-import { parseClaimInstruction } from "@lxfoundry/stint-program-client";
+import { getSessionDecoder, parseClaimInstruction } from "@lxfoundry/stint-program-client";
 import { USDC_DEVNET, associatedTokenAddress } from "@lxfoundry/stint-x402";
 import { beforeEach, describe, expect, it } from "vitest";
 import { runClaimCommand } from "../src/claim-command.js";
@@ -1926,6 +1952,29 @@ describe("stint claim (spec §9.8)", () => {
     expect(await run(["--keypair", "/k/operator.json"])).toBe(0);
     expect(printed.at(-1)).toContain(`but its account ${sellerAccount} is frozen too`);
     expect(printed.at(-1)).not.toContain("--wallet");
+  });
+
+  it("does not tell the owner of a blocked share how to free it for the other party, and does not do it with that owner's keypair", async () => {
+    const session = await addWaiting();
+    const { receiver } = getSessionDecoder().decode(accounts.get(session)!.data);
+    const sellerAccount = await associatedTokenAddress(receiver, USDC_DEVNET.mint);
+    accounts.delete(sellerAccount);
+    await setToken(key.address, 7n, AccountState.Frozen);
+    setClock(ENDED_AT + 366n * DAY);
+
+    expect(await run(["--keypair", "/k/buyer.json"])).toBe(0);
+    expect(output()).toContain(`but its account ${sellerAccount} is closed: if anyone creates it again, they can be paid to the seller`);
+    expect(output()).not.toContain("--wallet");
+
+    expect(await run(["--keypair", "/k/buyer.json", "--wallet", receiver])).toBe(0);
+    expect(sent).toEqual([]);
+    expect(output()).toContain("a claim sent now could pay the buyer's share to the seller: this command does not send it");
+
+    const owner = key.address;
+    key = await keyFile(); // another keypair, which claims for the buyer
+    expect(await run(["--keypair", "/k/payer.json", "--wallet", owner])).toBe(0);
+    expect(sent).toEqual([]);
+    expect(output()).not.toContain("--wallet");
   });
 
   it("reads the chain's clock again for each session, and sends no claim once the wallet's deadline has come", async () => {
@@ -2366,9 +2415,10 @@ const otherParty = (party: Party): Party => (party === "buyer" ? "seller" : "buy
 
 /**
  * One line for a share that waits: whose, how much, why, and until when. Past its deadline, also what keeps the other party
- * from being paid it: that party may be owed nothing, and so have no line of its own.
+ * from being paid it: that party may be owed nothing, and so have no line of its own. `mine`: the share is the wallet's or the
+ * payer's, who is told what it risks, not how to free it for the other party.
  */
-function describeShare(share: WaitingShare, { vaultFrozen, accounts }: ClaimPlan, now: bigint): string {
+function describeShare(share: WaitingShare, { vaultFrozen, accounts }: ClaimPlan, now: bigint, mine: boolean): string {
   const why: string[] = [];
   if (vaultFrozen) why.push("the session's vault is frozen, and only the token's issuer can thaw it");
   if (share.state === "usable") {
@@ -2385,7 +2435,9 @@ function describeShare(share: WaitingShare, { vaultFrozen, accounts }: ClaimPlan
         ? ""
         : state === "frozen"
           ? `, but its account ${account} is frozen too`
-          : `, but its account ${account} is closed: ${vaultFrozen ? "once the vault is thawed, " : ""}--wallet ${owner} creates it again and claims`;
+          : mine
+            ? `, but its account ${account} is closed: if anyone creates it again, they can be paid to the ${other}`
+            : `, but its account ${account} is closed: ${vaultFrozen ? "once the vault is thawed, " : ""}--wallet ${owner} creates it again and claims`;
     why.push(`its account ${share.account} ${what}`, `${until}${blocked}`);
   }
   return `  ${share.amount} base units for the ${share.party} ${share.owner}: ${why.join("; ")}`;
@@ -2400,8 +2452,8 @@ function describePaid({ payouts }: ClaimPlan): string {
 
 /**
  * `stint claim` (spec §9.8): collects what waits in the ended sessions of a wallet. Devnet only, as `stint allowance`:
- * it checks the node's genesis hash before it sends anything. It never sends a claim that could pay the wallet's own share
- * to the other party. Each session is a transaction of its own; one that fails is
+ * it checks the node's genesis hash before it sends anything. It never sends a claim that could pay the share of the
+ * wallet, or of the keypair, to the other party. Each session is a transaction of its own; one that fails is
  * reported, and the others still go. Returns the exit code: 1 when a claim failed, 0 otherwise.
  */
 export async function runClaimCommand(argv: readonly string[], deps: CommandDeps): Promise<number> {
@@ -2470,10 +2522,10 @@ export async function runClaimCommand(argv: readonly string[], deps: CommandDeps
         }
         if (values.list || plan.instructions.length === 0) {
           deps.print(`waiting: session ${session}`);
-          for (const share of plan.shares) deps.print(describeShare(share, plan, now));
-          if (plan.forfeits) {
-            const { party } = plan.shares.find(({ owner }) => owner === wallet)!;
-            deps.print(`  a claim sent now could pay the ${party}'s share to the ${otherParty(party)}: this command does not send it`);
+          for (const share of plan.shares) deps.print(describeShare(share, plan, now, share.owner === wallet || share.owner === payer.address));
+          if (plan.forfeits !== undefined) {
+            const what = plan.vaultFrozen ? "creating the account again" : "a claim sent now";
+            deps.print(`  ${what} could pay the ${plan.forfeits}'s share to the ${otherParty(plan.forfeits)}: this command does not send it`);
           }
           printNotReplaced(plan);
           continue;
@@ -2546,7 +2598,7 @@ In `packages/client/src/cli.ts`:
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run the command of Step 2. Expected: PASS, 227 tests.
+Run the command of Step 2. Expected: PASS, 229 tests.
 
 - [ ] **Step 6: Commit (commit level)**
 
@@ -2733,7 +2785,7 @@ In `packages/client/src/index.ts`:
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `pnpm --filter @lxfoundry/stint-client test`. Expected: PASS, 230 tests.
+Run: `pnpm --filter @lxfoundry/stint-client test`. Expected: PASS, 232 tests.
 
 - [ ] **Step 5: Commit (commit level)**
 
@@ -2890,7 +2942,7 @@ Expected: `nothing waits for <its address>`, and exit code 0.
 - [ ] `--replace-frozen` replaces the wallet's own empty frozen account in the claim's transaction, and nothing does so
       without the option.
 - [ ] When an account of the other party blocks a share past its deadline, the command names it, and the `--wallet` to use.
-- [ ] No run of `pnpm stint claim` pays the wallet's own share to the other party, and while the vault is frozen it recreates
+- [ ] No run of `pnpm stint claim` pays the wallet's or the keypair's share to the other party, and while the vault is frozen it recreates
       the wallet's closed account.
 - [ ] The facilitator claims once a day on the ended sessions that name its rent payer, only where that closes the
       accounts.

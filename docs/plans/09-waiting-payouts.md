@@ -6791,7 +6791,7 @@ In `docs/specs/stint-system.md`:
  | `stint_send` | `sessionId`, `message` | ok |
  | `stint_receive` | `sessionId`, `max?`, `timeoutSeconds`, `match?` | messages, or a timeout |
  
-@@ -1415,6 +1513,39 @@ the client's policy in code, so content in the stream cannot raise one.
+@@ -1415,6 +1513,40 @@ the client's policy in code, so content in the stream cannot raise one.
  
  The agent's key path and the API key are configured in `.env`.
  
@@ -6813,14 +6813,15 @@ In `docs/specs/stint-system.md`:
 +  be paid a share of the other party's that is past its deadline (section 6.4).
 +- **While the vault is frozen,** nothing can be paid, but the wallet's closed account is still recreated if it is owed a
 +  share: the deadline then no longer counts (section 4.3).
-+- **It never gives the wallet's own share away.** Past the deadline of an account that is not usable, a claim would pay
++- **It never gives away the wallet's own share, nor that of the keypair that pays.** Past the deadline of an account that is not usable, a claim would pay
 +  the other party. The command does not send it, nor in the last 5 minutes before that deadline, since a claim can land
 +  after it: it says so, and whether the account can be replaced. The chain's clock is read again for each session.
 +- **Who pays:** the keypair pays the fee, 5,000 lamports, and the deposit of an account it recreates, which the account's
 +  owner gets back by closing it (S12). An agent that holds no SOL needs some for this, or somebody who does.
 +- **When nothing can be paid,** it sends nothing, and says for each share whose it is, which account is closed or frozen,
 +  and from when the other party can claim it. If that party cannot receive it either, it names that account too and, for a
-+  closed one, the `--wallet` that creates it again. `--list` only prints this.
++  closed one, the `--wallet` that creates it again; or, to the owner of the share, that it goes to the other party if
++  anyone does so. `--list` only prints this.
 +- **A claim that reports an error can have landed,** or somebody else's has. If nothing waits any more, the command says
 +  that, and not that the wallet was paid: past its deadline, the share may have gone to the other party.
 +- **`--replace-frozen`** closes the wallet's own frozen account, creates it again and claims, in one transaction, as
@@ -6831,7 +6832,7 @@ In `docs/specs/stint-system.md`:
  ## 10. Allowance funding
  
  An optional funding mode. An owner grants the agent's key a recurring delegation on the Solana
-@@ -1447,10 +1578,13 @@ authority alone (`closeSubscriptionAuthority`) would leave the approval in place
+@@ -1447,10 +1579,13 @@ authority alone (`closeSubscriptionAuthority`) would leave the approval in place
    funded it, so `close` cannot select sessions by grant, and it refuses `--nonce`;
  - an address that holds an account that is not a session (an account of another program, or of this one with another
    layout) is refused and counts as a failure; an address with no account, or with an empty account of the System
@@ -6846,7 +6847,7 @@ In `docs/specs/stint-system.md`:
  - a session that is already closed when `close` reads it is reported as already closed, not as a failure; one that is
    gone when the send reports an error is reported as closed, without saying whose close ended it, since this
    command's own transaction may have landed; neither is a failure, and the reminder to revoke is printed when this
-@@ -1538,9 +1672,9 @@ Facilitator checks:
+@@ -1538,9 +1673,9 @@ Facilitator checks:
  | End | A top-up lands just as the gate closes at expiry | The `AtExpiry` close fails; the session continues | The top-up counts |
  | Close | Gate unreachable | Sponsored close through the facilitator | Unused time above the minimum refunded |
  | Close | Gate and facilitator unreachable | Unilateral close if the authority holds SOL; otherwise the session runs to expiry | With SOL: unused time refunded. Without: the deposit is spent in full |
@@ -6859,7 +6860,7 @@ In `docs/specs/stint-system.md`:
  | Crash | The agent stops with a session open | On restart, closed via the store or a chain lookup; otherwise at expiry | Bounded by the deposit |
  
  Funds are only ever in the buyer's account, in a session's vault, or paid out by the program's
-@@ -1552,9 +1686,9 @@ maths.
+@@ -1552,9 +1687,9 @@ maths.
  
  | Layer | Tooling | Coverage |
  |---|---|---|
@@ -6871,7 +6872,7 @@ In `docs/specs/stint-system.md`:
  | Gate | Unit tests, plus a fake upstream and injected clocks (section 7.3) | Tokens, close codes, policies, the lifecycle table of section 7.3, assertions, the JWKS, events, timers, restart recovery. The failures that stay inside the gate: a failed `provision()`, a connection replaced with `4429`, `402` on a connect within the margin or after the end, `404` |
  | Client | Unit tests against a fake gate | Policy refusals, closing paths, reconnects, top-up timing, the optional store and RPC |
  | End to end | The harness of section 12.2: the whole stack on Surfpool for every change, and the same scenarios against devnet on demand | The example agent's task, every scenario of section 12.7, and every failure in section 11 |
-@@ -1613,9 +1747,11 @@ receiver authorizer is one of two keys:
+@@ -1613,9 +1748,11 @@ receiver authorizer is one of two keys:
  For scenario 20 it opens the session in a second mint that it holds, of 6 decimals like USDC, so that only the mint
  differs from the gate's terms (S5).
  
@@ -6886,7 +6887,7 @@ In `docs/specs/stint-system.md`:
  
  **The example agent's task, scripted** (scenario 22): `stint_open_session` → `stint_send`
  (subscribe to a watched account) → the harness sends a payment to that account →
-@@ -1728,9 +1864,9 @@ These let the harness run the services. They are part of each component's interf
+@@ -1728,9 +1865,9 @@ These let the harness run the services. They are part of each component's interf
  - **Configuration is passed in.** No service reads a fixed path or a fixed port. Keys are passed
    as values or as paths.
  - **Every timer a scenario exercises is configurable:** the gate's `idleCloseSeconds`, margin and
@@ -6898,7 +6899,7 @@ In `docs/specs/stint-system.md`:
  - **Clocks are injectable:** the gate's session clock and token clock (section 7.3), the client's
    timers, and the facilitator's clock, which runs the sweeper and the top-up margin of section 5.4.
  - **Health and logs.** Each service answers a health check, and writes structured logs to a
-@@ -1781,10 +1917,10 @@ itself):
+@@ -1781,10 +1918,10 @@ itself):
    alone: an open is signed by its `authority` and `rent_payer` only (section 4.3), so anyone may name the
    seller, for as long as they choose to pay for, and such a session is its opener's to close. A close is a
    `Standard` close (section 4.3) signed by the session's authority,
@@ -6913,7 +6914,7 @@ In `docs/specs/stint-system.md`:
    starts from the keys alone, so it is the same after any run, and after none. The harness holds neither
    the authority nor the receiver authorizer of a session that an outside key opened with one of its keys as
    rent payer: from the session's `paid_until` on, anyone may close it (section 4.3), so the funding key,
-@@ -1822,14 +1958,14 @@ section 12.2.
+@@ -1822,14 +1959,14 @@ section 12.2.
  | 18 | *(on `external`, only with `--facilitator` and `--facilitator-key`; otherwise not applicable)* Fee payer or rent payer in a forbidden position | — | Refused (`payer_misuse`) |
  | 19 | *(on `external`, only with `--facilitator` and `--facilitator-key`; otherwise not applicable)* `/verify` of a valid open | — | No change on-chain |
  | 20 | A session opened directly on-chain with the gate's terms but another mint (S5) | — | `403` on connect; not adopted |

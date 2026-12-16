@@ -197,13 +197,15 @@ pnpm stint claim --keypair <keypair> [--wallet <address>] [--session <address>] 
   when that lets it be paid one of the other party's that is past its deadline.
 - If the vault is frozen, it can pay nothing, but still recreates the closed account of a wallet that is owed a share, so
   that the deadline no longer counts.
-- It never sends a claim that would pay the wallet's own share to the other party, which is what any claim does past the
-  deadline of an account that cannot receive. Nor does it in the last 5 minutes before that deadline: a transaction stays
-  valid for over a minute, so a claim sent before it can land after it. It says so, and whether `--replace-frozen` can help.
+- It never sends a claim that would pay the share of the wallet, or of the keypair, to the other party, which is what any
+  claim does past the deadline of an account that cannot receive. Nor does it in the last 5 minutes before that deadline:
+  a transaction stays valid for over a minute, so a claim sent before it can land after it. It says so, and whether
+  `--replace-frozen` can help.
 - It reads the chain's clock again for each session, since the claims before it take time.
 - If nothing can be paid, it says why (which account is frozen or closed, and until when the share waits for it), and
   sends nothing for that session. Past a deadline, what blocks a share can be the account of the other party, which may be
-  owed nothing: the command names that account too and, if it is closed, the `--wallet` that frees the session.
+  owed nothing: the command names that account too and, if it is closed, the `--wallet` that frees the session. To
+  the owner of the share, it says instead that the share goes to the other party if anyone creates that account again.
 - A claim that reports an error can still have landed, or somebody else's has. The command then says that nothing waits any
   more, and not that the wallet was paid: past the deadline, the share may have gone to the other party.
 - `--replace-frozen` closes the wallet's own frozen account, creates it again and claims, in one transaction. It needs
