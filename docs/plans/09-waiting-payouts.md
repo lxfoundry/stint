@@ -7102,5 +7102,5 @@ git commit -m "Record the upgraded devnet program"
 - [ ] Scenarios 21, 27 and 28 are `required` and pass on `local`, with every earlier required scenario.
 - [ ] The program held no account before the upgrade; it is upgraded on devnet from the reviewed commit, verified against
       the verifiable build and recorded in the README; `pnpm e2e:devnet` passes twice.
-- [ ] `pnpm typecheck`, `pnpm test` and CI are green on the branch; the PR is reviewed and merged, closing #34, #65 and
-      #33.
+- [ ] `pnpm typecheck`, `pnpm test` and CI are green on the branch; the PR is reviewed and merged, which settles #65 and
+      #33. #34 stays open until part 3.
