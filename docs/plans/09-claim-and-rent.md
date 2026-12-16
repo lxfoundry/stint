@@ -63,7 +63,8 @@ Builds:
 - `readPayoutAccounts`, `claimInstruction` and `buildClaimTransaction` in the scheme package.
 - The facilitator's `recoverOnce` and its daily pass.
 - `findWaitingSessions` and `planClaim` in the client package, and `pnpm stint claim`.
-- What waits, in the answers of `stint allowance close` and of the agent's `stint_close_session`.
+- Pointers to `stint claim`, where `stint allowance close` and the agent's `stint_close_session` say that a refund waits, and
+  where the tool can only say that another party closed the session.
 
 Leaves out:
 - A claim sponsored by the facilitator: the claimer pays its fee.
@@ -80,7 +81,7 @@ Leaves out:
 | `packages/client/src/claim.ts` | New: finds ended sessions and plans a claim |
 | `packages/client/src/command.ts` | New: what the two commands share, moved from `allowance-command.ts` |
 | `packages/client/src/claim-command.ts`, `src/cli.ts` | New: `stint claim` |
-| `packages/client/src/allowance-command.ts`, `src/tools.ts` | Say what waits after a close, and where to look when another party closed |
+| `packages/client/src/allowance-command.ts`, `src/tools.ts` | Point to `stint claim` when a refund waits, or may wait |
 | `e2e/test/claim.test.ts` | New: a planned claim and the recovery on the local stack |
 | `README.md`, `docs/plans/README.md`, `docs/specs/waiting-payouts.md` | The docs |
 
@@ -1743,9 +1744,9 @@ In `packages/client/src/index.ts`:
 ```diff
 --- a/packages/client/src/index.ts
 +++ b/packages/client/src/index.ts
-@@ -32,5 +32,6 @@ export {
-   type TopUpInput,
+@@ -33,5 +33,6 @@ export {
    type TopUpOutput,
+   type WaitingOutput,
  } from "./tools.js";
 +export { findWaitingSessions, planClaim, type ClaimOptions, type ClaimPlan, type PartyAccount, type WaitingShare } from "./claim.js";
  export { OwnerCloseError, findOwnerSessions, ownerCloseInstruction } from "./owner-close.js";
@@ -1759,7 +1760,7 @@ pnpm --filter @lxfoundry/stint-client test
 pnpm --filter @lxfoundry/stint-e2e test claim
 ```
 
-Expected: PASS, 211 tests in the client and 2 in the end-to-end file.
+Expected: PASS, 215 tests in the client and 2 in the end-to-end file.
 
 - [ ] **Step 6: Commit (commit level)**
 
@@ -2127,21 +2128,17 @@ In `packages/client/test/allowance-command.test.ts`:
 ```diff
 --- a/packages/client/test/allowance-command.test.ts
 +++ b/packages/client/test/allowance-command.test.ts
-@@ -1,7 +1,6 @@
+@@ -1,7 +1,5 @@
  import {
 -  createKeyPairSignerFromPrivateKeyBytes,
    generateKeyPairSigner,
 -  getAddressEncoder,
-+  getBase58Decoder,
+   getBase58Decoder,
    getSolanaErrorFromJsonRpcError,
    type Address,
-   type Instruction,
-@@ -16,20 +15,18 @@ import {
-   identifySubscriptionsInstruction,
-   parseRevokeSubscriptionAuthorityInstruction,
+@@ -19,18 +17,16 @@ import {
  } from "@lxfoundry/stint-subscriptions-client";
--import { parseCloseInstruction } from "@lxfoundry/stint-program-client";
-+import { EVENT_IX_TAG, CloseKind, STINT_PROGRAM_ADDRESS, getClosedEventEncoder, parseCloseInstruction } from "@lxfoundry/stint-program-client";
+ import { CloseKind, EVENT_IX_TAG, STINT_PROGRAM_ADDRESS, getClosedEventEncoder, parseCloseInstruction } from "@lxfoundry/stint-program-client";
  import { USDC_DEVNET } from "@lxfoundry/stint-x402";
 -import { DEVNET_GENESIS_HASH, runAllowanceCommand } from "../src/allowance-command.js";
 +import { runAllowanceCommand } from "../src/allowance-command.js";
@@ -2162,47 +2159,24 @@ In `packages/client/test/allowance-command.test.ts`:
  
  function harness(genesis = DEVNET_GENESIS_HASH, accounts: ReadonlyMap<Address, { readonly owner: Address; readonly data: Uint8Array }> = new Map()) {
    const sent: Instruction[][] = [];
-@@ -228,6 +225,40 @@ describe("stint allowance (spec §10.1)", () => {
-       expect(h.printed.join("\n")).toMatch(/revoke/);
+@@ -241,7 +237,7 @@ describe("stint allowance (spec §10.1)", () => {
+         owed: 8_000n,
+         refunded: 0n,
+         redirected: 0n,
+-        closedBy: owner.address as Address,
++        closedBy: owner.address,
+         paidUntil: 1_800_000_030n,
+         at,
+         receiverWaiting: 0n,
+@@ -262,7 +258,7 @@ describe("stint allowance (spec §10.1)", () => {
+       });
+       expect(code).toBe(0);
+       expect(h.printed).toContain(
+-        `22000 base units could not be refunded, because a token account is closed or frozen: they wait for a claim, and the seller may be able to claim them ${from}`,
++        `22000 base units could not be refunded, because a token account is closed or frozen. Run \`stint claim\`: it says which, and pays them or keeps them yours if it can. The seller may be able to claim them ${from}`,
+       );
      });
  
-+    it("says that a refund waits, and until when nobody else can claim it, when the owner's account could not be paid", async () => {
-+      const { owner, agent, mine1, h } = await setUp();
-+      const event = getClosedEventEncoder().encode({
-+        session: mine1,
-+        kind: CloseKind.Standard,
-+        claimed: 0n,
-+        owed: 8_000n,
-+        refunded: 0n,
-+        redirected: 0n,
-+        closedBy: owner.address,
-+        paidUntil: 1_800_000_030n,
-+        at: 1_800_000_008n,
-+        receiverWaiting: 0n,
-+        refundWaiting: 22_000n,
-+        waitsUntil: 1_802_592_008n,
-+      });
-+      const data = getBase58Decoder().decode(Uint8Array.from([...EVENT_IX_TAG, ...event]));
-+      const close = {
-+        transaction: { message: { accountKeys: [STINT_PROGRAM_ADDRESS], instructions: [] } },
-+        meta: { err: null, innerInstructions: [{ index: 0, instructions: [{ programIdIndex: 0, accounts: [], data }] }] },
-+      };
-+      const deps = h.deps(owner.json);
-+      const rpc = { ...deps.rpc, getTransaction: () => ({ send: async () => close }) } as unknown as Rpc<SolanaRpcApi>;
-+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", mine1], {
-+        ...deps,
-+        rpc,
-+        send: async () => getBase58Decoder().decode(new Uint8Array(64).fill(7)),
-+      });
-+      expect(code).toBe(0);
-+      expect(h.printed).toContain(
-+        "22000 base units could not be refunded: a token account is closed or frozen. Run `stint claim` before 2027-02-14T08:00:08.000Z: it says which, and pays them or keeps them yours if it can",
-+      );
-+    });
-+
-     it("closes only the session named by --session", async () => {
-       const { owner, agent, mine2, h } = await setUp();
-       const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", mine2], h.deps(owner.json));
 ```
 
 - [ ] **Step 2: Run them to verify they fail**
@@ -2269,7 +2243,7 @@ export function describeFailure(error: unknown): string[] {
 }
 ```
 
-`stint allowance close` also says, from now on, what its close left waiting. In
+`stint allowance close` says what its close left waiting since part 2. From now on it also says how to collect it. In
 `packages/client/src/allowance-command.ts`:
 
 ```diff
@@ -2287,12 +2261,9 @@ export function describeFailure(error: unknown): string[] {
  } from "@solana/kit";
  import {
    allowanceAccounts,
-@@ -14,22 +12,11 @@ import {
-   grantInstructions,
-   revokeInstructions,
+@@ -16,20 +14,9 @@ import {
  } from "@lxfoundry/stint-subscriptions-client";
--import { USDC_DEVNET, redactUrls } from "@lxfoundry/stint-x402";
-+import { USDC_DEVNET, fetchClosedEvent, redactUrls, waitingOf } from "@lxfoundry/stint-x402";
+ import { USDC_DEVNET, fetchClosedEvent, redactUrls, waitingOf } from "@lxfoundry/stint-x402";
  import { readAllowance } from "./allowance.js";
 -import { parseKeyFile } from "./keypair.js";
 +import { DEVNET_GENESIS_HASH, describeFailure, readKeypair, type CommandDeps } from "./command.js";
@@ -2355,36 +2326,27 @@ export function describeFailure(error: unknown): string[] {
  /**
   * `stint allowance grant | revoke | status | close` (spec §10.1). Devnet only: it checks the node's genesis hash before it sends
   * anything. The owner signs and pays the fee and the rent of the grant's accounts. Returns the exit code; problems are
-@@ -210,6 +161,21 @@ async function closedMeanwhile(rpc: Rpc<SolanaRpcApi>, session: Address): Promis
+@@ -210,7 +161,10 @@ async function closedMeanwhile(rpc: Rpc<SolanaRpcApi>, session: Address): Promis
    }
  }
  
+-/** Says what a close left waiting, if anything (spec §4.3). A read that fails says nothing: the close has landed. */
 +/**
 + * Says what a close left waiting, if anything (spec §4.3). A read that fails says nothing: the close has landed, and
 + * `stint claim --list` finds the share.
 + */
-+async function printWaiting(deps: CommandDeps, session: Address, signature: string): Promise<void> {
-+  const event = await fetchClosedEvent(deps.rpc, signature, { attempts: 5, delayMs: 400 }).catch(() => undefined);
-+  const waiting = event && waitingOf(event);
-+  if (!waiting) return;
-+  const until = new Date(waiting.until * 1000).toISOString();
-+  if (waiting.refund !== "0") {
-+    deps.print(`${waiting.refund} base units could not be refunded: a token account is closed or frozen. Run \`stint claim\` before ${until}: it says which, and pays them or keeps them yours if it can`);
-+  }
-+  if (waiting.receiver !== "0") deps.print(`${waiting.receiver} base units wait for the seller, whose account is closed or frozen`);
-+}
-+
- /**
-  * `stint allowance close`: ends the agent's sessions that the owner funds, before their paid time runs out (spec §4.3,
-  * §10.1). Each is a `Standard` close signed by the owner as refund owner, in its own transaction, whose fee the owner
-@@ -242,6 +208,7 @@ async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Add
-       closed += 1;
-       deps.print(`closed: session ${target}`);
-       deps.print(`transaction ${signature}`);
-+      await printWaiting(deps, target, signature);
-     } catch (error) {
-       // Another close came first (the gate's, the sweeper's or the agent's): nothing is left to do.
-       if (error instanceof OwnerCloseError && error.reason === "closed") {
+ async function printWaiting(deps: CommandDeps, signature: string): Promise<void> {
+   const event = await fetchClosedEvent(deps.rpc, signature, { attempts: 5, delayMs: 400 }).catch(() => undefined);
+   const waiting = event && waitingOf(event);
+@@ -218,7 +172,7 @@ async function printWaiting(deps: CommandDeps, signature: string): Promise<void>
+   if (waiting.refund !== "0") {
+     // What a session that ended at or after `paid_until` leaves has no deadline.
+     const from = event.at < event.paidUntil ? `from ${new Date(waiting.until * 1000).toISOString()} on` : "at any time";
+-    deps.print(`${waiting.refund} base units could not be refunded, because a token account is closed or frozen: they wait for a claim, and the seller may be able to claim them ${from}`);
++    deps.print(`${waiting.refund} base units could not be refunded, because a token account is closed or frozen. Run \`stint claim\`: it says which, and pays them or keeps them yours if it can. The seller may be able to claim them ${from}`);
+   }
+   if (waiting.receiver !== "0") deps.print(`${waiting.receiver} base units wait for the seller, whose account is closed or frozen`);
+ }
 ```
 
 - [ ] **Step 4: The command**
@@ -2598,7 +2560,7 @@ In `packages/client/src/cli.ts`:
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run the command of Step 2. Expected: PASS, 229 tests.
+Run the command of Step 2. Expected: PASS, 232 tests.
 
 - [ ] **Step 6: Commit (commit level)**
 
@@ -2611,16 +2573,16 @@ git commit -m "Add stint claim, which collects what waits in ended sessions"
 
 ---
 
-### Task 4: Tell the agent that a refund waits
+### Task 4: Tell the agent how a refund that waits is collected
 
 **Files:**
-- Modify: `packages/client/src/{tools,index}.ts`
+- Modify: `packages/client/src/tools.ts`
 - Test: `packages/client/test/tools.test.ts`
 
 **Interfaces:**
-- Consumes: `CloseReceipt.waiting` (part 2).
-- Produces: `CloseOutput.waiting?: WaitingOutput`, with `WaitingOutput = { refund: string; receiver: string; until:
-  string; note: string }`, `until` in ISO 8601. The MCP server returns the tool's output as it is, so it needs no change.
+- Consumes: `CloseOutput.waiting?: WaitingOutput`, with its `note` (part 2).
+- Produces: no new type. The note names `stint claim`, and so do the errors for a session that another party closed. The MCP
+  server returns both as they are, so it needs no change.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2629,40 +2591,28 @@ In `packages/client/test/tools.test.ts`:
 ```diff
 --- a/packages/client/test/tools.test.ts
 +++ b/packages/client/test/tools.test.ts
-@@ -122,6 +122,50 @@ describe("session tools (spec §9.5)", () => {
+@@ -122,7 +122,7 @@ describe("session tools (spec §9.5)", () => {
      expect(await tools.stint_close_session.run({ sessionId: opened.sessionId })).toEqual({ transaction: "sig" });
    });
  
+-  it("tells the agent that its refund waits, who can claim it and until when, and that a seller's share needs nothing from it", async () => {
 +  it("tells the agent that its refund waits, how to collect it and until when, and that a seller's share needs nothing from it", async () => {
-+    const buyer = await generateKeyPairSigner();
-+    const testGate = (gate = await startTestGate(buyer.address));
-+    const client = createStintClient({
-+      signer: buyer,
-+      policy: { maxRate: 1_000n, maxPerSession: 100_000n, budget: { amount: 100_000n, periodSeconds: 3_600 } },
-+    });
-+    const { tools } = createSessionTools(client);
-+    const open = () => tools.stint_open_session.run({ url: testGate.url, seconds: 30, reason: "test" });
-+
-+    gate.waits = { receiver: 0n, refund: 22_000n };
-+    expect(await tools.stint_close_session.run({ sessionId: (await open()).sessionId })).toEqual({
-+      paid: "8000",
-+      refunded: "0",
-+      transaction: "sig",
-+      waiting: {
-+        refund: "22000",
-+        receiver: "0",
-+        until: "2027-02-14T08:00:08.000Z",
+     const buyer = await generateKeyPairSigner();
+     const testGate = (gate = await startTestGate(buyer.address));
+     const client = createStintClient({
+@@ -141,7 +141,7 @@ describe("session tools (spec §9.5)", () => {
+         refund: "22000",
+         receiver: "0",
+         until: "2027-02-14T08:00:08.000Z",
+-        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*The owner of that account can claim them[\s\S]*From 2027-02-14T08:00:08\.000Z on, the seller/),
 +        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*stint claim[\s\S]*From 2027-02-14T08:00:08\.000Z on, the seller/),
-+      },
-+    });
-+
-+    gate.waits = { receiver: 8_000n, refund: 0n };
-+    expect(await tools.stint_close_session.run({ sessionId: (await open()).sessionId })).toMatchObject({
-+      refunded: "22000",
-+      waiting: { note: expect.stringMatching(/needs nothing from you/) },
-+    });
-+  });
-+
+       },
+     });
+ 
+@@ -152,6 +152,20 @@ describe("session tools (spec §9.5)", () => {
+     });
+   });
+ 
 +  it.each([
 +    ["the gate dropped its connection with 4410", 4410, "The session was closed (4410)"],
 +    ["its close finds it closed already", 4503, "The session is already closed"],
@@ -2686,7 +2636,7 @@ In `packages/client/test/tools.test.ts`:
 
 Run: `pnpm --filter @lxfoundry/stint-client test tools`
 
-Expected: FAIL, 3 tests: the output has no `waiting`, and the errors do not point to `stint claim`.
+Expected: FAIL, 3 tests: neither the note nor the errors point to `stint claim`.
 
 - [ ] **Step 3: Implement**
 
@@ -2695,61 +2645,23 @@ In `packages/client/src/tools.ts`:
 ```diff
 --- a/packages/client/src/tools.ts
 +++ b/packages/client/src/tools.ts
-@@ -1,5 +1,5 @@
- import type { WebSocket } from "ws";
--import { StintError, type CloseReceipt, type StintClient, type StintSession } from "./client.js";
-+import { StintError, type CloseReceipt, type StintClient, type StintSession, type WaitingShares } from "./client.js";
- 
- export class ToolError extends Error {
-   override name = "ToolError";
-@@ -40,10 +40,19 @@ export interface ReceiveOutput {
- export interface CloseInput {
-   readonly sessionId: string;
- }
--/** `paid` and `refunded` are absent when the close is confirmed but its amounts could not be read. */
-+/** What a close could not pay, in base units, and what to do about a refund that waits. */
-+export interface WaitingOutput {
-+  readonly refund: string;
-+  readonly receiver: string;
-+  /** ISO 8601. */
-+  readonly until: string;
-+  readonly note: string;
-+}
-+/** `paid` and `refunded` are absent when the close is confirmed but its amounts could not be read; `waiting`, when nothing waits. */
- export interface CloseOutput {
-   readonly paid?: string;
-   readonly refunded?: string;
-+  readonly waiting?: WaitingOutput;
-   readonly transaction: string;
- }
- 
-@@ -131,6 +140,18 @@ const strict = (properties: Record<string, unknown>, required: string[]) => ({
- const sessionIdSchema = { type: "string", description: "The session's address, from stint_open_session" };
- const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
- 
-+function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOutput {
-+  const date = new Date(until * 1000).toISOString();
-+  const note =
-+    refund > 0n
+@@ -144,11 +144,14 @@ function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOut
+   const date = new Date(until * 1000).toISOString();
+   const note =
+     refund > 0n
+-      ? `The session is closed, but ${refund} base units could not be refunded: the account the deposit came from, or the session's vault, is closed or frozen. The owner of that account can claim them once it can receive them, and must create it again if it is closed. From ${date} on, the seller may be able to claim them instead.`
 +      ? `The session is closed, but ${refund} base units could not be refunded: the account the deposit came from, or the session's vault, is closed or frozen. The owner of that account must run \`stint claim\`, which says which it is, and collects them once it can. From ${date} on, the seller may be able to claim them instead.`
-+      : "The session is closed. The seller could not be paid yet, because its account is closed or frozen: this needs nothing from you.";
-+  return { refund: refund.toString(), receiver: receiver.toString(), until: date, note };
-+}
-+
+       : "The session is closed. The seller could not be paid yet, because its account is closed or frozen: this needs nothing from you.";
+   return { refund: refund.toString(), receiver: receiver.toString(), until: date, note };
+ }
+ 
 +/** What a tool adds when it can only say that another party closed the session. */
 +const REFUND_MAY_WAIT = "If a refund is missing, `stint claim --list` shows the owner of the account the deposit came from whether it waits";
 +
  /** The close codes a gate sends only once the session is over on chain (spec §7.4), and what a tool says about each. */
  const ENDED_BY_GATE: ReadonlyMap<number, string> = new Map([
    [4402, "The session has ended: the paid time ran out (4402)"],
-@@ -402,17 +423,20 @@ export function createSessionTools(client: StintClient): SessionTools {
-       stint_close_session: {
-         name: "stint_close_session",
-         description:
--          "Closes the session as soon as your task is done: the seller is paid for the time used and the rest of the deposit is refunded.",
-+          "Closes the session as soon as your task is done: the seller is paid for the time used and the rest of the deposit is refunded. If the answer has `waiting`, tell the user what its note says.",
-         inputSchema: strict({ sessionId: sessionIdSchema }, ["sessionId"]),
-         async run(input) {
+@@ -426,8 +429,10 @@ export function createSessionTools(client: StintClient): SessionTools {
            const state = get(input.sessionId);
            // A close of the buyer's own in flight is answered with its receipt, even when the gate's 4410 arrives before it.
            const ended = state.closing ? undefined : endedByGate(state);
@@ -2762,30 +2674,11 @@ In `packages/client/src/tools.ts`:
            return {
              ...(receipt.paid === undefined ? {} : { paid: receipt.paid.toString() }),
              ...(receipt.refunded === undefined ? {} : { refunded: receipt.refunded.toString() }),
-+            ...(receipt.waiting === undefined ? {} : { waiting: describeWaiting(receipt.waiting) }),
-             transaction: receipt.transaction,
-           };
-         },
-```
-
-In `packages/client/src/index.ts`:
-
-```diff
---- a/packages/client/src/index.ts
-+++ b/packages/client/src/index.ts
-@@ -31,6 +31,7 @@ export {
-   type Tool,
-   type TopUpInput,
-   type TopUpOutput,
-+  type WaitingOutput,
- } from "./tools.js";
- export { findWaitingSessions, planClaim, type ClaimOptions, type ClaimPlan, type PartyAccount, type WaitingShare } from "./claim.js";
- export { OwnerCloseError, findOwnerSessions, ownerCloseInstruction } from "./owner-close.js";
 ```
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `pnpm --filter @lxfoundry/stint-client test`. Expected: PASS, 232 tests.
+Run: `pnpm --filter @lxfoundry/stint-client test`. Expected: PASS, 234 tests.
 
 - [ ] **Step 5: Commit (commit level)**
 
@@ -2793,7 +2686,7 @@ Run `pnpm typecheck && pnpm test`, then `pnpm e2e:local --only=1,22`. Expected: 
 
 ```bash
 git add packages/client
-git commit -m "Tell the agent what a close left waiting, and how its owner collects it"
+git commit -m "Tell the agent how the owner of a refund that waits collects it"
 ```
 
 ---
