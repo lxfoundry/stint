@@ -7031,7 +7031,8 @@ running one, and anyone's claim then pays the buyer's share to the seller. So th
 would have to be before any downgrade, with every waiting share claimed. While one cannot be claimed, correct the program
 with another upgrade instead. No devnet run may be in progress, from this checkout or any other.
 
-Build first, so that the check below is recent when the upgrade is sent: `anchor build --verifiable`.
+Build first, from the commit that will be merged and not from the checkout of `main` used below, so that the check below
+is recent when the upgrade is sent: `anchor build --verifiable`.
 
 1. Stop every seller deployed on devnet, so that no session opens.
 2. Close the sessions that are open, **from a checkout of `main` as it is before this branch**. This branch's tools look for
