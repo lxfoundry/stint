@@ -1,6 +1,7 @@
 import { address, type Address, type TransactionSigner } from "@solana/kit";
 import { CloseKind, STINT_PROGRAM_ADDRESS, type Session } from "@lxfoundry/stint-program-client";
 import { isAddressText, isBlockhashText, isRecord, isU32, isU64String } from "./guards.js";
+import type { CloseAmounts } from "./payouts.js";
 import { buildCloseTransaction } from "./transactions.js";
 
 /**
@@ -38,7 +39,7 @@ export interface CloseInfo {
 
 /** The facilitator's answer to `POST /close` (spec §6.1). The amounts are absent when the close's `Closed` event cannot be read. */
 export type SponsoredCloseResponse =
-  | { readonly success: true; readonly transaction: string; readonly paid?: string; readonly refunded?: string }
+  | ({ readonly success: true; readonly transaction: string } & Partial<CloseAmounts>)
   | { readonly success: false; readonly errorReason: string; readonly errorMessage?: string; readonly transaction: string };
 
 /** The stored fields a close needs nothing of: the layout's own, and those that only an ended session uses. */

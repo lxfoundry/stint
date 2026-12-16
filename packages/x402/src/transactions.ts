@@ -166,7 +166,7 @@ export interface BuildCloseInput {
   readonly kind?: CloseKind;
 }
 
-/** The `close` layout of spec §5.3, without a recreated `receiver_token`. */
+/** The `close` layout of spec §5.3. */
 export async function buildCloseTransaction(input: BuildCloseInput): Promise<string> {
   const { stored } = input;
   const instruction = getCloseInstruction({

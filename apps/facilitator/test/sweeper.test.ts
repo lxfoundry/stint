@@ -211,7 +211,7 @@ describe("the sweeper (spec §6.4)", () => {
   const sweeper = (clock: () => number = () => PAID_UNTIL_MS) =>
     createSweeper({ ctx, scanRpc: fake.scanRpc, clock, log: (entry) => logs.push(entry) });
 
-  const sessionData = (options: { rentPayer?: Address; deposited?: bigint; startedAt?: bigint }): Uint8Array =>
+  const sessionData = (options: { rentPayer?: Address; deposited?: bigint; startedAt?: bigint; endedAt?: bigint; receiverWaiting?: bigint }): Uint8Array =>
     Uint8Array.from(
       getSessionEncoder().encode({
         version: 2,
@@ -229,8 +229,8 @@ describe("the sweeper (spec §6.4)", () => {
         startedAt: options.startedAt ?? STARTED_AT,
         deposited: options.deposited ?? 30_000n,
         claimed: 0n,
-        endedAt: 0n,
-        receiverWaiting: 0n,
+        endedAt: options.endedAt ?? 0n,
+        receiverWaiting: options.receiverWaiting ?? 0n,
         closedClaimSeconds: 2_592_000,
         frozenClaimSeconds: 31_536_000,
       }),
@@ -260,6 +260,8 @@ describe("the sweeper (spec §6.4)", () => {
             { dataSize: 274n },
             { memcmp: { offset: 0n, bytes: getBase58Decoder().decode(SESSION_DISCRIMINATOR), encoding: "base58" } },
             { memcmp: { offset: 178n, bytes: rentPayer.address, encoding: "base58" } },
+            // `ended_at` is 0: the session is running.
+            { memcmp: { offset: 250n, bytes: "11111111", encoding: "base58" } },
           ],
         },
       },
@@ -296,6 +298,20 @@ describe("the sweeper (spec §6.4)", () => {
     expect(tx.blockhash).toBe(BLOCKHASH);
     expect(new Set(tx.signers)).toEqual(new Set([feePayer.address, rentPayer.address]));
     expect(tx.signed).toEqual(new Set([feePayer.address, rentPayer.address]));
+  });
+
+  it("leaves a session that a close has ended alone, though its account stays while a share waits", async () => {
+    const ended = (await generateKeyPairSigner()).address;
+    fake.node.accounts.set(ended, sessionData({ endedAt: STARTED_AT + 8n, receiverWaiting: 8_000n }));
+
+    expect(await sweeper().sweepOnce()).toEqual({ closed: [], failed: [] });
+    expect(fake.node.reads).toEqual([]);
+
+    // A scan endpoint that does not apply the filters changes nothing: the account read says that the session has ended.
+    fake.node.ignoreFilters = true;
+    expect(await sweeper().sweepOnce()).toEqual({ closed: [], failed: [] });
+    expect(fake.node.reads).toEqual([ended]);
+    expect(fake.node.sent).toEqual([]);
   });
 
   it("leaves a session that has not expired alone", async () => {
@@ -349,6 +365,16 @@ describe("the sweeper (spec §6.4)", () => {
     const session = await addSession();
     fake.node.refuse.add(session);
     fake.node.onRefused = () => void fake.node.accounts.delete(session); // the gate's close landed first
+
+    expect(await sweeper().sweepOnce()).toEqual({ closed: [], failed: [] });
+
+    expect(logs).toEqual([]);
+  });
+
+  it("skips a session whose close failed because another close ended it meanwhile, its account staying for a share that waits", async () => {
+    const session = await addSession();
+    fake.node.refuse.add(session);
+    fake.node.onRefused = () => void fake.node.accounts.set(session, sessionData({ endedAt: STARTED_AT + 30n }));
 
     expect(await sweeper().sweepOnce()).toEqual({ closed: [], failed: [] });
 

@@ -72,13 +72,13 @@ function fakeRpc(node: Node): Rpc<SolanaRpcApi> {
   return rpc as unknown as Rpc<SolanaRpcApi>;
 }
 
-function tokenAccount(owner: Address): { owner: Address; data: Uint8Array } {
+function tokenAccount(owner: Address, state = AccountState.Initialized): { owner: Address; data: Uint8Array } {
   const data = getTokenEncoder().encode({
     mint: MINT,
     owner,
     amount: 0n,
     delegate: none(),
-    state: AccountState.Initialized,
+    state,
     isNative: none(),
     delegatedAmount: 0n,
     closeAuthority: none(),
@@ -233,6 +233,18 @@ describe("verifyPayment (spec §5.4)", () => {
       expect(node.simulated).toBe(0);
     });
 
+    it("refuses a payTo whose token account is frozen: its share of the session would wait, and the rent with it", async () => {
+      await resetNode();
+      const payTo = offer.payTo as Address;
+      node.accounts.set(await associatedTokenAddress(payTo, MINT), tokenAccount(payTo, AccountState.Frozen));
+      expect(await verifyPayment(ctx, await openPayload(), offer)).toMatchObject({
+        ok: false,
+        reason: "invalid_terms",
+        message: "payTo's token account for the asset is frozen",
+      });
+      expect(node.simulated).toBe(0);
+    });
+
     it("refuses an expired blockhash without simulating", async () => {
       await resetNode();
       node.blockhashValid = false;
@@ -334,7 +346,7 @@ describe("verifyPayment (spec §5.4)", () => {
     let session: Address;
     let closer: KeyPairSigner;
 
-    const storedSession = (overrides: { rate?: bigint } = {}) => ({
+    const storedSession = (overrides: { rate?: bigint; endedAt?: bigint } = {}) => ({
       owner: STINT_PROGRAM_ADDRESS,
       data: Uint8Array.from(
         getSessionEncoder().encode({
@@ -353,7 +365,7 @@ describe("verifyPayment (spec §5.4)", () => {
           startedAt: 1_800_000_000n,
           deposited: 30_000n,
           claimed: 0n,
-          endedAt: 0n,
+          endedAt: overrides.endedAt ?? 0n,
           receiverWaiting: 0n,
           closedClaimSeconds: 2_592_000,
           frozenClaimSeconds: 31_536_000,
@@ -395,6 +407,13 @@ describe("verifyPayment (spec §5.4)", () => {
       expect(await verifyPayment(ctx, await closePayload(), closeRequirements)).toMatchObject({ ok: false, reason: "unknown_session" });
     });
 
+    it("refuses a session that a close has ended, as one that does not exist, though its account stays while a share waits", async () => {
+      await resetNode();
+      node.accounts.set(session, storedSession({ endedAt: 1_800_000_008n }));
+      expect(await verifyPayment(ctx, await closePayload(), closeRequirements)).toMatchObject({ ok: false, reason: "unknown_session" });
+      expect(node.simulated).toBe(0);
+    });
+
     it("refuses a session whose terms differ from the requirements", async () => {
       await resetNode();
       node.accounts.set(session, storedSession({ rate: 999n }));
@@ -429,7 +448,7 @@ describe("verifyPayment (spec §5.4)", () => {
     /** The session opened at 1,800,000,000 with 30,000 at 1,000 per second: paid until 1,800,000,030. */
     const STARTED_AT = 1_800_000_000n;
 
-    const storedSession = (overrides: { rate?: bigint; deposited?: bigint; refundOwner?: Address } = {}) => ({
+    const storedSession = (overrides: { rate?: bigint; deposited?: bigint; refundOwner?: Address; endedAt?: bigint } = {}) => ({
       owner: STINT_PROGRAM_ADDRESS,
       data: Uint8Array.from(
         getSessionEncoder().encode({
@@ -448,7 +467,7 @@ describe("verifyPayment (spec §5.4)", () => {
           startedAt: STARTED_AT,
           deposited: overrides.deposited ?? 30_000n,
           claimed: 0n,
-          endedAt: 0n,
+          endedAt: overrides.endedAt ?? 0n,
           receiverWaiting: 0n,
           closedClaimSeconds: 2_592_000,
           frozenClaimSeconds: 31_536_000,
@@ -467,7 +486,7 @@ describe("verifyPayment (spec §5.4)", () => {
     };
 
     /** A node holding the session, with the facilitator's clock 5 s into it: 25 s before the end of its paid time. */
-    const withSession = async (overrides: { rate?: bigint; deposited?: bigint; refundOwner?: Address } = {}) => {
+    const withSession = async (overrides: { rate?: bigint; deposited?: bigint; refundOwner?: Address; endedAt?: bigint } = {}) => {
       await resetNode();
       node.accounts.set(session, storedSession(overrides));
       at(5);
@@ -500,6 +519,12 @@ describe("verifyPayment (spec §5.4)", () => {
     it("refuses a session that does not exist", async () => {
       await resetNode();
       at(5);
+      expect(await verifyPayment(ctx, await topUpPayload(), topUpOffer)).toMatchObject({ ok: false, reason: "unknown_session" });
+      expect(node.simulated).toBe(0);
+    });
+
+    it("refuses a session that a close has ended, as one that does not exist", async () => {
+      await withSession({ endedAt: 1_800_000_004n });
       expect(await verifyPayment(ctx, await topUpPayload(), topUpOffer)).toMatchObject({ ok: false, reason: "unknown_session" });
       expect(node.simulated).toBe(0);
     });

@@ -10,12 +10,14 @@ import {
   STINT_PROGRAM_ADDRESS,
   StintInstruction,
   decodeSession,
+  hasEnded,
   identifyStintInstruction,
   parseCloseInstruction,
   type Session,
 } from "@lxfoundry/stint-program-client";
 import {
   checkCloseTransaction,
+  closeAmountsOf,
   fetchClosedEvent,
   inspectTransaction,
   readUntilFound,
@@ -35,13 +37,15 @@ export const DEFAULT_CLOSE_INFO_TTL_MS = 2_000;
 type Lifetime = Pick<CloseInfo, "recentBlockhash" | "lastValidBlockHeight" | "blockHeight">;
 
 /**
- * The session at `session`, read at `confirmed`, or undefined if no account of the program is there. The address comes
- * from anyone, and another program's account decodes into whatever its bytes say.
+ * The running session at `session`, read at `confirmed`, or undefined if no account of the program is there, or if a close
+ * has ended the session: there is then nothing left to close (spec §4.3). The address comes from anyone, and another
+ * program's account decodes into whatever its bytes say.
  */
 async function readSession(rpc: FacilitatorContext["rpc"], session: Address): Promise<Session | undefined> {
   const account = await fetchEncodedAccount(rpc, session, { commitment: "confirmed" });
   if (!account.exists || account.programAddress !== STINT_PROGRAM_ADDRESS) return undefined;
-  return decodeSession(account).data;
+  const stored = decodeSession(account).data;
+  return hasEnded(stored) ? undefined : stored;
 }
 
 export interface CloseInfoSource {
@@ -162,18 +166,14 @@ async function submitSponsoredClose(ctx: FacilitatorContext, verified: VerifiedS
     return { success: false, errorReason: settled.errorReason ?? "simulation_failed", errorMessage: settled.errorMessage, transaction: settled.transaction };
   }
 
-  // `submitSettlement` reports `owed + redirected` only; the buyer's answer needs the claims and the refund as well.
+  // `submitSettlement` reports `owed - receiver_waiting + redirected` only; the buyer's answer needs the claims, the refund and
+  // what waits as well.
   const event = await readUntilFound(
     () => fetchClosedEvent(ctx.rpc, signature).catch(() => undefined),
     ctx.readRetry ?? DEFAULT_READ_RETRY,
   );
   if (!event) return { success: true, transaction: signature };
-  return {
-    success: true,
-    transaction: signature,
-    paid: (event.claimed + event.owed + event.redirected).toString(),
-    refunded: event.refunded.toString(),
-  };
+  return { success: true, transaction: signature, ...closeAmountsOf(event) };
 }
 
 export type SponsoredCloser = (transaction: unknown) => Promise<SponsoredCloseResponse>;
