@@ -37,6 +37,8 @@ describe("the deadlines of a waiting share (spec §4.3)", () => {
     expect(claimDeadline(expired, "refund", "closed")).toBe(1_030n);
     expect(claimDeadline(expired, "receiver", "closed")).toBe(1_040n);
     expect(claimDeadline(expired, "refund", "usable")).toBeUndefined();
+    // One second earlier, what is left is time the buyer did not use.
+    expect(claimDeadline({ ...ended, endedAt: 1_029n }, "refund", "closed")).toBe(1_039n);
   });
 
   it("give that remainder to the receiver at any time, as the program does, even by a clock that is behind the end", () => {

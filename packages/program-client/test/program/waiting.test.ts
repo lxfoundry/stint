@@ -378,7 +378,7 @@ describe("payouts that wait", () => {
   // Off chain, the claim command and the facilitator ask this before they send a claim (spec §4.3).
   describe("payoutsAt foretells what the program does", () => {
     const cases = pairs.flatMap(([receiver, refund]) =>
-      [8n, 30n].flatMap((endedAfter) => [false, true].map((vaultFrozen) => ({ receiver, refund, endedAfter, vaultFrozen }))),
+      [8n, 29n, 30n].flatMap((endedAfter) => [false, true].map((vaultFrozen) => ({ receiver, refund, endedAfter, vaultFrozen }))),
     );
 
     it.each(cases)("receiver $receiver, refund $refund, ended after $endedAfter s, vault frozen: $vaultFrozen", async (given) => {
