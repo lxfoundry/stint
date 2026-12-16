@@ -11,6 +11,7 @@ export {
   type StintClient,
   type StintSession,
   type TopUpReceipt,
+  type WaitingShares,
 } from "./client.js";
 export {
   ToolError,

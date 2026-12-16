@@ -29,6 +29,7 @@ import {
   getCloseInstruction,
   getSessionDecoder,
   getSessionSize,
+  hasEnded,
   paidUntil,
   type Session,
 } from "@lxfoundry/stint-program-client";
@@ -87,7 +88,7 @@ export const lamportsToSend = (balance: bigint, target: bigint): bigint => (bala
 
 /**
  * What the funding key holds on top of what it sends at a start: the rent of the seller's token account (2,039,280
- * lamports) and of the token accounts the clean-up may create, and the start-up's fees.
+ * lamports) and the start-up's fees.
  */
 export const FUNDING_MARGIN_LAMPORTS = 10_000_000n;
 
@@ -122,7 +123,8 @@ export interface ListedSession {
 /**
  * The sessions a start-up closes: those this deployment opened (its rent payer) for its gate (its receiver authorizer)
  * whose paid time has not run out. The receiver authorizer may close them before `paid_until` (spec §4.3); from then on
- * the sweeper closes them, as it closes any expired session naming the facilitator's rent payer (spec §6.4).
+ * the sweeper closes them, as it closes any expired session naming the facilitator's rent payer (spec §6.4). A session
+ * that a close has ended is not open any more, though its account stays while a share waits (spec §4.3).
  */
 export function closableAtStart(
   sessions: readonly ListedSession[],
@@ -130,7 +132,10 @@ export function closableAtStart(
   nowSeconds: bigint,
 ): Address[] {
   return sessions
-    .filter(({ stored }) => stored.rentPayer === keys.rentPayer && stored.receiverAuthorizer === keys.receiverAuthorizer && paidUntil(stored) > nowSeconds)
+    .filter(
+      ({ stored }) =>
+        !hasEnded(stored) && stored.rentPayer === keys.rentPayer && stored.receiverAuthorizer === keys.receiverAuthorizer && paidUntil(stored) > nowSeconds,
+    )
     .map(({ address }) => address);
 }
 
@@ -165,10 +170,9 @@ async function chainNow(rpc: Rpc<SolanaRpcApi>): Promise<bigint> {
 /**
  * Closes the sessions an earlier process left open (`closableAtStart`, on the chain's clock), each with a `Standard`
  * close signed by the receiver authorizer, its fee paid by the funding key: the seller is paid for the time used, the
- * buyer refunded the rest. Each is read again on `rpc` first, since `scanRpc` may be another node. Before `paid_until`
- * the close needs the buyer's refund account, and it always needs the receiver's: the same transaction first creates
- * both if they are gone, paid by the funding key, so nothing is half done (a transaction is atomic). A close that fails
- * is reported, and the session is left to the sweeper at its paid time. Never throws for one session.
+ * buyer refunded the rest. Each is read again on `rpc` first, since `scanRpc` may be another node. A share whose account
+ * is closed waits in the vault for its owner's claim (spec §4.3), so nothing is created for anyone. A close that fails is
+ * reported, and the session is left to the sweeper at its paid time. Never throws for one session.
  */
 export async function closeLeftSessions(
   rpc: Rpc<SolanaRpcApi>,
@@ -181,13 +185,10 @@ export async function closeLeftSessions(
   for (const session of closableAtStart(await listSessionsOf(scanRpc, keys.rentPayer), mine, await chainNow(rpc))) {
     try {
       const current = await fetchMaybeSession(rpc, session, { commitment: "confirmed" });
-      // Read just before the close is built: a session read as paid for that lands after `paid_until` only creates the
-      // refund account for nothing, but one read as expired is the sweeper's.
+      // Read just before the close is built: one read as expired is the sweeper's, and one read as ended is over.
       if (!current.exists || closableAtStart([{ address: session, stored: current.data }], mine, await chainNow(rpc)).length === 0) continue;
       const stored = current.data;
       await sendInstructions(rpc, funding, [
-        await getCreateAssociatedTokenIdempotentInstructionAsync({ payer: funding, owner: stored.receiver, mint: stored.mint }),
-        await getCreateAssociatedTokenIdempotentInstructionAsync({ payer: funding, owner: stored.refundOwner, mint: stored.mint }),
         getCloseInstruction({
           closer: keys.receiverAuthorizer,
           session,

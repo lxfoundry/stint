@@ -8,7 +8,7 @@ import {
   SESSION_AUTHORITY_OFFSET,
   SESSION_REFUND_OWNER_OFFSET,
   findOwnerSessions,
-  isSessionGone,
+  isSessionOver,
   ownerCloseInstruction,
 } from "../src/owner-close.js";
 import { accountsRpc } from "./accounts-rpc.js";
@@ -62,12 +62,22 @@ describe("the refund owner's close (spec §4.3, §10.1)", () => {
     });
   });
 
+  it("refuses a session that a close has ended, as already closed, though its account stays while a share waits", async () => {
+    const owner = await generateKeyPairSigner();
+    const agent = await newAddress();
+    const session = await newAddress();
+    const rpc = accountsRpc(new Map([[session, await sessionAccount({ authority: agent, refundOwner: owner.address, endedAt: 10n })]]));
+    await expect(ownerCloseInstruction(rpc, { owner, session })).rejects.toMatchObject({ reason: "closed" });
+    expect(await isSessionOver(rpc, session)).toBe(true);
+    expect(await findOwnerSessions(rpc, { owner: owner.address, agent })).toEqual([]);
+  });
+
   it("refuses a System-owned account with no data, which lamports sent to a closed session leave, as already closed", async () => {
     const owner = await generateKeyPairSigner();
     const address = await newAddress();
     const rpc = accountsRpc(new Map([[address, { owner: SYSTEM_PROGRAM, data: new Uint8Array(0) }]]));
     await expect(ownerCloseInstruction(rpc, { owner, session: address })).rejects.toMatchObject({ reason: "closed" });
-    expect(await isSessionGone(rpc, address)).toBe(true);
+    expect(await isSessionOver(rpc, address)).toBe(true);
   });
 
   it("refuses an account of the program that is not a session, without decoding it", async () => {
@@ -108,9 +118,9 @@ describe("the refund owner's close (spec §4.3, §10.1)", () => {
       [token, { owner: TOKEN_PROGRAM_ADDRESS, data: new Uint8Array(165) }],
     ]);
     const rpc = accountsRpc(accounts);
-    expect(await isSessionGone(rpc, session)).toBe(false);
-    expect(await isSessionGone(rpc, token)).toBe(false);
-    expect(await isSessionGone(rpc, await newAddress())).toBe(true);
+    expect(await isSessionOver(rpc, session)).toBe(false);
+    expect(await isSessionOver(rpc, token)).toBe(false);
+    expect(await isSessionOver(rpc, await newAddress())).toBe(true);
   });
 
   it("lists the open sessions of the agent that the owner funds, and no other", async () => {

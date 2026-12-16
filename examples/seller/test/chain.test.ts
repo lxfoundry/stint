@@ -60,7 +60,7 @@ const [A, B, C, D] = [
 /** A session of 100 s from 1,000 at 1000 base units a second, the deployment's own unless `fields` say otherwise. */
 const listed = (address: Address, fields: Partial<Session> = {}): ListedSession => ({
   address,
-  stored: { rentPayer: RENT_PAYER, receiverAuthorizer: AUTHORIZER, startedAt: 1_000n, deposited: 100_000n, rate: 1_000n, ...fields } as unknown as Session,
+  stored: { rentPayer: RENT_PAYER, receiverAuthorizer: AUTHORIZER, startedAt: 1_000n, deposited: 100_000n, rate: 1_000n, endedAt: 0n, ...fields } as unknown as Session,
 });
 
 /** An RPC that reports `genesis` as its genesis hash and answers nothing else. */
@@ -98,6 +98,10 @@ describe("the sessions the start-up closes", () => {
   it("closes the deployment's own sessions that are still paid for, and leaves the rest to the sweeper or their owner", () => {
     const sessions = [listed(A), listed(B, { startedAt: 900n }), listed(C, { rentPayer: OTHER }), listed(D, { receiverAuthorizer: OTHER })];
     expect(closableAtStart(sessions, { rentPayer: RENT_PAYER, receiverAuthorizer: AUTHORIZER }, 1_050n)).toEqual([A]);
+  });
+
+  it("leaves alone a session that a close has ended, whose account stays while a share waits", () => {
+    expect(closableAtStart([listed(A, { endedAt: 1_040n })], { rentPayer: RENT_PAYER, receiverAuthorizer: AUTHORIZER }, 1_050n)).toEqual([]);
   });
 
   it("leaves a session alone from its paid_until on", () => {
@@ -294,7 +298,7 @@ describe("the sessions the start-up finds", () => {
 describe("the start-up close", () => {
   const signers = async () => ({ funding: await generateKeyPairSigner(), authorizer: await generateKeyPairSigner() });
 
-  it("closes a session still paid for in one transaction: both token accounts made, then a Standard close the receiver authorizer signs, its fee paid by the funding key", async () => {
+  it("closes a session still paid for with one Standard close that the receiver authorizer signs, its fee paid by the funding key", async () => {
     const { funding, authorizer } = await signers();
     const stored = sessionBytes(RENT_PAYER, authorizer.address);
     const scan = await fakeNode({ getProgramAccounts: () => listing([[SECOND, stored]]) });
@@ -309,19 +313,8 @@ describe("the start-up close", () => {
     const [sent] = node.sent;
     expect(sent!.feePayer).toBe(funding.address);
     expect(new Set(sent!.signedBy)).toEqual(new Set([funding.address, authorizer.address]));
-    expect(sent!.instructions).toHaveLength(3);
-    const [receiverAccount, refundAccount, close] = sent!.instructions.map(complete);
-    for (const [instruction, owner] of [
-      [receiverAccount, RECEIVER],
-      [refundAccount, REFUND_OWNER],
-    ] as const) {
-      expect(addresses(parseCreateAssociatedTokenIdempotentInstruction(instruction!).accounts)).toMatchObject({
-        payer: funding.address,
-        ata: await associatedTokenAddress(owner, MINT),
-        owner,
-        mint: MINT,
-      });
-    }
+    expect(sent!.instructions).toHaveLength(1);
+    const [close] = sent!.instructions.map(complete);
     const parsed = parseCloseInstruction(close!);
     expect(parsed.programAddress).toBe(STINT_PROGRAM_ADDRESS);
     expect(parsed.data.kind).toBe(CloseKind.Standard);

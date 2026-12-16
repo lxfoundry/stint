@@ -158,6 +158,25 @@ describe("the close fallback chain (spec §9.3)", () => {
     await session[Symbol.asyncDispose](); // counted as closed: disposing it does not close it again
   });
 
+  it("reports what the sponsored close left waiting, as the gate's", async () => {
+    const session = await openSession();
+    gate.gateDown = true;
+    gate.sponsoredAnswer = {
+      success: true,
+      transaction: "sponsored-sig",
+      paid: "8000",
+      refunded: "0",
+      waiting: { refund: "22000", receiver: "0", until: 1_802_592_008 },
+    };
+    expect(await session.close()).toEqual({
+      paid: 8_000n,
+      refunded: 0n,
+      waiting: { refund: 22_000n, receiver: 0n, until: 1_802_592_008 },
+      transaction: "sponsored-sig",
+      via: "sponsored",
+    });
+  });
+
   it("says the session runs to the end of its paid time when neither the gate nor the facilitator can close it, and closes it once one can", async () => {
     const session = await openSession();
     gate.gateDown = true;
@@ -203,7 +222,7 @@ describe("the close fallback chain (spec §9.3)", () => {
 
   it.each<[number, unknown]>([
     [401, { error: "unauthorized" }],
-    [409, { error: "refund_account_closed" }],
+    [403, { error: "not_the_authority" }],
   ])("moves on to closeUrl when the gate refuses its close with %i: the later steps judge the close for themselves", async (status, body) => {
     const session = await openSession();
     gateCloseAnswers(session, status, body);
@@ -213,10 +232,10 @@ describe("the close fallback chain (spec §9.3)", () => {
 
   it("names the gate's refusal when no later step closes the session either", async () => {
     const session = await openSession();
-    gateCloseAnswers(session, 409, { error: "refund_account_closed" });
+    gateCloseAnswers(session, 403, { error: "not_the_authority" });
     gate.sponsoredAnswer = { success: false, errorReason: "simulation_failed", errorMessage: "custom program error: 0x1772", transaction: "" };
 
-    await expect(session.close()).rejects.toThrow(/the gate answered 409[\s\S]*refund_account_closed[\s\S]*simulation_failed/);
+    await expect(session.close()).rejects.toThrow(/the gate answered 403[\s\S]*not_the_authority[\s\S]*simulation_failed/);
   });
 
   it("passes over a gate that takes the close and never answers, after closeRequestTimeoutMs, and says its close may still land", async () => {
@@ -434,6 +453,14 @@ describe("the client's own close on the chain (spec §9.3, step 3)", () => {
     expect(node.sent).toEqual([]);
   });
 
+  it("takes a session that a close has ended for closed, though the chain holds its account while a share waits", async () => {
+    const node: FakeNode = { session: { ...gate.stored, endedAt: 1_800_000_008n }, lamports: 1_000_000n, sent: [] };
+    const session = await strandedSession(node);
+
+    await expect(session.close()).rejects.toMatchObject({ status: 404, message: "The session is already closed" });
+    expect(node.sent).toEqual([]);
+  });
+
   it("reports a close that the node refuses with an error answer, passes nothing on, and the session runs on", async () => {
     const refuse = { code: -32002, message: "Transaction simulation failed", data: { accounts: null, logs: [], unitsConsumed: 0, returnData: null } };
     const node: FakeNode = { session: gate.stored, lamports: 1_000_000n, refuse, sent: [] };
@@ -543,7 +570,26 @@ describe("the client's own close on the chain (spec §9.3, step 3)", () => {
     const { session } = await bothClosesPending(node);
     node.landed = fakeSignature(3); // the gate's end close, say: neither pending close landed
 
-    await expect(session.close()).rejects.toMatchObject({ status: 404, message: "The session is already closed" });
+    await expect(session.close()).rejects.toMatchObject({
+      status: 404,
+      message: "The session is already closed: paid 8000, refunded 22000",
+      body: { paid: "8000", refunded: "22000", transaction: node.landed },
+    });
+  });
+
+  it("says that the refund waits, and until when, when another party's close could not pay it", async () => {
+    const node: FakeNode = { lamports: 1_000_000n, sent: [] };
+    const session = await strandedSession(node); // the client sends no close: the chain holds no session
+    node.closed = { ...closedBy(session), refunded: 0n, refundWaiting: 22_000n, waitsUntil: 1_802_592_008n };
+    node.landed = fakeSignature(3); // the gate's idle close, say
+
+    await expect(session.close()).rejects.toMatchObject({
+      status: 404,
+      message:
+        "The session is already closed: paid 8000, refunded 0, and 22000 base units of the refund wait for a claim, because a token account is closed or frozen; from 2027-02-14T08:00:08.000Z on they may go to the seller",
+      body: { waiting: { refund: "22000", receiver: "0", until: 1_802_592_008 } },
+    });
+    expect(node.sent).toEqual([]);
   });
 
   it("returns the latest pending close, without amounts, when the list of the address's transactions cannot be read", async () => {
