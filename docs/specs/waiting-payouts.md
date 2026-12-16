@@ -97,8 +97,8 @@ a second destination.
 **`close(kind)`**: signers, kinds, accounts and the amount charged do not change. Effects:
 1. `ended_at = now`, and `receiver_waiting = owed` (section 4.2 of the system specification);
 2. pays what can be paid, by the table above, and lowers `receiver_waiting` by what left the receiver's share;
-3. if the vault is empty and not frozen, closes the vault and the session and returns their lamports to `rent_payer`; otherwise both
-   stay;
+3. if the vault is empty and not frozen, closes the vault and the session and returns their lamports to `rent_payer`;
+   otherwise both stay;
 4. emits `Closed`.
 
 On a session that has ended it fails with `SessionEnded`.
@@ -156,7 +156,7 @@ to come from that account.
 
 ## 5. Claiming
 
-**The facilitator takes no part:** it neither sponsors nor sends claims. The claimer pays the fee, 5,000 lamports, and,
+**A party claims for itself:** the facilitator does not sponsor its claim. The claimer pays the fee, 5,000 lamports, and,
 if its account was closed, the deposit of a new one, 754,475 lamports, which it gets back when it closes it. An agent
 that closed its refund account therefore needs about 0.0008 SOL to collect its refund, from its own key or from anyone
 else's: whoever pays, the money goes to the same account.
@@ -176,6 +176,29 @@ pnpm stint claim --keypair <keypair> [--wallet <address>] [--list]
 Finding the sessions takes `getProgramAccounts`, which some providers refuse: the command takes a second endpoint for
 it, as the owner's close does. The same functions are exported by the client package.
 
+### 5.1 Small amounts: the facilitator recovers its rent
+
+A share can be worth less than the fee of the claim. Neither party then has a reason to claim, and the rent would stay
+locked. The facilitator has one whatever the amount, since a claim that closes the accounts returns its rent:
+
+| Situation | Who can end it | Cost to the facilitator | What it recovers |
+|---|---|---|---|
+| The account was thawed or recreated | Either party, or the facilitator | 5,000 lamports | 1,779,325 |
+| The account is still closed after 30 days, and the other is usable | The other party, or the facilitator | 5,000 lamports | 1,779,325 |
+| The account is still closed, within the 30 days | Its owner | It waits | Later, as above |
+| Both accounts are closed after 30 days | Either owner, or the operator by hand | 759,475 lamports, one account recreated | 1,779,325 for each session it frees |
+| An account or the vault stays frozen | Nobody | It waits | Nothing until the thaw |
+
+So once a day (configurable), the sweeper lists the ended sessions that name its rent payer, reads the vault and the two
+token accounts of each, and sends a claim **when, and only when, that claim would close the accounts**. The rule needs no
+price and no minimum amount:
+- it never pays a fee without getting the rent back, so a stray token sent to a waiting session cannot make it pay;
+- the program still decides who is paid: a share owed to a closed account waits its 30 days here too;
+- it never recreates an account, since a buyer could close it again and keep the deposit.
+
+This serves the facilitator, not the parties. They may be paid by it, but nothing promises when, and a party that wants
+its money claims it.
+
 ## 6. The components
 
 **"The session has ended" no longer means "the account is gone".** It means that the account is gone, or that `ended_at`
@@ -186,7 +209,7 @@ facilitator's checks, the sweeper, the client's look-ups and the owner's close.
 |---|---|
 | Gate | The buyer's close is answered `200`, with `waiting: {refund, receiver, until}` when something waits, and connections drop with `4410`. `409 refund_account_closed` and the read of `refund_to` behind it are removed. The end timer's close no longer fails on a closed or frozen account, so it does not repeat for as long as a freeze lasts |
 | Facilitator | Refuses a top-up or a close of an ended session. The sponsored close reports what waits. It no longer recreates a closed `receiver_token`: no close needs it |
-| Sweeper | Lists only sessions with `ended_at = 0`, with one more filter in the request. No back-off and no read of accounts after a failure: a freeze does not make its close fail |
+| Sweeper | Its closes: lists only sessions with `ended_at = 0`, with one more filter in the request. No back-off and no read of accounts after a failure: a freeze does not make its close fail. Its rent: the daily pass of section 5.1, signed by Kora's fee payer alone |
 | Client | The close's result gains what waits. `claim` and the search for ended sessions are added |
 | MCP tools | `stint_close_session` says that a refund waits, why that can be, and until when |
 | Owner's close | Reports what waits; the owner claims with the command above |
@@ -205,6 +228,8 @@ clients are then updated together.
   after
   the deadline; a stray transfer after the end; `close` and `top_up` on an ended session; the rent; the invariants, as
   property tests. This is the only layer that tests the 30 days.
+- **Facilitator:** the daily pass sends a claim that closes the accounts, and none that would only pay one party or pay
+  nothing; one account still closed before and after the deadline; a frozen account; a stray token.
 - **Scenarios:**
 
 | # | Becomes |
@@ -228,6 +253,6 @@ clients are then updated together.
 
 ## 10. Limits
 
-- Rent comes back only when somebody claims. If the amounts are too small for either party to bother, the operator runs
-  the command itself with the rent payer's address, and recreates an account if one is closed.
+- When both accounts stay closed, the rent comes back only if somebody recreates one. The operator does it by hand, with
+  the command of section 5 and the rent payer's address.
 - A share owed to an account that stays frozen for ever waits for ever, and its rent with it.
