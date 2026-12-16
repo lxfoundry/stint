@@ -34,7 +34,7 @@ export interface TestGate {
   /** While set, the chain cannot return the `Closed` event of a confirmed close. */
   hideClosedEvent: boolean;
   /** What the gate's close leaves waiting, of the receiver's 8,000 and the buyer's 22,000. Default: nothing. */
-  waits: { receiver: bigint; refund: bigint };
+  waits: { receiver: bigint; refund: bigint; until?: bigint };
   /** While set, the resource cannot start: `provision()` throws, and the gate closes the session waiving the minimum. */
   provisionFails: boolean;
   /** What the facilitator answers `/verify` with. Default `{ isValid: true }`. */
@@ -173,7 +173,7 @@ export async function startTestGate(buyer: Address, onAttach: (socket: WebSocket
               redirected: 0n,
               receiverWaiting: testGate.waits.receiver,
               refundWaiting: testGate.waits.refund,
-              waitsUntil: 1_802_592_008n,
+              waitsUntil: testGate.waits.until ?? 1_802_592_008n,
               kind: CloseKind.Standard,
             } as ClosedEvent),
     },

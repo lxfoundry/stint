@@ -66,7 +66,10 @@ export type CloseVia = "gate" | "sponsored" | "unilateral";
 export interface WaitingShares {
   readonly refund: bigint;
   readonly receiver: bigint;
-  /** Unix seconds: until then the share can only be paid to its owner; from then on it may go to the other party. */
+  /**
+   * Unix seconds: until then the share can only be paid to its owner; from then on it may go to the other party. What a
+   * session that ended at or after its `paidUntil` leaves the buyer has no deadline, and may go to the seller at any time.
+   */
   readonly until: number;
 }
 

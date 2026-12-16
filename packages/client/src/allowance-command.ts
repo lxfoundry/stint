@@ -220,7 +220,7 @@ async function printWaiting(deps: CommandDeps, signature: string): Promise<void>
     const from = event.at < event.paidUntil ? `from ${new Date(waiting.until * 1000).toISOString()} on` : "at any time";
     deps.print(`${waiting.refund} base units could not be refunded, because a token account is closed or frozen: they wait for a claim, and the seller may be able to claim them ${from}`);
   }
-  if (waiting.receiver !== "0") deps.print(`${waiting.receiver} base units wait for the seller, whose account is closed or frozen`);
+  if (waiting.receiver !== "0") deps.print(`${waiting.receiver} base units wait for the seller, because a token account is closed or frozen`);
 }
 
 /**

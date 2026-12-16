@@ -44,8 +44,8 @@ export interface CloseInput {
 export interface WaitingOutput {
   readonly refund: string;
   readonly receiver: string;
-  /** ISO 8601. */
-  readonly until: string;
+  /** ISO 8601; absent when the answer to the close gave no valid time. */
+  readonly until?: string;
   readonly note: string;
 }
 /** `paid` and `refunded` are absent when the close is confirmed but its amounts could not be read; `waiting`, when nothing waits. */
@@ -141,12 +141,14 @@ const sessionIdSchema = { type: "string", description: "The session's address, f
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
 
 function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOutput {
-  const date = new Date(until * 1000).toISOString();
+  // The gate's word, unchecked: a time that is not one must not cost the agent the receipt of a close that went through.
+  const time = new Date(until * 1000);
+  const date = Number.isNaN(time.getTime()) ? undefined : time.toISOString();
   const note =
     refund > 0n
-      ? `The session is closed, but ${refund} base units could not be refunded: the account the deposit came from, or the session's vault, is closed or frozen. The owner of that account can claim them once it can receive them, and must create it again if it is closed. From ${date} on, the seller may be able to claim them instead.`
-      : "The session is closed. The seller could not be paid yet, because its account is closed or frozen: this needs nothing from you.";
-  return { refund: refund.toString(), receiver: receiver.toString(), until: date, note };
+      ? `The session is closed, but ${refund} base units could not be refunded: the account the deposit came from, or the session's vault, is closed or frozen. The owner of that account can claim them once it can receive them, and must create it again if it is closed. The seller may be able to claim them instead${date === undefined ? ", after a time" : ` from ${date} on`}, or at once if the paid time had run out when the session closed.`
+      : "The session is closed. The seller could not be paid yet, because a token account is closed or frozen: this needs nothing from you.";
+  return { refund: refund.toString(), receiver: receiver.toString(), ...(date === undefined ? {} : { until: date }), note };
 }
 
 /** The close codes a gate sends only once the session is over on chain (spec §7.4), and what a tool says about each. */

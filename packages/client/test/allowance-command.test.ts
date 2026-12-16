@@ -244,7 +244,7 @@ describe("stint allowance (spec §10.1)", () => {
         closedBy: owner.address as Address,
         paidUntil: 1_800_000_030n,
         at,
-        receiverWaiting: 0n,
+        receiverWaiting: 8_000n,
         refundWaiting: 22_000n,
         waitsUntil: 1_802_592_008n,
       });
@@ -264,6 +264,7 @@ describe("stint allowance (spec §10.1)", () => {
       expect(h.printed).toContain(
         `22000 base units could not be refunded, because a token account is closed or frozen: they wait for a claim, and the seller may be able to claim them ${from}`,
       );
+      expect(h.printed).toContain("8000 base units wait for the seller, because a token account is closed or frozen");
     });
 
     it("closes only the session named by --session", async () => {

@@ -141,15 +141,21 @@ describe("session tools (spec §9.5)", () => {
         refund: "22000",
         receiver: "0",
         until: "2027-02-14T08:00:08.000Z",
-        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*The owner of that account can claim them[\s\S]*From 2027-02-14T08:00:08\.000Z on, the seller/),
+        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*The owner of that account can claim them[\s\S]*The seller may be able to claim them instead from 2027-02-14T08:00:08\.000Z on, or at once if the paid time had run out/),
       },
     });
 
     gate.waits = { receiver: 8_000n, refund: 0n };
     expect(await tools.stint_close_session.run({ sessionId: (await open()).sessionId })).toMatchObject({
       refunded: "22000",
-      waiting: { note: expect.stringMatching(/needs nothing from you/) },
+      waiting: { note: expect.stringMatching(/because a token account is closed or frozen: this needs nothing from you/) },
     });
+
+    // A time no date can hold: the close went through, so the agent still gets its receipt.
+    gate.waits = { receiver: 0n, refund: 22_000n, until: 10n ** 15n };
+    const { waiting, transaction } = await tools.stint_close_session.run({ sessionId: (await open()).sessionId });
+    expect(transaction).toBe("sig");
+    expect(waiting).toEqual({ refund: "22000", receiver: "0", note: expect.stringMatching(/claim them instead, after a time, or at once if/) });
   });
 
   it("reports the status of an open session, and refuses it once the session is closed", async () => {
