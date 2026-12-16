@@ -1,6 +1,11 @@
-import type { ScenarioContext } from "@lxfoundry/stint-conformance";
+import type { Capability, ScenarioContext } from "@lxfoundry/stint-conformance";
 import { describe, expect, it } from "vitest";
 import { overrun, tallyRun } from "../src/budget.js";
+
+/** What the target that the count is for offers. */
+const CAPABILITIES: ReadonlySet<Capability> = new Set(["stack", "allowance"]);
+/** A scenario that every target runs. */
+const ANYWHERE = { needs: [] };
 
 /** A context whose buyers, direct sessions and allowances are stubs, with a record of what reached them. */
 function fakeContext(withDirect: boolean, withAllowance = false) {
@@ -35,11 +40,11 @@ function fakeContext(withDirect: boolean, withAllowance = false) {
 
 describe("tallyRun", () => {
   it("counts the USDC lent and a key for each buyer and each direct session, across contexts, and passes the calls on", async () => {
-    const tally = tallyRun();
+    const tally = tallyRun(CAPABILITIES);
     const first = fakeContext(true);
     const second = fakeContext(false);
-    const a = tally.watch(first.context);
-    const b = tally.watch(second.context);
+    const a = tally.watch(ANYWHERE, first.context);
+    const b = tally.watch(ANYWHERE, second.context);
 
     await a.newBuyer(100_000n);
     await a.newBuyer(0n);
@@ -54,15 +59,27 @@ describe("tallyRun", () => {
   });
 
   it("counts an allowance's grant as the USDC lent to its owner and two keys, the owner's and the agent's, and not its revoke", async () => {
-    const tally = tallyRun();
+    const tally = tallyRun(CAPABILITIES);
     const { context, reached } = fakeContext(false, true);
-    const watched = tally.watch(context);
+    const watched = tally.watch(ANYWHERE, context);
 
     await watched.allowance!.grant({ usdc: 70_000n, perPeriod: 50_000n, periodSeconds: 3_600 });
     await watched.allowance!.revoke({} as never);
 
     expect([tally.lent, tally.keys]).toEqual([70_000n, 2]);
     expect(reached).toEqual({ buyers: [], opens: 0, grants: [70_000n], revokes: 1 });
+  });
+
+  it("does not count a scenario that needs what the target lacks: a run there takes nothing for it", async () => {
+    const tally = tallyRun(CAPABILITIES);
+    const { context, reached } = fakeContext(true);
+
+    await tally.watch({ needs: ["chain", "stack"] }, context).newBuyer(100_000n);
+    expect([tally.lent, tally.keys]).toEqual([0n, 0]);
+
+    await tally.watch({ needs: ["stack"] }, context).newBuyer(30_000n);
+    expect([tally.lent, tally.keys]).toEqual([30_000n, 1]);
+    expect(reached.buyers).toEqual([100_000n, 30_000n]);
   });
 });
 

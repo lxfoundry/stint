@@ -5,6 +5,7 @@ import type { RunningFacilitator } from "@lxfoundry/stint-facilitator";
 import { createFacilitatorClient } from "@lxfoundry/stint-gate";
 import { GRANT_LAMPORTS, createAllowanceControl } from "../fixtures/allowance.js";
 import { newBuyer } from "../fixtures/buyers.js";
+import { createChainControl } from "../fixtures/freeze.js";
 import { fundSol, newHarnessKey } from "../fixtures/keys.js";
 import { sendUsdc } from "../fixtures/transfers.js";
 import type { KoraProcess } from "../kora/process.js";
@@ -31,7 +32,7 @@ async function directChainOf(chain: LocalChain): Promise<DirectChain> {
   return createDirectChain({
     rpc: chain.network.rpc,
     terms: TEST_TERMS,
-    seller: { wallet: chain.keys.seller.signer.address, usdcAccount: chain.keys.sellerUsdcAccount },
+    seller: { signer: chain.keys.seller.signer, usdcAccount: chain.keys.sellerUsdcAccount },
     feePayer: feePayer.signer,
     rentPayer: async () => rentPayer.signer,
     readRetry: READ_RETRY,
@@ -98,6 +99,11 @@ export async function startLocalStack(): Promise<LocalStack> {
         sendUsdc: (from, to, amount) => sendUsdc(chain.network.rpc, chain.keys.mintAuthority.signer, from, to, amount),
         subscriptionSettleMs: 1_500,
         readRetry: READ_RETRY,
+        chain: createChainControl({
+          rpc: chain.network.rpc,
+          feePayer: chain.keys.mintAuthority.signer,
+          freezeAuthority: chain.keys.freezeAuthority.signer,
+        }),
         stack: control,
         direct,
         facilitator: facilitatorApi,

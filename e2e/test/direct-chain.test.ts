@@ -29,7 +29,7 @@ describe("sessions opened straight on the program, on the local stack", () => {
     return createDirectChain({
       rpc: stack.network.rpc,
       terms: TEST_TERMS,
-      seller: { wallet: stack.keys.seller.signer.address, usdcAccount: stack.keys.sellerUsdcAccount },
+      seller: { signer: stack.keys.seller.signer, usdcAccount: stack.keys.sellerUsdcAccount },
       feePayer: feePayer.signer,
       rentPayer: async () => payer,
       readRetry: ONE_READ,
@@ -256,7 +256,7 @@ describe("sessions opened straight on the program, on the local stack", () => {
     createDirectChain({
       rpc: stack.network.rpc,
       terms: TEST_TERMS,
-      seller: { wallet: stack.keys.seller.signer.address, usdcAccount: stack.keys.sellerUsdcAccount },
+      seller: { signer: stack.keys.seller.signer, usdcAccount: stack.keys.sellerUsdcAccount },
       feePayer,
       rentPayer: async () => rentPayer,
       readRetry: ONE_READ,
@@ -295,6 +295,18 @@ describe("sessions opened straight on the program, on the local stack", () => {
     // A second call finds nothing to close, and sends nothing.
     await chain.closeUsdcAccount(buyer);
     expect((await balanceOf(payer.address)) - before).toBe(-10_000n);
+  });
+
+  it("closes the seller's USDC account for the work it is given, and creates it again though the work fails", async () => {
+    const exists = async () => (await fetchMaybeToken(stack.network.rpc, stack.keys.sellerUsdcAccount, { commitment: "confirmed" })).exists;
+
+    const work = direct.whileSellerAccountClosed(async () => {
+      expect(await exists()).toBe(false);
+      throw new Error("the work failed");
+    });
+
+    await expect(work).rejects.toThrow("the work failed");
+    expect(await exists()).toBe(true);
   });
 
   it("finds the second mint an earlier run made, without creating it again, and mints with it", async () => {

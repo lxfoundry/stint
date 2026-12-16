@@ -116,6 +116,17 @@ export interface OtherMint {
   reclaim(owner: KeyPairSigner): Promise<void>;
 }
 
+/**
+ * The mint's freeze authority (S10), which the harness holds where it wrote the USDC mint itself (spec §12.2, §12.3):
+ * on `local` only.
+ */
+export interface ChainControl {
+  /** Freezes a USDC token account: nothing moves into it or out of it until it is thawed. Does nothing if it is frozen already. */
+  freeze(account: Address): Promise<void>;
+  /** Thaws a USDC token account. Does nothing if it is not frozen, or no longer exists. */
+  thaw(account: Address): Promise<void>;
+}
+
 /** Opens and closes sessions straight on the program (spec §12.2). */
 export interface DirectChain {
   /**
@@ -147,6 +158,13 @@ export interface DirectChain {
    */
   close(session: DirectSession, closer: KeyPairSigner): Promise<string>;
   /**
+   * A `claim` (spec §4.3), which needs no signature but the fee payer's, a harness key: on a running session, the
+   * receiver is paid what it has earned so far; on an ended one, what waits is paid to whoever can receive it.
+   * `recreateFor` names an owner whose token account for the session's mint is created first, in the same transaction, if
+   * it does not exist. Returns the transaction's signature, and rejects if the program refuses the claim.
+   */
+  claim(session: DirectSession, options?: { readonly recreateFor?: Address }): Promise<string>;
+  /**
    * Tops up `session` on the program: `rate x seconds` from the buyer's USDC account into the session's vault, then
    * `top_up` signed by the buyer as the session's authority, in one transaction whose fee a harness key pays. It works on
    * a session the buyer opened in USDC, through the gate or not, and goes through neither the gate nor the facilitator.
@@ -160,6 +178,11 @@ export interface DirectChain {
    * pays the fee. Does nothing if the account is already closed.
    */
   closeUsdcAccount(buyer: Buyer): Promise<void>;
+  /**
+   * Runs `work` with the seller's USDC account closed, as `closeUsdcAccount` closes a buyer's, and creates it again
+   * afterwards if `work` has not, whatever happened: it is the account that every other scenario's sessions pay.
+   */
+  whileSellerAccountClosed<T>(work: () => Promise<T>): Promise<T>;
   /** A new key that holds nothing. */
   newKey(): Promise<KeyPairSigner>;
   /** The harness's second mint: the same one on every call, created at the first call if it does not exist yet. */
@@ -216,6 +239,8 @@ export interface ScenarioContext {
    * where the node is ours; several on a network that is not (spec §12.2).
    */
   readonly readRetry: RetryOptions;
+  /** Freezes and thaws token accounts: present on a target with the `chain` capability (scenario 28). */
+  readonly chain?: ChainControl;
   /** Control of the gate that the target runs. Absent on a target whose services the harness does not run. */
   readonly stack?: StackControl;
   /** Sessions opened and closed straight on the program. Absent where the harness holds none of the keys to do it with. */

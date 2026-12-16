@@ -540,13 +540,13 @@ describe("the devnet target, run against the local network", () => {
     try {
       const started = await start(seed, { rpcUrl: provider.url, scanRpcUrl: chain.network.rpcUrl });
       running = started;
-      const seller = keys.stack.seller.signer.address;
+      const seller = keys.stack.seller.signer;
       // A session that names the facilitator's rent payer is the sweeper's to close. It is opened straight on the program,
       // so that no gate holds it.
       const swept = createDirectChain({
         rpc: chain.network.rpc,
         terms: TEST_TERMS,
-        seller: { wallet: seller, usdcAccount: await associatedTokenAddress(seller, USDC_DEVNET_MINT) },
+        seller: { signer: seller, usdcAccount: await associatedTokenAddress(seller.address, USDC_DEVNET_MINT) },
         feePayer: keys.funding.signer,
         rentPayer: async () => started.keys.rentPayer.signer,
         readRetry: { attempts: 1, delayMs: 0 },

@@ -12,12 +12,13 @@ import {
   getTransferCheckedInstruction,
 } from "@solana-program/token";
 import { generateKeyPairSigner, type Address, type Instruction, type KeyPairSigner, type Rpc, type SolanaRpcApi } from "@solana/kit";
-import { readUntil, type DirectChain, type OtherMint } from "@lxfoundry/stint-conformance";
+import { readUntil, type Buyer, type DirectChain, type OtherMint } from "@lxfoundry/stint-conformance";
 import {
   CloseKind,
   eventAccounts,
   fetchMaybeSession,
   findSessionPda,
+  getClaimInstruction,
   getCloseInstruction,
   getOpenInstruction,
   getTopUpInstruction,
@@ -37,8 +38,8 @@ export interface DirectChainOptions {
   readonly rpc: Rpc<SolanaRpcApi>;
   /** The seller's offer: the rate every session is opened at, and the shortest and longest it may be. */
   readonly terms: Terms;
-  /** The session's receiver, and the token account that a close pays. */
-  readonly seller: { readonly wallet: Address; readonly usdcAccount: Address };
+  /** The session's receiver, with the key that closes its account for `whileSellerAccountClosed`, and the token account that a close pays. */
+  readonly seller: Buyer;
   /** Pays the fee of every transaction the chain sends, so that no other key's balance changes by it. */
   readonly feePayer: KeyPairSigner;
   /**
@@ -140,6 +141,40 @@ export function createDirectChain(options: DirectChainOptions): DirectChain {
       throw error;
     }));
 
+  /** Closes `holder`'s USDC account: what it holds goes to the fee payer's, which is created if needed, and its rent to the fee payer. */
+  const closeUsdcAccount = async (holder: Buyer): Promise<void> => {
+    const destination = await associatedTokenAddress(feePayer.address, USDC_DEVNET_MINT);
+    // A node that lags can show an older balance than the account holds, right after a transfer out of it, and then the
+    // transfer or the close fails: the balance is read again, after a pause, and the close tried once more.
+    for (let attempt = 1; ; attempt++) {
+      const held = await fetchMaybeToken(rpc, holder.usdcAccount, { commitment: "confirmed" });
+      if (!held.exists) return;
+      const instructions: Instruction[] = [
+        await getCreateAssociatedTokenIdempotentInstructionAsync({ payer: feePayer, owner: feePayer.address, mint: USDC_DEVNET_MINT }),
+      ];
+      if (held.data.amount > 0n) {
+        instructions.push(
+          getTransferCheckedInstruction({
+            source: holder.usdcAccount,
+            mint: USDC_DEVNET_MINT,
+            destination,
+            authority: holder.signer,
+            amount: held.data.amount,
+            decimals: USDC_DECIMALS,
+          }),
+        );
+      }
+      instructions.push(getCloseAccountInstruction({ account: holder.usdcAccount, destination: feePayer.address, owner: holder.signer }));
+      try {
+        await sendInstructions(rpc, feePayer, instructions, send);
+        return;
+      } catch (error) {
+        if (attempt >= 2) throw error;
+        await new Promise((resolve) => setTimeout(resolve, RECLAIM_RETRY_MS));
+      }
+    }
+  };
+
   return {
     async open({ buyer, seconds, remainder = 0n, receiverAuthorizer, mint = USDC_DEVNET_MINT }) {
       if (!Number.isInteger(seconds) || seconds < terms.minSeconds || seconds > terms.maxSeconds) {
@@ -160,7 +195,7 @@ export function createDirectChain(options: DirectChainOptions): DirectChain {
       // USDC comes from the buyer's USDC account and pays the seller's; another mint, from and to their accounts for it.
       const usdc = mint === USDC_DEVNET_MINT;
       const source = usdc ? buyer.usdcAccount : await associatedTokenAddress(buyer.signer.address, mint);
-      const receiverToken = usdc ? seller.usdcAccount : await associatedTokenAddress(seller.wallet, mint);
+      const receiverToken = usdc ? seller.usdcAccount : await associatedTokenAddress(seller.signer.address, mint);
       await sendInstructions(
         rpc,
         feePayer,
@@ -180,7 +215,7 @@ export function createDirectChain(options: DirectChainOptions): DirectChain {
             session,
             mint,
             vault,
-            receiver: seller.wallet,
+            receiver: seller.signer.address,
             receiverAuthorizer: receiverAuthorizer ?? parties.receiverAuthorizer,
             refundOwner: buyer.signer.address,
             ...(await eventAccounts()),
@@ -227,6 +262,24 @@ export function createDirectChain(options: DirectChainOptions): DirectChain {
       );
     },
 
+    async claim(opened, options = {}) {
+      const instructions: Instruction[] = [];
+      if (options.recreateFor) {
+        instructions.push(await getCreateAssociatedTokenIdempotentInstructionAsync({ payer: feePayer, owner: options.recreateFor, mint: opened.mint }));
+      }
+      instructions.push(
+        getClaimInstruction({
+          session: opened.session,
+          vault: opened.vault,
+          receiverToken: opened.receiverToken,
+          refundTo: opened.refundTo,
+          rentPayer: opened.rentPayer,
+          ...(await eventAccounts()),
+        }),
+      );
+      return sendInstructions(rpc, feePayer, instructions, send);
+    },
+
     async topUp({ buyer, session, seconds }) {
       if (!Number.isInteger(seconds) || seconds < 1) throw new Error(`A top-up buys a whole number of seconds, at least 1: got ${seconds}`);
       const vault = await associatedTokenAddress(session, USDC_DEVNET_MINT);
@@ -248,36 +301,19 @@ export function createDirectChain(options: DirectChainOptions): DirectChain {
       );
     },
 
-    async closeUsdcAccount(buyer) {
-      const destination = await associatedTokenAddress(feePayer.address, USDC_DEVNET_MINT);
-      // A node that lags can show an older balance than the account holds, right after a transfer out of it, and then the
-      // transfer or the close fails: the balance is read again, after a pause, and the close tried once more.
-      for (let attempt = 1; ; attempt++) {
-        const held = await fetchMaybeToken(rpc, buyer.usdcAccount, { commitment: "confirmed" });
-        if (!held.exists) return;
-        const instructions: Instruction[] = [
-          await getCreateAssociatedTokenIdempotentInstructionAsync({ payer: feePayer, owner: feePayer.address, mint: USDC_DEVNET_MINT }),
-        ];
-        if (held.data.amount > 0n) {
-          instructions.push(
-            getTransferCheckedInstruction({
-              source: buyer.usdcAccount,
-              mint: USDC_DEVNET_MINT,
-              destination,
-              authority: buyer.signer,
-              amount: held.data.amount,
-              decimals: USDC_DECIMALS,
-            }),
-          );
-        }
-        instructions.push(getCloseAccountInstruction({ account: buyer.usdcAccount, destination: feePayer.address, owner: buyer.signer }));
-        try {
-          await sendInstructions(rpc, feePayer, instructions, send);
-          return;
-        } catch (error) {
-          if (attempt >= 2) throw error;
-          await new Promise((resolve) => setTimeout(resolve, RECLAIM_RETRY_MS));
-        }
+    closeUsdcAccount,
+
+    async whileSellerAccountClosed(work) {
+      await closeUsdcAccount(seller);
+      try {
+        return await work();
+      } finally {
+        await sendInstructions(
+          rpc,
+          feePayer,
+          [await getCreateAssociatedTokenIdempotentInstructionAsync({ payer: feePayer, owner: seller.signer.address, mint: USDC_DEVNET_MINT })],
+          send,
+        );
       }
     },
 
