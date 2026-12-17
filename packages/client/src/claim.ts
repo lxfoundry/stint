@@ -102,6 +102,8 @@ export interface ClaimPlan {
   readonly shares: readonly WaitingShare[];
   /** Both parties' accounts, also of one that is owed nothing: past a deadline, the other party's can be what blocks a share. */
   readonly accounts: Readonly<Record<Party, PartyAccount>>;
+  /** Paid the session's rent, and gets it back once nothing waits. */
+  readonly rentPayer: Address;
   readonly vaultFrozen: boolean;
   /** What a claim would pay, the wallet's own account recreated or replaced first where `instructions` does so. */
   readonly payouts: Payouts;
@@ -213,6 +215,7 @@ export async function planClaim(rpc: Rpc<SolanaRpcApi>, options: ClaimOptions): 
     mint: stored.mint,
     shares,
     accounts: parties,
+    rentPayer: stored.rentPayer,
     vaultFrozen: accounts.vault.frozen,
     payouts,
     instructions: forfeits === undefined ? possible : [],

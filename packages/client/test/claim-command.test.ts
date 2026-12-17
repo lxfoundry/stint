@@ -75,6 +75,7 @@ describe("stint claim (spec §9.8)", () => {
     expect(sent).toEqual([]);
     expect(printed[0]).toBe(`waiting: session ${session}`);
     expect(printed[1]).toMatch(new RegExp(`20000 base units for the buyer ${key.address}: its account \\S+ is closed, and can be created again at any time; from 2027-02-14T08:00:00.000Z the seller can claim them`));
+    expect(output()).not.toContain("--wallet"); // it is the owner's own list
   });
 
   it("sends nothing while nothing can be paid, and says why: the wallet's account is frozen, then the vault", async () => {
@@ -116,6 +117,7 @@ describe("stint claim (spec §9.8)", () => {
     expect(output()).toMatch(/the seller can claim them since 2028-01-15T08:00:00.000Z/);
     expect(output()).toMatch(/a claim sent now could pay the buyer's share to the seller: this command does not send it/);
     expect(output()).toMatch(/not replaced: it is empty, so --replace-frozen can close it and create it again/);
+    expect(output()).not.toContain("Only the buyer can still collect it"); // that is for a helper
 
     expect(await run(["--keypair", "/k/buyer.json", "--replace-frozen"])).toBe(0);
     expect(sent).toHaveLength(1);
@@ -136,7 +138,7 @@ describe("stint claim (spec §9.8)", () => {
     setClock(ENDED_AT + 366n * DAY);
     expect(await run(["--keypair", "/k/operator.json"])).toBe(0);
     expect(sent).toEqual([]);
-    expect(output()).toContain(`the seller can claim them since 2028-01-15T08:00:00.000Z, but its account ${sellerAccount} is closed: --wallet ${seller} creates it again and claims`);
+    expect(output()).toContain(`the seller can claim them since 2028-01-15T08:00:00.000Z, but its account ${sellerAccount} is closed: --wallet ${seller} creates it again and claims, which pays the seller`);
 
     expect(await run(["--keypair", "/k/operator.json", "--wallet", seller])).toBe(0);
     expect(sent).toHaveLength(1);
@@ -281,6 +283,69 @@ describe("stint claim (spec §9.8)", () => {
     expect(sent).toEqual([]);
   });
 
+  it("never names a --wallet that pays the other party, except to the rent payer when the owner's account is frozen, and says so", async () => {
+    const states = ["usable", "closed", AccountState.Frozen] as const;
+    const setState = async (owner: Address, state: (typeof states)[number]) => {
+      accounts.delete(await associatedTokenAddress(owner, USDC_DEVNET.mint));
+      if (state !== "closed") await setToken(owner, 0n, state === "usable" ? AccountState.Initialized : state);
+    };
+    let [followed, paidSeller] = [0, 0];
+    for (const role of ["rent payer", "nobody"]) {
+      for (const days of [1n, 31n, 366n]) {
+        for (const ofBuyer of states) {
+          for (const ofSeller of states) {
+            for (const vault of [AccountState.Initialized, AccountState.Frozen]) {
+              const [session, buyer, seller] = [await newAddress(), await newAddress(), await newAddress()];
+              accounts.clear();
+              accounts.set(session, await sessionAccount({ authority: await newAddress(), refundOwner: buyer, receiver: seller, ...(role === "rent payer" ? { rentPayer: key.address } : {}), startedAt: ENDED_AT - 10n, endedAt: ENDED_AT }));
+              await setToken(session, 20_000n, vault);
+              await setState(buyer, ofBuyer);
+              await setState(seller, ofSeller);
+              setClock(ENDED_AT + days * DAY);
+              const state = `${role}, ${days} days, buyer ${ofBuyer}, seller ${ofSeller}, vault ${vault}`;
+              [printed, sent] = [[], []];
+              expect(await run(["--keypair", "/k/helper.json", "--session", session]), state).toBe(0);
+              const said = output();
+              if (sent.length > 0) continue;
+
+              const named = [...said.matchAll(/--wallet (\S+) /g)].map((match) => match[1]!);
+              // Whenever the owner's account is closed, its wallet is named: that collects the share, or stops its deadline.
+              expect(named.includes(buyer), state).toBe(ofBuyer === "closed");
+              for (const wallet of named) {
+                followed += 1;
+                [printed, sent] = [[], []];
+                expect(await run(["--keypair", "/k/helper.json", "--session", session, "--wallet", wallet]), state).toBe(0);
+                if (wallet === seller) {
+                  paidSeller += 1;
+                  expect([role, ofBuyer], state).toEqual(["rent payer", AccountState.Frozen]);
+                  expect(said, state).toContain(`--wallet ${seller} creates it again and claims, which pays the seller`);
+                  if (vault === AccountState.Initialized) expect(output(), state).toContain("20000 base units to the seller");
+                } else {
+                  expect(sent, state).toHaveLength(1);
+                  expect(output(), state).toContain(vault === AccountState.Frozen ? "created: the wallet's token account" : "20000 base units to the buyer");
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(followed).toBeGreaterThan(20);
+    expect(paidSeller).toBeGreaterThan(0);
+  });
+
+  it("tells a helper that only the owner can still collect a share whose frozen account is past its deadline", async () => {
+    const session = await addWaiting();
+    await setToken(key.address, 0n, AccountState.Frozen);
+    key = await keyFile();
+    setClock(ENDED_AT + 366n * DAY);
+
+    expect(await run(["--keypair", "/k/friend.json", "--session", session])).toBe(0);
+    expect(sent).toEqual([]);
+    expect(output()).toContain("this command does not send it. Only the buyer can still collect it, with its own keypair and --replace-frozen, if the account is empty");
+    expect(output()).not.toContain("--wallet");
+  });
+
   it("names the --wallet to give when a wallet with no part in the session would give the share to the other party", async () => {
     const session = await addWaiting();
     const owner = key.address;
@@ -289,7 +354,8 @@ describe("stint claim (spec §9.8)", () => {
 
     expect(await run(["--keypair", "/k/friend.json", "--session", session])).toBe(0);
     expect(sent).toEqual([]);
-    expect(output()).toContain(`a claim sent now could pay the buyer's share to the seller: this command does not send it. To claim for the buyer, give --wallet ${owner}`);
+    expect(output()).toContain(`--wallet ${owner} creates it again and collects them for the buyer`);
+    expect(output()).toContain("a claim sent now could pay the buyer's share to the seller: this command does not send it");
 
     expect(await run(["--keypair", "/k/friend.json", "--session", session, "--wallet", owner])).toBe(0);
     expect(output()).toContain("20000 base units to the buyer");

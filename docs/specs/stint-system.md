@@ -1459,9 +1459,10 @@ and `stint.allowance()` reads it with `rpc`.
 allowance's owner list its agent's sessions and close one (section 10.1); `sendInstructions(rpc, payer, instructions)`
 sends a transaction whose fee `payer` pays.
 
-`findWaitingSessions(rpc, wallet)` lists the ended sessions in which a share waits and `wallet` is the refund owner, the
-receiver or the rent payer, and `planClaim(rpc, { session, payer, wallet, now, replaceFrozen? })` says what waits in one of
-them, why and until when, with the instructions that claim what can be paid (section 9.8).
+`findWaitingSessions(rpc, wallet, mint?)` lists the ended sessions in `mint`, devnet USDC by default, in which a share
+waits and `wallet` is the refund owner, the receiver or the rent payer, and `planClaim(rpc, { session, payer, wallet,
+now, replaceFrozen? })` says what waits in one of them, why and until when, with the instructions that claim what can
+be paid (section 9.8).
 
 ### 9.5 Tools
 
@@ -1541,14 +1542,17 @@ pays, the money goes to the accounts fixed at open (section 4.3). The facilitato
   the other party. The command does not send it, nor in the last 5 minutes before that deadline, since a claim can land
   after it: it says so, and whether the account can be replaced. The chain's clock is read again for each session.
 - **Nor does it give away a share for a wallet that has no part in the session,** one that is neither party nor the rent payer:
-  somebody who helps may have forgotten `--wallet`. It sends nothing, and names the `--wallet` that collects the share for its
+  somebody who helps may have forgotten `--wallet`. It sends nothing, and says how the share can still be collected for its
   owner.
 - **Who pays:** the keypair pays the fee, 5,000 lamports, and the deposit of an account it recreates, which the account's
   owner gets back by closing it (S12). An agent that holds no SOL needs some for this, or somebody who does.
-- **When nothing can be paid,** it sends nothing, and says for each share whose it is, which account is closed or frozen,
-  and from when the other party can claim it. If that party cannot receive it either, it names that account too and, for a
-  closed one, the `--wallet` that creates it again; or, to the owner of the share, that it goes to the other party if
-  anyone does so. `--list` only prints this: it signs nothing, so `--wallet` is enough and no keypair is needed.
+- **When nothing can be paid,** it sends nothing, and says for each share whose it is, which account is closed or
+  frozen, and from when the other party can claim it. If that party cannot receive it either, it names that account
+  too. `--list` only prints this: it signs nothing, so `--wallet` is enough and no keypair is needed.
+- **A `--wallet` that it names does not pay the wrong party.** When the owner's account is closed, it names the owner,
+  for whom the account can be created again. It names the other party only to that party itself, or to the rent payer
+  when the owner's account is frozen and there is no other way to recover the rent, and says whom that pays. To anyone
+  else, it says that the share goes to the other party if anyone creates that party's account again.
 - **A claim that reports an error can have landed,** or somebody else's has. If nothing waits any more, or one of the
   shares does not, the command says that, and not that the wallet was paid: past its deadline, the share may have gone to
   the other party.

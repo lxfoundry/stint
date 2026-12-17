@@ -80,6 +80,8 @@ interface Node {
   hold?: Promise<void>;
   /** Runs after a listing has been answered. */
   onListed?: () => void;
+  /** Holds every listing until it settles. */
+  listingHold?: Promise<void>;
   /** Sessions whose account stays when a claim lands: a token reached the vault just before it. */
   stay: Set<Address>;
   /** Runs when a submission is refused, before the refusal: another party's close can land here. */
@@ -115,8 +117,9 @@ function createChain(): { node: Node; rpc: Rpc<SolanaRpcApi>; scanRpc: Rpc<Solan
   };
   const scanRpc = {
     getProgramAccounts: (program: Address, config: Listing["config"]) =>
-      call(() => {
+      call(async () => {
         node.listings.push({ program, config });
+        await node.listingHold;
         if (node.listingError) throw new Error(node.listingError);
         const listed = [...node.accounts]
           .filter(([, data]) => node.ignoreFilters || config.filters.every((filter) => matches(data, filter)))
@@ -741,6 +744,24 @@ describe("the sweeper (spec §6.4)", () => {
         await sweep.stop();
         clock.mockRestore();
       }
+    });
+
+    it("logs a pass that fails once, however many ticks went by while it ran", async () => {
+      let release!: () => void;
+      fake.node.listingHold = new Promise<void>((resolve) => (release = resolve));
+      fake.node.listingError = "HTTP error (429): rate limited";
+      const sweep = sweeper();
+      try {
+        sweep.start(5);
+        await sleep(100);
+        release();
+        await until(() => logs.some(({ event }) => event === "recover_error"), "the failed pass");
+        await sleep(20);
+      } finally {
+        release();
+        await sweep.stop();
+      }
+      expect(logs.filter(({ event }) => event === "recover_error")).toHaveLength(1);
     });
 
     it("reports a session it cannot read without the URL's secret", async () => {

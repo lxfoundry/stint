@@ -320,8 +320,8 @@ devnet only:
   run. The command then only creates your closed account again: with an account that can receive, your share has no
   deadline.
 - Do not wait for the deadline. Past the deadline of an account that cannot receive, anyone's claim pays the other party,
-  and the facilitator sends one within about a day whenever that closes the session's accounts. The command does not send
-  that one for you: it says what can still be done.
+  and the facilitator sends one within about a day whenever that closes the session's accounts. From then on, `stint claim`
+  sends nothing that would pay your share to the other party: it says what can still be done.
 - To collect a share for somebody else, name its owner with `--wallet`.
 
 ## Examples: a seller deployment, and a session in Claude Desktop

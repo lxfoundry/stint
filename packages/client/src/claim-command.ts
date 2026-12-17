@@ -21,10 +21,13 @@ const otherParty = (party: Party): Party => (party === "buyer" ? "seller" : "buy
 
 /**
  * One line for a share that waits: whose, how much, why, and until when. Past its deadline, also what keeps the other party
- * from being paid it: that party may be owed nothing, and so have no line of its own. `mine`: the share is the wallet's or the
- * payer's, who is told what it risks, not how to free it for the other party.
+ * from being paid it: that party may be owed nothing, and so have no line of its own.
+ *
+ * A `--wallet` it names must never make a helper pay the share to the wrong party. So it names the share's owner whenever
+ * that collects the share; the other party only to that party itself, or to the rent payer when the owner's frozen account
+ * leaves no other way to recover the rent. `mine`: the share is the wallet's or the payer's, who is told what it risks.
  */
-function describeShare(share: WaitingShare, { vaultFrozen, accounts }: ClaimPlan, now: bigint, mine: boolean): string {
+function describeShare(share: WaitingShare, { vaultFrozen, accounts, rentPayer }: ClaimPlan, now: bigint, wallet: Address, mine: boolean): string {
   const why: string[] = [];
   if (vaultFrozen) why.push("the session's vault is frozen, and only the token's issuer can thaw it");
   if (share.state === "usable") {
@@ -36,15 +39,19 @@ function describeShare(share: WaitingShare, { vaultFrozen, accounts }: ClaimPlan
     const thawed = vaultFrozen ? ", once the vault is thawed" : "";
     const until = share.deadline! > now ? `from ${isoDate(share.deadline!)} the ${other} can claim them${thawed}` : `the ${other} can claim them since ${isoDate(share.deadline!)}${thawed}`;
     const { owner, account, state } = accounts[other];
+    const forOther = !mine && (wallet === owner || (wallet === rentPayer && share.state === "frozen"));
     const blocked =
       share.deadline! > now || state === "usable"
         ? ""
         : state === "frozen"
           ? `, but its account ${account} is frozen too`
-          : mine
-            ? `, but its account ${account} is closed: if anyone creates it again, they can be paid to the ${other}`
-            : `, but its account ${account} is closed: ${vaultFrozen ? "once the vault is thawed, " : ""}--wallet ${owner} creates it again and claims`;
+          : forOther
+            ? `, but its account ${account} is closed: ${vaultFrozen ? "once the vault is thawed, " : ""}--wallet ${owner} creates it again and claims, which pays the ${other}`
+            : `, but its account ${account} is closed: if anyone creates it again, they can be paid to the ${other}`;
     why.push(`its account ${share.account} ${what}`, `${until}${blocked}`);
+    if (share.state === "closed" && !mine && wallet !== owner) {
+      why.push(`--wallet ${share.owner} creates it again and ${vaultFrozen ? "keeps them" : "collects them"} for the ${share.party}`);
+    }
   }
   return `  ${share.amount} base units for the ${share.party} ${share.owner}: ${why.join("; ")}`;
 }
@@ -133,12 +140,13 @@ export async function runClaimCommand(argv: readonly string[], deps: CommandDeps
         if (plan.mint !== USDC_DEVNET.mint) throw new Error(`the session is in another token, ${plan.mint}: this command claims devnet USDC only`);
         if (values.list || plan.instructions.length === 0) {
           deps.print(`waiting: session ${session}`);
-          for (const share of plan.shares) deps.print(describeShare(share, plan, now, share.owner === wallet || share.owner === payer.address));
+          for (const share of plan.shares) deps.print(describeShare(share, plan, now, wallet, share.owner === wallet || share.owner === payer.address));
           if (plan.forfeits !== undefined) {
             const what = plan.vaultFrozen ? "creating the account again" : "a claim sent now";
-            const { owner } = plan.accounts[plan.forfeits];
-            // Somebody who has no part in the session may have meant to collect the share for its owner.
-            const instead = owner === wallet || owner === payer.address ? "" : `. To claim for the ${plan.forfeits}, give --wallet ${owner}`;
+            const { owner, state } = plan.accounts[plan.forfeits];
+            // With a closed account, the share's own line has named the --wallet that collects it.
+            const helper = owner !== wallet && owner !== payer.address;
+            const instead = helper && state === "frozen" ? `. Only the ${plan.forfeits} can still collect it, with its own keypair and --replace-frozen, if the account is empty` : "";
             deps.print(`  ${what} could pay the ${plan.forfeits}'s share to the ${otherParty(plan.forfeits)}: this command does not send it${instead}`);
           }
           printNotReplaced(plan);
