@@ -125,7 +125,7 @@ describe("session tools (spec §9.5)", () => {
     });
   });
 
-  it("tells the agent that its refund waits, who can claim it and until when, and that a seller's share needs nothing from it", async () => {
+  it("tells the agent that its refund waits, how to collect it and until when, and that a seller's share needs nothing from it", async () => {
     const buyer = await generateKeyPairSigner();
     const testGate = (gate = await startTestGate(buyer.address));
     const client = createStintClient({
@@ -144,7 +144,7 @@ describe("session tools (spec §9.5)", () => {
         refund: "22000",
         receiver: "0",
         until: "2027-02-14T08:00:08.000Z",
-        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*The owner of that account can claim them[\s\S]*The seller may be able to claim them instead from 2027-02-14T08:00:08\.000Z on, or at once if the paid time had run out/),
+        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*stint claim[\s\S]*The seller may be able to claim them instead from 2027-02-14T08:00:08\.000Z on, or at once if the paid time had run out/),
       },
     });
 
@@ -159,6 +159,20 @@ describe("session tools (spec §9.5)", () => {
     const { waiting, transaction } = await tools.stint_close_session.run({ sessionId: (await open()).sessionId });
     expect(transaction).toBe("sig");
     expect(waiting).toEqual({ refund: "22000", receiver: "0", note: expect.stringMatching(/claim them instead, after a time, or at once if/) });
+  });
+
+  it.each([
+    ["the gate dropped its connection with 4410", 4410, "The session was closed (4410)"],
+    ["its close finds it closed already", 4503, "The session is already closed"],
+  ])("points to stint claim when another party closed the session: %s", async (_, code, message) => {
+    const session = await connected();
+    gate!.gateDown = true;
+    gate!.sessionOpen = false; // the facilitator's word, when the close gets that far
+    await session.dropWith(code);
+
+    await expect(session.tools.stint_close_session.run({ sessionId: session.sessionId })).rejects.toThrow(
+      `${message}. If a refund is missing, \`stint claim --list\` shows the owner of the account the deposit came from whether it waits`,
+    );
   });
 
   it("reports the status of an open session, and refuses it once the session is closed", async () => {
