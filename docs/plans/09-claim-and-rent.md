@@ -1796,7 +1796,7 @@ pnpm --filter @lxfoundry/stint-client test
 pnpm --filter @lxfoundry/stint-e2e test claim
 ```
 
-Expected: PASS, 226 tests in the client and 2 in the end-to-end file.
+Expected: PASS, 229 tests in the client and 2 in the end-to-end file.
 
 - [ ] **Step 6: Commit (commit level)**
 
@@ -2078,10 +2078,26 @@ describe("stint claim (spec §9.8)", () => {
     expect(output()).toContain("Check that the share arrived");
   });
 
+  it("fails with the claim's own error when another claim paid one share only, and the one it would have paid still waits", async () => {
+    const session = await newAddress();
+    const buyer = await newAddress();
+    const fields = { authority: await newAddress(), refundOwner: buyer, receiver: key.address, startedAt: ENDED_AT - 10n, endedAt: ENDED_AT, receiverWaiting: 10_000n };
+    accounts.set(session, await sessionAccount(fields));
+    await setToken(session, 30_000n);
+    await setToken(buyer); // the seller's own account, the wallet's, is closed
+    const send = async () => {
+      await setToken(session, 10_000n); // somebody else's claim has paid the buyer
+      throw new Error("insufficient funds for rent");
+    };
+
+    expect(await run(["--keypair", "/k/seller.json"], { send })).toBe(1);
+    expect(printed).toEqual([`the buyer's share no longer waits in session ${session}: another claim paid it`, `session ${session}:`, expect.stringContaining("insufficient funds for rent")]);
+  });
+
   it("warns that an account it created again no longer funds an allowance, and only then", async () => {
     await addWaiting();
     expect(await run(["--keypair", "/k/buyer.json"])).toBe(0);
-    expect(output()).toMatch(/has no delegate: if it funds an agent's allowance, run `stint allowance revoke` with --close-authority, then grant the allowance again/);
+    expect(output()).toMatch(/has no delegate: if it funds agents' allowances, run `stint allowance revoke` for each of them, the last with --close-authority, then grant them again/);
 
     printed = [];
     await setToken(key.address); // the account is there: the claim creates none
@@ -2578,7 +2594,7 @@ export async function runClaimCommand(argv: readonly string[], deps: CommandDeps
       if (notReplaced !== undefined) deps.print(`  the wallet's frozen account is not replaced: ${notReplaced}`);
     };
     const printDelegateGone = () =>
-      deps.print("An account created again has no delegate: if it funds an agent's allowance, run `stint allowance revoke` with --close-authority, then grant the allowance again");
+      deps.print("An account created again has no delegate: if it funds agents' allowances, run `stint allowance revoke` for each of them, the last with --close-authority, then grant them again");
     let failed = 0;
     for (const session of sessions) {
       try {
@@ -2586,7 +2602,7 @@ export async function runClaimCommand(argv: readonly string[], deps: CommandDeps
         const { unixTimestamp: now } = await fetchSysvarClock(deps.rpc, { commitment: "confirmed" });
         const plan = await planClaim(deps.rpc, { session, payer, wallet, now, replaceFrozen: values["replace-frozen"] ?? false });
         if (!plan) {
-          deps.print(`nothing waits in session ${session}: it is still running, or everything has been paid`);
+          deps.print(`nothing waits in session ${session}: it is still running, everything has been paid, or no session was ever at this address`);
           continue;
         }
         if (values.list || plan.instructions.length === 0) {
@@ -2608,6 +2624,13 @@ export async function runClaimCommand(argv: readonly string[], deps: CommandDeps
           const left = await planClaim(deps.rpc, { session, payer, wallet, now }).then((after) => after?.shares.map(({ party }) => party) ?? [], () => waited);
           const gone = waited.filter((party) => !left.includes(party));
           if (gone.length === 0 && left.length > 0) throw error;
+          const { amount, returned, refunded, redirected } = plan.payouts;
+          const pays = { buyer: refunded + redirected > 0n, seller: amount + returned > 0n };
+          // A claim pays every share it can at once: with one of them still waiting, this one did not land.
+          if (left.some((party) => plan.vaultFrozen || pays[party])) {
+            deps.print(`the ${gone.join("'s share and the ")}'s share no longer waits in session ${session}: another claim paid it`);
+            throw error;
+          }
           // Not "claimed": past the deadline, another claim can have paid the wallet's share to the other party.
           const what = left.length === 0 ? "nothing waits any more" : `the ${gone.join("'s share and the ")}'s share no longer waits`;
           deps.print(`${what} in session ${session}: the claim reported an error, but it landed, or another one did`);
@@ -2673,7 +2696,7 @@ In `packages/client/src/cli.ts`:
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run the command of Step 2. Expected: PASS, 247 tests.
+Run the command of Step 2. Expected: PASS, 251 tests.
 
 - [ ] **Step 6: Commit (commit level)**
 
@@ -2758,7 +2781,7 @@ In `packages/client/src/tools.ts`:
 ```diff
 --- a/packages/client/src/tools.ts
 +++ b/packages/client/src/tools.ts
-@@ -152,14 +152,17 @@ function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOut
+@@ -154,14 +154,17 @@ function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOut
    const date = Number.isNaN(time.getTime()) ? undefined : time.toISOString();
    const note =
      refund > 0n
@@ -2770,15 +2793,15 @@ In `packages/client/src/tools.ts`:
  
  /** What a close's answer says when it has no amounts. */
  const AMOUNTS_UNKNOWN =
--  "The session is closed, but its amounts could not be read. If no refund reaches the account the deposit came from, a token account is closed or frozen and the refund waits: the owner of that account can claim it.";
-+  "The session is closed, but its amounts could not be read. If no refund reaches the account the deposit came from, a token account is closed or frozen and the refund waits: the owner of that account collects it with `stint claim`.";
+-  "The session is closed, but its amounts could not be read. If a refund was due and does not reach the account the deposit came from, it may be waiting because a token account is closed or frozen: the owner of that account can then claim it.";
++  "The session is closed, but its amounts could not be read. If a refund was due and does not reach the account the deposit came from, it may be waiting because a token account is closed or frozen: the owner of that account then collects it with `stint claim`.";
 +
 +/** What a tool adds when it can only say that another party closed the session. */
 +const REFUND_MAY_WAIT = "If a refund is missing, `stint claim --list` shows the owner of the account the deposit came from whether it waits";
  
  /** The close codes a gate sends only once the session is over on chain (spec §7.4), and what a tool says about each. */
  const ENDED_BY_GATE: ReadonlyMap<number, string> = new Map([
-@@ -443,8 +446,10 @@ export function createSessionTools(client: StintClient): SessionTools {
+@@ -450,8 +453,10 @@ export function createSessionTools(client: StintClient): SessionTools {
            const state = get(input.sessionId);
            // A close of the buyer's own in flight is answered with its receipt, even when the gate's 4410 arrives before it.
            const ended = state.closing ? undefined : endedByGate(state);
@@ -2795,7 +2818,7 @@ In `packages/client/src/tools.ts`:
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `pnpm --filter @lxfoundry/stint-client test`. Expected: PASS, 249 tests.
+Run: `pnpm --filter @lxfoundry/stint-client test`. Expected: PASS, 253 tests.
 
 - [ ] **Step 5: Commit (commit level)**
 
@@ -2868,8 +2891,8 @@ In `README.md`:
 +
 +- The keypair pays the fee. If the wallet's account is closed, the same transaction creates it again, and the keypair
 +  pays its rent deposit too. Whoever pays, the share goes to the wallet it is owed to.
-+- An account that is created again has no delegate, so it no longer funds an agent's allowance. To restore the allowance,
-+  revoke it with `--close-authority`, then grant it again (see [Allowance funding](#allowance-funding)).
++- An account that is created again has no delegate, so it no longer funds agents' allowances. To restore them, revoke each
++  one, the last with `--close-authority`, then grant them again (see [Allowance funding](#allowance-funding)).
 +- The command finds the sessions by listing the program's accounts, which some providers' free tiers refuse:
 +  `--session <address>` names one instead.
 +- A frozen account is thawed by the token's issuer, and only by it. If yours is frozen and empty, `--replace-frozen`
