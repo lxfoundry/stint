@@ -1517,7 +1517,8 @@ The agent's key path and the API key are configured in `.env`.
 ### 9.8 Claiming what waits
 
 ```
-stint claim --keypair <keypair file> [--wallet <address>] [--session <address>] [--list] [--replace-frozen]
+stint claim --keypair <keypair file> [--wallet <address>] [--session <address>] [--replace-frozen]
+stint claim --list [--keypair <keypair file>] [--wallet <address>] [--session <address>]
 ```
 
 A party whose token account was closed or frozen when its session ended collects its share with this command, once
@@ -1540,9 +1541,13 @@ pays, the money goes to the accounts fixed at open (section 4.3). The facilitato
 - **When nothing can be paid,** it sends nothing, and says for each share whose it is, which account is closed or frozen,
   and from when the other party can claim it. If that party cannot receive it either, it names that account too and, for a
   closed one, the `--wallet` that creates it again; or, to the owner of the share, that it goes to the other party if
-  anyone does so. `--list` only prints this.
-- **A claim that reports an error can have landed,** or somebody else's has. If nothing waits any more, the command says
-  that, and not that the wallet was paid: past its deadline, the share may have gone to the other party.
+  anyone does so. `--list` only prints this: it signs nothing, so `--wallet` is enough and no keypair is needed.
+- **A claim that reports an error can have landed,** or somebody else's has. If nothing waits any more, or one of the
+  shares does not, the command says that, and not that the wallet was paid: past its deadline, the share may have gone to
+  the other party.
+- **An account that is created again has no delegate,** so it no longer funds an allowance (section 10.1). The command says
+  so, and how to restore the allowance: revoke it with `--close-authority`, then grant it again. A grant alone does not set
+  the approval while the owner's Subscription Authority exists.
 - **`--replace-frozen`** closes the wallet's own frozen account, creates it again and claims, in one transaction, as
   section 4.3 requires. It needs the wallet's own keypair and an empty account with no other close authority. It is never done
   without the option, since it takes the account out of a freeze.

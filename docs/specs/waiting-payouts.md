@@ -209,10 +209,13 @@ pnpm stint claim --keypair <keypair> [--wallet <address>] [--session <address>] 
   owed nothing: the command names that account too and, if it is closed, the `--wallet` that frees the session. To
   the owner of the share, it says instead that the share goes to the other party if anyone creates that account again.
 - A claim that reports an error can still have landed, or somebody else's has. The command then says that nothing waits any
-  more, and not that the wallet was paid: past the deadline, the share may have gone to the other party.
+  more, or which share does not, and not that the wallet was paid: past the deadline, the share may have gone to the other
+  party.
 - `--replace-frozen` closes the wallet's own frozen account, creates it again and claims, in one transaction. It needs
   the wallet's keypair, and an empty account with no other close authority. It is never done without the option: it takes the account out of a freeze.
-- `--list` only prints what waits, why, and until when.
+- `--list` only prints what waits, why, and until when. It signs nothing, so with `--wallet` it needs no keypair.
+- An account that is created again has no delegate, so it no longer funds an agent's allowance: the command says so, and how
+  to restore the allowance.
 
 Finding the sessions takes `getProgramAccounts`, which some providers refuse: `--session` names one session and needs no
 listing, as for the owner's close. The same functions are exported by the client package.
