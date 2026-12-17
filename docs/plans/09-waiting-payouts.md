@@ -7032,7 +7032,18 @@ would have to be before any downgrade, with every waiting share claimed. While o
 with another upgrade instead. No devnet run may be in progress, from this checkout or any other.
 
 Build first, from the commit that will be merged and not from the checkout of `main` used below, so that the check below
-is recent when the upgrade is sent: `anchor build --verifiable`.
+is recent when the upgrade is sent:
+
+```bash
+rm -f target/verifiable/stint.so && anchor build --verifiable && sha256sum target/verifiable/stint.so
+```
+
+The old file is removed first: a build that fails would leave it there, the scripts of Step 3 would deploy it again, and
+the verification would pass. The sha256 must differ from the one in `README.md`, which is the deployed program's.
+
+The deploy script also needs the program's keypair in `target/deploy/stint-keypair.json`. In a fresh checkout,
+`anchor build` writes another key there, which the script refuses: put the program's own keypair back, or name it with
+`--program-keypair`.
 
 1. Stop every seller deployed on devnet, so that no session opens.
 2. Close the sessions that are open, **from a checkout of `main` as it is before this branch**. This branch's tools look for
@@ -7074,8 +7085,13 @@ scripts/verify-deployment.sh target/verifiable/stint.so
 ```
 
 Expected: the dry run prints the upgrade it would send. The program is about 9,000 bytes larger than the one deployed, so
-the script extends its data account first. The verification exits 0, the deployed bytes equal the verifiable build's. Note
-the size and the sha256 it prints.
+the upgrade extends its data account first, by 10,240 bytes, the least the loader accepts. The verification exits 0, the
+deployed bytes equal the verifiable build's. Note the size and the sha256 it prints.
+
+Run the check of Step 2 a last time, before any seller starts again: the upload takes a while, and anybody can open a
+session in the meantime. Expected: `"result":[]`. An account whose `space` is 250 is a session of the previous program that
+this one cannot read, and its deposit is stuck. While no account of 274 bytes exists, the previous program can be deployed
+again to close it, then this one. Otherwise the operator decides, as in Step 2.
 
 - [ ] **Step 4: Devnet runs (the operator, with the devnet seed)**
 
