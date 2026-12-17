@@ -7090,8 +7090,16 @@ deployed bytes equal the verifiable build's. Note the size and the sha256 it pri
 
 Run the check of Step 2 a last time, before any seller starts again: the upload takes a while, and anybody can open a
 session in the meantime. Expected: `"result":[]`. An account whose `space` is 250 is a session of the previous program that
-this one cannot read, and its deposit is stuck. While no account of 274 bytes exists, the previous program can be deployed
-again to close it, then this one. Otherwise the operator decides, as in Step 2.
+this one cannot read, and its deposit is stuck. To free it, while the list holds no account of 274 bytes:
+
+1. In the checkout of `main` of Step 2, build the previous program with the same command. Its sha256 must be the one in
+   `README.md`.
+2. Run the check again: if an account of 274 bytes has appeared, stop here. Otherwise deploy the previous program at once.
+3. Close the session with the tools of that checkout.
+4. Back in this checkout, start this step again from its first check, and build again if `target/verifiable/stint.so` is no
+   longer the new program.
+
+If an account of 274 bytes exists, do not go back to the previous program: the operator decides, as in Step 2.
 
 - [ ] **Step 4: Devnet runs (the operator, with the devnet seed)**
 
