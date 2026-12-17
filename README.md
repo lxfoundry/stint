@@ -130,9 +130,11 @@ a session just paid for, the gate closes the session without the minimum charge,
 served. A resource can also end a session through the gate's private admin port, with the same waiver. The [plans](docs/plans/README.md) record how each stage was
 built.
 
-A buyer that has closed its refund account gets `409 refund_account_closed` on a close that would refund it, and its
-session goes on. To be refunded for the unused time, it recreates the account and closes again before the paid time
-ends; otherwise the whole paid time is charged.
+A close always ends the session, and the charge stops there. If a party's USDC account is closed or frozen at that
+moment, the other party is paid at once, and the first one's share waits in the program: the answer to the close says how
+much, and until when. The program's `claim`, which anyone may send, pays it once the account can receive it. After 30
+days for a closed account, or a year for a frozen one, a claim can pay the share to the other party, so that a share
+nobody comes back for does not lock the session's accounts for ever.
 
 ### Before a production release
 
@@ -142,8 +144,7 @@ the [Production release](https://github.com/lxfoundry/stint/milestone/1) milesto
 
 | Area | What is missing | Scenario | Issue |
 |---|---|---|---|
-| Account edge cases | Recreate a closed `receiver_token` before a close that pays it | 27 | [#33](https://github.com/lxfoundry/stint/issues/33) |
-| Account edge cases | Frozen accounts: back off in the sweeper, and freeze and thaw in the local harness | 28 | [#34](https://github.com/lxfoundry/stint/issues/34) |
+| Account edge cases | A command that claims what a close left waiting, and the facilitator's recovery of its rent | — | [#34](https://github.com/lxfoundry/stint/issues/34) |
 | Scale and restarts | Run a seller's gate as several instances | 11 | [#35](https://github.com/lxfoundry/stint/issues/35) |
 | Scale and restarts | Restore a gate's sessions and timers after a restart | 23 | [#36](https://github.com/lxfoundry/stint/issues/36) |
 | Scale and restarts | A client state store, and recovery of leftover sessions at start-up | 29 | [#37](https://github.com/lxfoundry/stint/issues/37) |
@@ -325,8 +326,8 @@ committed. Back it up.
 
 On devnet the program is `5iCYPqLjCWw5KzQTU6NBUhR2hxg5SWGmS1ctUn3qESvr`, its upgrade authority is
 `3DjL1cy8rLGXbNrHRDHUrUk1RuEsxSLGybL6kMY1oWgZ`, and `scripts/verify-deployment.sh` confirmed that its bytes are
-`target/verifiable/stint.so` as `anchor build --verifiable` built it: 199,472 bytes, sha256
-`ae1bdd4b32e9cb78680d187910490ffa267409222f71373ca6c62bab8f5d2fe0`. An upgrade changes the hash.
+`target/verifiable/stint.so` as `anchor build --verifiable` built it: 208,576 bytes, sha256
+`0c030aff879ee8b5d6fabf7c167ea8434a440781136b7144015c7d1d3ffacbd1`. An upgrade changes the hash.
 ## Running the scenarios on devnet
 
 `pnpm e2e:devnet` runs the end-to-end scenarios against devnet, with the program deployed by
@@ -353,7 +354,7 @@ watch: it plays no part in any scenario, and the fees that runs spend are the on
 come back to it, apart from the rent, paid once for a seed, of scenario 20's second mint and of the seller's account
 for it.
 
-Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 30, 32, 34, 35 and 36 pass on devnet.
+Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 30, 32, 34, 35 and 36 pass on devnet.
 
 A run checks that the endpoint is devnet and that the program is deployed, then cleans up: it closes
 every session that the seed's keys have open, revokes the allowances they granted, and returns what they hold to

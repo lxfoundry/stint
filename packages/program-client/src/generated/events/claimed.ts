@@ -12,6 +12,8 @@ import {
   fixEncoderSize,
   getAddressDecoder,
   getAddressEncoder,
+  getBooleanDecoder,
+  getBooleanEncoder,
   getBytesEncoder,
   getConstantDecoder,
   getConstantEncoder,
@@ -41,14 +43,32 @@ export function getClaimedEventDiscriminatorBytes(): ReadonlyUint8Array {
 
 export type ClaimedEvent = {
   session: Address;
+  /** The receiver's share, paid to the receiver. */
   amount: bigint;
   claimed: bigint;
+  /** The buyer's share, paid to the refund account. The last four fields are zero while the session runs. */
+  refunded: bigint;
+  /** The buyer's share, paid to the receiver. */
+  redirected: bigint;
+  /** The receiver's share, paid to the refund account. */
+  returned: bigint;
+  /** Whether nothing waits any more: the session and the vault are closed. */
+  finished: boolean;
 };
 
 export type ClaimedEventArgs = {
   session: Address | HasAddress;
+  /** The receiver's share, paid to the receiver. */
   amount: number | bigint;
   claimed: number | bigint;
+  /** The buyer's share, paid to the refund account. The last four fields are zero while the session runs. */
+  refunded: number | bigint;
+  /** The buyer's share, paid to the receiver. */
+  redirected: number | bigint;
+  /** The receiver's share, paid to the refund account. */
+  returned: number | bigint;
+  /** Whether nothing waits any more: the session and the vault are closed. */
+  finished: boolean;
 };
 
 /** Gets the encoder for {@link ClaimedEventArgs} event data. */
@@ -58,6 +78,10 @@ export function getClaimedEventEncoder(): FixedSizeEncoder<ClaimedEventArgs> {
       ["session", getAddressEncoder()],
       ["amount", getU64Encoder()],
       ["claimed", getU64Encoder()],
+      ["refunded", getU64Encoder()],
+      ["redirected", getU64Encoder()],
+      ["returned", getU64Encoder()],
+      ["finished", getBooleanEncoder()],
     ]),
     [getConstantEncoder(CLAIMED_EVENT_DISCRIMINATOR)],
   );
@@ -70,6 +94,10 @@ export function getClaimedEventDecoder(): FixedSizeDecoder<ClaimedEvent> {
       ["session", getAddressDecoder()],
       ["amount", getU64Decoder()],
       ["claimed", getU64Decoder()],
+      ["refunded", getU64Decoder()],
+      ["redirected", getU64Decoder()],
+      ["returned", getU64Decoder()],
+      ["finished", getBooleanDecoder()],
     ]),
     [getConstantDecoder(CLAIMED_EVENT_DISCRIMINATOR)],
   );

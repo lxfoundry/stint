@@ -35,6 +35,14 @@ export function paidUntil(session: { startedAt: bigint; deposited: bigint; rate:
   return session.startedAt + session.deposited / session.rate;
 }
 
+/**
+ * Whether a close has ended the session (spec §4.3). Its account can outlive it, while a share waits: a reader that asks
+ * whether a session is over must ask this as well as whether the account exists.
+ */
+export function hasEnded(session: { endedAt: bigint }): boolean {
+  return session.endedAt !== 0n;
+}
+
 /** An instruction as it appears in a transaction's inner instructions. */
 export interface ProgramInstruction {
   readonly programAddress: Address;

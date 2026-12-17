@@ -63,11 +63,8 @@ both are empty), and look at its balance before each deploy (for example `solana
 
 The start-up's own check is smaller. It keeps 0.01 SOL beyond what it sends, and only when it has something to send: a
 restart that finds the two keys full and the seller's USDC account in place checks nothing. Yet the start-up closes each
-session an earlier process left open, and the funding key pays for each close: the rent of up to two token accounts,
-the receiver's and the buyer's, which the close creates if they are gone (2,039,280 lamports each), and the fee of two
-signatures (5,000 lamports each). That is 2 × 2,039,280 + 2 × 5,000 = 4,088,560 lamports, about 0.0041 SOL, for each
-session it closes. 0.05 SOL pays for 12 sessions (12 × 4,088,560 = 49,062,720 lamports); the start-up's 0.01 SOL, for
-one or two.
+session an earlier process left open, and the funding key pays the fee of each close: two signatures, 10,000 lamports.
+0.05 SOL pays for thousands of them.
 
 A close the key cannot pay for is not retried. Its session is listed under `failed` in the `start_clean_up` line, and it
 runs to the end of its paid time, when the sweeper closes it: the seller is paid in full, and the buyer is not refunded

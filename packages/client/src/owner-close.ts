@@ -1,6 +1,7 @@
 import {
   fetchEncodedAccount,
   getBase58Decoder,
+  getBase64Encoder,
   type Address,
   type Base58EncodedBytes,
   type Instruction,
@@ -17,7 +18,9 @@ import {
   decodeSession,
   eventAccounts,
   getCloseInstruction,
+  getSessionDecoder,
   getSessionSize,
+  hasEnded,
 } from "@lxfoundry/stint-program-client";
 import { associatedTokenAddress } from "@lxfoundry/stint-x402";
 
@@ -31,8 +34,8 @@ export const SESSION_REFUND_OWNER_OFFSET = 146n;
 
 /**
  * A session that the refund owner cannot close this way, said before anything is signed. `closed`: no session at the
- * address, which is what a close that came first leaves; `not-session`: the address holds an account that is not a session
- * of the program; `not-owner`: the owner does not fund it; `other-agent`: another key opened it.
+ * address, or one that has ended, which is what a close that came first leaves; `not-session`: the address holds an
+ * account that is not a session of the program; `not-owner`: the owner does not fund it; `other-agent`: another key opened it.
  */
 export class OwnerCloseError extends Error {
   override name = "OwnerCloseError";
@@ -62,17 +65,19 @@ function isClosedAddress(account: MaybeEncodedAccount): boolean {
   return !account.exists || (account.programAddress === SYSTEM_PROGRAM_ADDRESS && account.data.length === 0);
 }
 
-/** Whether `account` is an open session: an account of the program that holds a session's bytes. */
-function isOpenSession(account: ExistingAccount): boolean {
+/** Whether `account` holds a session, running or ended: an account of the program with a session's bytes. */
+function isSession(account: ExistingAccount): boolean {
   return account.programAddress === STINT_PROGRAM_ADDRESS && isSessionData(account.data);
 }
 
 /**
- * Whether `session` is gone: its address is a closed one (see `isClosedAddress`), read at `confirmed`. An account of
- * anything else, a session or not, is not gone.
+ * Whether `session` is over, read at `confirmed`: its address is a closed one (see `isClosedAddress`), or holds a session
+ * that a close has ended and whose account stays while a share waits (spec §4.3). An account of anything else is neither.
  */
-export async function isSessionGone(rpc: Rpc<SolanaRpcApi>, session: Address): Promise<boolean> {
-  return isClosedAddress(await fetchEncodedAccount(rpc, session, { commitment: "confirmed" }));
+export async function isSessionOver(rpc: Rpc<SolanaRpcApi>, session: Address): Promise<boolean> {
+  const account = await fetchEncodedAccount(rpc, session, { commitment: "confirmed" });
+  if (!account.exists || isClosedAddress(account)) return true;
+  return isSession(account) && hasEnded(decodeSession(account).data);
 }
 
 /**
@@ -98,7 +103,10 @@ export async function findOwnerSessions(
       ],
     })
     .send();
-  return accounts.map(({ pubkey }) => pubkey);
+  // The node takes no fifth filter: those that have ended, whose refund waits, are left out here.
+  const decoder = getSessionDecoder();
+  const base64 = getBase64Encoder();
+  return accounts.filter(({ account }) => !hasEnded(decoder.decode(base64.encode(account.data[0])))).map(({ pubkey }) => pubkey);
 }
 
 /**
@@ -115,10 +123,11 @@ export async function ownerCloseInstruction(
   const account = await fetchEncodedAccount(rpc, session, { commitment: "confirmed" });
   // `!account.exists` only narrows the type for what follows: `isClosedAddress` covers it.
   if (!account.exists || isClosedAddress(account)) throw new OwnerCloseError(`no open session at ${session}`, "closed");
-  if (!isOpenSession(account)) {
+  if (!isSession(account)) {
     throw new OwnerCloseError(`${session} is not a session: it is an account of ${account.programAddress}`, "not-session");
   }
   const stored = decodeSession(account).data;
+  if (hasEnded(stored)) throw new OwnerCloseError(`session ${session} has already been closed`, "closed");
   if (stored.refundOwner !== owner.address) {
     throw new OwnerCloseError(`session ${session} refunds ${stored.refundOwner}, not ${owner.address}: only its refund owner may close it`, "not-owner");
   }

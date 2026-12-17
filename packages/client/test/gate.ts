@@ -33,6 +33,8 @@ export interface TestGate {
   readonly escaped: unknown[];
   /** While set, the chain cannot return the `Closed` event of a confirmed close. */
   hideClosedEvent: boolean;
+  /** What the gate's close leaves waiting, of the receiver's 8,000 and the buyer's 22,000. Default: nothing. */
+  waits: { receiver: bigint; refund: bigint; until?: bigint };
   /** While set, the resource cannot start: `provision()` throws, and the gate closes the session waiving the minimum. */
   provisionFails: boolean;
   /** What the facilitator answers `/verify` with. Default `{ isValid: true }`. */
@@ -105,7 +107,7 @@ export async function startTestGate(buyer: Address, onAttach: (socket: WebSocket
   const escaped: unknown[] = [];
   const now = Date.now();
   const stored: SessionArgs = {
-    version: 1,
+    version: 2,
     bump: 255,
     authority: buyer,
     seed: 7n,
@@ -120,6 +122,10 @@ export async function startTestGate(buyer: Address, onAttach: (socket: WebSocket
     startedAt: BigInt(Math.floor(now / 1000)),
     deposited: 30_000n,
     claimed: 0n,
+    endedAt: 0n,
+    receiverWaiting: 0n,
+    closedClaimSeconds: 2_592_000,
+    frozenClaimSeconds: 31_536_000,
   };
   const gateHost = await listening();
   const facilitatorHost = await listening();
@@ -157,11 +163,19 @@ export async function startTestGate(buyer: Address, onAttach: (socket: WebSocket
     chain: {
       latestBlockhash: async () => ({ blockhash: BLOCKHASH, lastValidBlockHeight: 100n }),
       readSession: async () => (testGate.sessionOpen ? (stored as unknown as Session) : undefined),
-      accountGone: async () => false,
       closedEvent: async () =>
         testGate.hideClosedEvent
           ? undefined
-          : ({ claimed: 0n, owed: 8_000n, refunded: 22_000n, redirected: 0n, kind: CloseKind.Standard } as ClosedEvent),
+          : ({
+              claimed: 0n,
+              owed: 8_000n,
+              refunded: 22_000n - testGate.waits.refund,
+              redirected: 0n,
+              receiverWaiting: testGate.waits.receiver,
+              refundWaiting: testGate.waits.refund,
+              waitsUntil: testGate.waits.until ?? 1_802_592_008n,
+              kind: CloseKind.Standard,
+            } as ClosedEvent),
     },
     adapter: {
       provision: async () => {
@@ -250,6 +264,7 @@ export async function startTestGate(buyer: Address, onAttach: (socket: WebSocket
     payments,
     escaped,
     hideClosedEvent: false,
+    waits: { receiver: 0n, refund: 0n },
     provisionFails: false,
     verifyAnswer: { isValid: true },
     closeSettlement: { success: true, transaction: "sig", network: NETWORK },

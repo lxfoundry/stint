@@ -25,6 +25,9 @@ function closeTransaction(session: Address, closedBy: Address) {
     closedBy,
     paidUntil: 1_800_000_010n,
     at: 1_800_000_011n,
+    receiverWaiting: 0n,
+    refundWaiting: 0n,
+    waitsUntil: 0n,
   });
   return transaction([getBase58Decoder().decode(Uint8Array.from([...EVENT_IX_TAG, ...event]))]);
 }

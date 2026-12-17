@@ -25,9 +25,11 @@ import {
   STINT_PROGRAM_ADDRESS,
   eventAccounts,
   fetchMaybeSession,
+  getClaimInstruction,
   getCloseInstruction,
   getSessionDecoder,
   getSessionSize,
+  hasEnded,
   paidUntil,
 } from "@lxfoundry/stint-program-client";
 import { associatedTokenAddress } from "@lxfoundry/stint-x402";
@@ -249,7 +251,8 @@ export interface CloseOutcome {
  * and so is the buyer's refund account if the close is made before `paid_until` (spec §12.6; S7): a transaction
  * is atomic (S13), so nothing is half done. From `paid_until` on, the program pays a residual owed to a missing
  * refund account to the receiver (spec §4.3), so recreating it would only donate its rent, about 0.002 SOL, to
- * an owner the harness may not hold.
+ * an owner the harness may not hold. A session that a close has ended, whose account stays while a share waits, gets a
+ * `claim` instead, with both accounts created first: it pays what waits and returns the rent.
  */
 export async function closeSessions(
   rpc: Rpc<SolanaRpcApi>,
@@ -274,21 +277,18 @@ export async function closeSessions(
       // The chain's clock only moves forward: a close read as before `paid_until` may land after it, which creates the
       // account for nothing, but one read as after it cannot need the account.
       const now = (await fetchSysvarClock(rpc, { commitment: "confirmed" })).unixTimestamp;
-      if (now < paidUntil(stored)) {
+      if (hasEnded(stored) || now < paidUntil(stored)) {
         instructions.push(await getCreateAssociatedTokenIdempotentInstructionAsync({ payer: funding.signer, owner: stored.refundOwner, mint: stored.mint }));
       }
-      instructions.push(
-        getCloseInstruction({
-          closer,
-          session,
-          vault: await associatedTokenAddress(session, stored.mint),
-          receiverToken: await associatedTokenAddress(stored.receiver, stored.mint),
-          refundTo: await associatedTokenAddress(stored.refundOwner, stored.mint),
-          rentPayer: stored.rentPayer,
-          ...(await eventAccounts()),
-          kind: CloseKind.Standard,
-        }),
-      );
+      const accounts = {
+        session,
+        vault: await associatedTokenAddress(session, stored.mint),
+        receiverToken: await associatedTokenAddress(stored.receiver, stored.mint),
+        refundTo: await associatedTokenAddress(stored.refundOwner, stored.mint),
+        rentPayer: stored.rentPayer,
+        ...(await eventAccounts()),
+      };
+      instructions.push(hasEnded(stored) ? getClaimInstruction(accounts) : getCloseInstruction({ ...accounts, closer, kind: CloseKind.Standard }));
       await sendInstructions(rpc, funding.signer, instructions, options);
       outcome.closed.push(session);
     } catch (error) {

@@ -1,6 +1,6 @@
 import { fetchMaybeToken } from "@solana-program/token";
 import { createSolanaRpc, type Rpc, type SolanaRpcApi } from "@solana/kit";
-import { describeError, type Buyer, type ScenarioContext, type StackControl, type Target } from "@lxfoundry/stint-conformance";
+import { describeError, type Buyer, type Capability, type ScenarioContext, type StackControl, type Target } from "@lxfoundry/stint-conformance";
 import { createFacilitatorClient } from "@lxfoundry/stint-gate";
 import { associatedTokenAddress } from "@lxfoundry/stint-x402";
 import { assertDevnet, assertProgramDeployed } from "../devnet/config.js";
@@ -12,6 +12,8 @@ import { USDC_DEVNET_MINT } from "../fixtures/usdc.js";
 import { createDirectChain } from "./direct.js";
 import { TEST_TERMS, startServices, type ServiceKeys, type Services } from "./services.js";
 
+/** What the devnet target offers the scenarios (spec §12.2): no chain control, since the harness holds none of USDC's authorities there. */
+export const DEVNET_CAPABILITIES: ReadonlySet<Capability> = new Set(["stack", "allowance", "facilitatorApi"]);
 /** What the funding key must hold to start: fees and rent for the stack, and the buyers' USDC. */
 export const MINIMUM_FUNDS = { lamports: 500_000_000n, usdc: 5_000_000n };
 /** What each key of the stack that spends SOL is given: Kora's fee payer and the rent payer. */
@@ -169,7 +171,7 @@ export async function startDevnetStack(options: DevnetStackOptions): Promise<Dev
   // The facilitator keeps its address when it restarts, so one client serves every context.
   const facilitatorApi = createFacilitatorClient(services.facilitator.url, services.facilitatorApiKey);
 
-  const target: Target = { name: "devnet", capabilities: new Set(["stack", "allowance", "facilitatorApi"]) };
+  const target: Target = { name: "devnet", capabilities: DEVNET_CAPABILITIES };
   let nextBuyer = 0;
   let stopping: Promise<void> | undefined;
   /** What the run has lent its buyers from the funding key. It comes back only at the clean-up, so it must fit in what a start-up requires. */
@@ -204,11 +206,11 @@ export async function startDevnetStack(options: DevnetStackOptions): Promise<Dev
     reportOutage: (session) => services.stream.gate.reportOutage(session),
     closeByResource: (session, options) => services.closeByResource(session, options?.key),
   };
-  const sellerWallet = keys.stack.seller.signer.address;
+  const seller = keys.stack.seller.signer;
   const direct = createDirectChain({
     rpc,
     terms: TEST_TERMS,
-    seller: { wallet: sellerWallet, usdcAccount: await associatedTokenAddress(sellerWallet, USDC_DEVNET_MINT) },
+    seller: { signer: seller, usdcAccount: await associatedTokenAddress(seller.address, USDC_DEVNET_MINT) },
     // The funding key pays the fee of the harness's own transactions (spec §12.6), so the rent payer's balance changes by rent only.
     feePayer: funding.signer,
     rentPayer: async () => {

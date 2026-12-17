@@ -33,7 +33,6 @@ async function fakes(): Promise<{ facilitator: FacilitatorClient; chain: GateCha
     chain: {
       latestBlockhash: async () => ({ blockhash: "EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N", lastValidBlockHeight: 100n }),
       readSession: async () => undefined,
-      accountGone: async () => false,
       closedEvent: async () => undefined,
     },
   };

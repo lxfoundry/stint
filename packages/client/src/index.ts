@@ -11,6 +11,7 @@ export {
   type StintClient,
   type StintSession,
   type TopUpReceipt,
+  type WaitingShares,
 } from "./client.js";
 export {
   ToolError,
@@ -30,6 +31,7 @@ export {
   type Tool,
   type TopUpInput,
   type TopUpOutput,
+  type WaitingOutput,
 } from "./tools.js";
 export { OwnerCloseError, findOwnerSessions, ownerCloseInstruction } from "./owner-close.js";
 export { sendInstructions } from "./send.js";

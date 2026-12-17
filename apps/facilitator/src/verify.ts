@@ -1,4 +1,4 @@
-import { fetchMaybeToken, getTokenSize } from "@solana-program/token";
+import { getTokenSize } from "@solana-program/token";
 import {
   address,
   blockhash,
@@ -10,10 +10,12 @@ import {
   type TransactionError,
 } from "@solana/kit";
 import {
+  STINT_ERROR__SESSION_ENDED,
   STINT_ERROR__SESSION_EXPIRED,
   STINT_PROGRAM_ADDRESS,
   fetchMaybeSession,
   getSessionSize,
+  hasEnded,
   paidUntil,
   type Session,
 } from "@lxfoundry/stint-program-client";
@@ -33,6 +35,7 @@ import {
   inspectTransaction,
   readElapsedPayload,
   readElapsedRequirements,
+  readTokenState,
   refuse,
   sameRequirements,
   sellerTermsOf,
@@ -113,9 +116,10 @@ export async function verifyPayment(ctx: FacilitatorContext, payload: unknown, r
     const check = await checkOpenTransaction(tx, requirements, ctx.keys);
     if (!check.ok) return check;
     const receiverToken = await associatedTokenAddress(address(requirements.payTo), address(requirements.asset));
-    if (!(await fetchMaybeToken(ctx.rpc, receiverToken)).exists) {
-      return refuse("invalid_terms", "payTo has no token account for the asset");
-    }
+    // Its share of the session would wait, and this facilitator's rent with it (spec §4.3).
+    const receiverState = await readTokenState(ctx.rpc, receiverToken);
+    if (receiverState === "closed") return refuse("invalid_terms", "payTo has no token account for the asset");
+    if (receiverState === "frozen") return refuse("invalid_terms", "payTo's token account for the asset is frozen");
     facts = { payer: check.value.authority, session: check.value.session };
     receipt = { vault: check.value.vault, amount: BigInt(requirements.amount) };
     const [sessionRent, vaultRent] = await Promise.all([
@@ -174,6 +178,8 @@ async function loadMatchingSession(
   const session = address(requirements.extra.session);
   const stored = await fetchMaybeSession(ctx.rpc, session, { commitment: "confirmed" });
   if (!stored.exists) return refuse("unknown_session", "no such session");
+  // Its account stays while a share waits in the vault (spec §4.3): for a top-up or a close, the session is over.
+  if (hasEnded(stored.data)) return refuse("unknown_session", "the session has ended");
   if (!sessionMatches(stored.data, sellerTermsOf(requirements))) {
     return refuse("invalid_terms", "the session's terms differ from the requirements");
   }
@@ -209,6 +215,8 @@ export async function simulate(
     // Only `top_up` raises it, from `paid_until` on (spec §4.3): the chain's clock had reached the end, though the
     // facilitator's had not.
     if (customErrorOf(tx, value.err, STINT_PROGRAM_ADDRESS) === STINT_ERROR__SESSION_EXPIRED) return refuse("session_expired", message);
+    // Another close landed after the session was read: the answer is the one that read would give now.
+    if (customErrorOf(tx, value.err, STINT_PROGRAM_ADDRESS) === STINT_ERROR__SESSION_ENDED) return refuse("unknown_session", message);
     // The chain has processed this very message (S16): the payment may have landed, and this facilitator holds no record
     // of it, or it would not be verifying it (spec §5.5, "Already processed, with no record").
     if (value.err === "AlreadyProcessed") return refuse("already_processed", message);

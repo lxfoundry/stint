@@ -97,11 +97,11 @@ export interface Harness {
   sessions: Map<Address, Session>;
   /** The close `lastClose` finds for each session; a session absent here has no close showing. */
   closes: Map<Address, ClosedEvent>;
-  /** The accounts the fake chain reports gone (`GateChain.accountGone`): a test adds the buyer's refund account here. */
-  goneAccounts: Set<Address>;
+  /** The `Closed` event of a close the gate settles: a test changes its amounts. */
+  closedEvent: ClosedEvent;
   /** Faults and pauses a test switches on. */
-  fail: { supported: boolean; settleClose: boolean; closedEvent: boolean; provision: boolean; teardown: boolean; watch: boolean; lastClose: boolean; accountGone: boolean };
-  hold: { provision?: Promise<void>; settleClose?: Promise<void>; settleTopUp?: Promise<void>; readSession?: Promise<void>; lastClose?: Promise<void>; accountGone?: Promise<void> };
+  fail: { supported: boolean; settleClose: boolean; closedEvent: boolean; provision: boolean; teardown: boolean; watch: boolean; lastClose: boolean };
+  hold: { provision?: Promise<void>; settleClose?: Promise<void>; settleTopUp?: Promise<void>; readSession?: Promise<void>; lastClose?: Promise<void> };
   /** Runs inside the fake facilitator's close, after `hold` and before `fail`: a test changes the chain here. */
   onSettleClose?: () => void;
   /**
@@ -109,7 +109,7 @@ export interface Harness {
    * settlement that answers nothing is a node that does not show the settlement's transaction yet.
    */
   missing: { session: number; closedEvent: number; after: number };
-  reads: { session: number; closedEvent: number; lastClose: number; after: number; accountGone: number };
+  reads: { session: number; closedEvent: number; lastClose: number; after: number };
   /** Rejections that escaped `handleRequest`: the gate must contain its own errors. */
   escaped: unknown[];
   /** The gate's session clock and its timers: the timers run only when a test fires them. */
@@ -148,11 +148,20 @@ export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" 
     settleAnswer: () => ({ success: true, transaction: "sig", network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" }),
     sessions: new Map<Address, Session>(),
     closes: new Map<Address, ClosedEvent>(),
-    goneAccounts: new Set(),
-    fail: { supported: false, settleClose: false, closedEvent: false, provision: false, teardown: false, watch: false, lastClose: false, accountGone: false },
+    closedEvent: {
+      claimed: 0n,
+      owed: 8_000n,
+      refunded: 22_000n,
+      redirected: 0n,
+      receiverWaiting: 0n,
+      refundWaiting: 0n,
+      waitsUntil: 0n,
+      kind: CloseKind.Standard,
+    },
+    fail: { supported: false, settleClose: false, closedEvent: false, provision: false, teardown: false, watch: false, lastClose: false },
     hold: {},
     missing: { session: 0, closedEvent: 0, after: 0 },
-    reads: { session: 0, closedEvent: 0, lastClose: 0, after: 0, accountGone: 0 },
+    reads: { session: 0, closedEvent: 0, lastClose: 0, after: 0 },
     escaped: [],
     clock,
     timers: new FakeTimers(clock),
@@ -181,13 +190,7 @@ export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" 
     closedEvent: async () => {
       if (harness.fail.closedEvent) throw new Error("rpc down");
       if (harness.reads.closedEvent++ < harness.missing.closedEvent) return undefined;
-      return { claimed: 0n, owed: 8_000n, refunded: 22_000n, redirected: 0n, kind: CloseKind.Standard } as ClosedEvent;
-    },
-    accountGone: async (account) => {
-      harness.reads.accountGone++;
-      await harness.hold.accountGone;
-      if (harness.fail.accountGone) throw new Error("rpc down");
-      return harness.goneAccounts.has(account);
+      return harness.closedEvent;
     },
     // A held look is counted when it starts.
     lastClose: async (session) => {
@@ -335,6 +338,10 @@ export function helpers(get: () => Harness) {
       startedAt: BigInt(NOW_MS / 1000),
       deposited: 30_000n,
       claimed: 0n,
+      endedAt: 0n,
+      receiverWaiting: 0n,
+      closedClaimSeconds: 2_592_000,
+      frozenClaimSeconds: 31_536_000,
     } as Session);
     const payload: PaymentPayload = {
       x402Version: 2,

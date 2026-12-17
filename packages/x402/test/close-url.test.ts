@@ -17,7 +17,7 @@ describe("the closeUrl wire (spec §6.1)", () => {
   let authority: KeyPairSigner;
   let session: Address;
   let feePayer: Address;
-  let stored: Omit<Session, "discriminator" | "version" | "bump">;
+  let stored: Parameters<typeof storedSessionFields>[1];
   let info: CloseInfo;
 
   beforeAll(async () => {

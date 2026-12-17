@@ -16,6 +16,7 @@ import {
   fetchMaybeSession,
   getSessionDecoder,
   getSessionSize,
+  hasEnded,
   paidUntil,
   type Session,
 } from "@lxfoundry/stint-program-client";
@@ -63,6 +64,11 @@ export const DEFAULT_SWEEP_INTERVAL_MS = 30_000;
  */
 const RENT_PAYER_OFFSET = 178n;
 
+/** Where it stores `ended_at`: after the rent payer come the rate 8, the two durations 4 each, the start 8, the deposit 8 and the claims 8. */
+const ENDED_AT_OFFSET = 250n;
+/** `ended_at` of a running session, 8 bytes of zero, in base58. */
+const RUNNING = "11111111" as Base58EncodedBytes;
+
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 function describeFailure(settled: SettleResponse): string {
@@ -93,6 +99,8 @@ export function createSweeper(deps: SweeperDeps): Sweeper {
           { dataSize: BigInt(getSessionSize()) },
           { memcmp: { offset: 0n, bytes: getBase58Decoder().decode(SESSION_DISCRIMINATOR) as Base58EncodedBytes, encoding: "base58" } },
           { memcmp: { offset: RENT_PAYER_OFFSET, bytes: ctx.keys.rentPayer as string as Base58EncodedBytes, encoding: "base58" } },
+          // The running sessions only. The fourth filter is the last one a node accepts.
+          { memcmp: { offset: ENDED_AT_OFFSET, bytes: RUNNING, encoding: "base58" } },
         ],
       })
       .send();
@@ -104,27 +112,29 @@ export function createSweeper(deps: SweeperDeps): Sweeper {
   }
 
   /**
-   * True when the account is gone now, or holds another session (it started at another moment): a close that failed lost a
-   * race to another one, and has nothing left to do. A read that fails settles nothing: false.
+   * True when the session is over now: its account is gone, holds another session (it started at another moment), or says
+   * that the session has ended. A close that failed then lost a race to another one, and has nothing left to do. A read
+   * that fails settles nothing: false.
    */
   async function closedMeanwhile(session: Address, stored: Session): Promise<boolean> {
     try {
       const current = await fetchMaybeSession(ctx.rpc, session, { commitment: "confirmed" });
-      return !current.exists || current.data.startedAt !== stored.startedAt;
+      return !current.exists || current.data.startedAt !== stored.startedAt || hasEnded(current.data);
     } catch {
       return false;
     }
   }
 
   /**
-   * Closes one session; throws when the close fails. "skipped": it is gone, no longer expired, or not ours to close, or its
-   * close failed because the gate's, or another instance's, landed first (spec §6.4: a second close finds the account gone).
+   * Closes one session; throws when the close fails. "skipped": it is over, no longer expired, or not ours to close, or its
+   * close failed because the gate's, or another instance's, landed first (spec §6.4: a second close finds the session over).
    */
   async function closeOne(session: Address, now: bigint): Promise<"closed" | "skipped"> {
     // The listing may be old, or from another node: the gate or another instance may have closed the session since. The scan
     // endpoint may be a third party's, too: the filters it was asked for are not taken on trust, because a close costs a fee.
     const current = await fetchMaybeSession(ctx.rpc, session, { commitment: "confirmed" });
-    if (!current.exists || current.data.rentPayer !== ctx.keys.rentPayer || paidUntil(current.data) > now) return "skipped";
+    if (!current.exists || current.data.rentPayer !== ctx.keys.rentPayer) return "skipped";
+    if (hasEnded(current.data) || paidUntil(current.data) > now) return "skipped";
     const stored = current.data;
     try {
       return await settleClose(session, stored);

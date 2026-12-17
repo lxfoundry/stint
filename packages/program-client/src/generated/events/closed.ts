@@ -52,7 +52,7 @@ export type ClosedEvent = {
   kind: CloseKind;
   /** Paid by earlier claims. */
   claimed: bigint;
-  /** Paid by this close. */
+  /** What the close charges beyond `claimed`: paid by it, except for `receiver_waiting`. */
   owed: bigint;
   refunded: bigint;
   redirected: bigint;
@@ -61,6 +61,15 @@ export type ClosedEvent = {
   paidUntil: bigint;
   /** The chain's clock at the close: `Clock::unix_timestamp`. */
   at: bigint;
+  /** The part of `owed` that waits in the vault, because the receiver's account or the vault cannot move tokens. */
+  receiverWaiting: bigint;
+  /** The buyer's share that waits in the vault, for the same reason. */
+  refundWaiting: bigint;
+  /**
+   * `at` plus the shortest deadline: until then, a share that waits can only be paid to its owner. The exception is the
+   * buyer's share of a session that ended at or after `paid_until`, which has no deadline.
+   */
+  waitsUntil: bigint;
 };
 
 export type ClosedEventArgs = {
@@ -68,7 +77,7 @@ export type ClosedEventArgs = {
   kind: CloseKindArgs;
   /** Paid by earlier claims. */
   claimed: number | bigint;
-  /** Paid by this close. */
+  /** What the close charges beyond `claimed`: paid by it, except for `receiver_waiting`. */
   owed: number | bigint;
   refunded: number | bigint;
   redirected: number | bigint;
@@ -77,6 +86,15 @@ export type ClosedEventArgs = {
   paidUntil: number | bigint;
   /** The chain's clock at the close: `Clock::unix_timestamp`. */
   at: number | bigint;
+  /** The part of `owed` that waits in the vault, because the receiver's account or the vault cannot move tokens. */
+  receiverWaiting: number | bigint;
+  /** The buyer's share that waits in the vault, for the same reason. */
+  refundWaiting: number | bigint;
+  /**
+   * `at` plus the shortest deadline: until then, a share that waits can only be paid to its owner. The exception is the
+   * buyer's share of a session that ended at or after `paid_until`, which has no deadline.
+   */
+  waitsUntil: number | bigint;
 };
 
 /** Gets the encoder for {@link ClosedEventArgs} event data. */
@@ -92,6 +110,9 @@ export function getClosedEventEncoder(): FixedSizeEncoder<ClosedEventArgs> {
       ["closedBy", getAddressEncoder()],
       ["paidUntil", getI64Encoder()],
       ["at", getI64Encoder()],
+      ["receiverWaiting", getU64Encoder()],
+      ["refundWaiting", getU64Encoder()],
+      ["waitsUntil", getI64Encoder()],
     ]),
     [getConstantEncoder(CLOSED_EVENT_DISCRIMINATOR)],
   );
@@ -110,6 +131,9 @@ export function getClosedEventDecoder(): FixedSizeDecoder<ClosedEvent> {
       ["closedBy", getAddressDecoder()],
       ["paidUntil", getI64Decoder()],
       ["at", getI64Decoder()],
+      ["receiverWaiting", getU64Decoder()],
+      ["refundWaiting", getU64Decoder()],
+      ["waitsUntil", getI64Decoder()],
     ]),
     [getConstantDecoder(CLOSED_EVENT_DISCRIMINATOR)],
   );

@@ -451,6 +451,8 @@ export function createDemo(options: DemoOptions): Demo {
       if (receipt.paid !== undefined) session.paid = receipt.paid;
       if (receipt.refunded !== undefined) session.refunded = receipt.refunded;
       session.links.close = explorerTx(receipt.transaction);
+      const note = receipt.waiting?.note ?? receipt.note;
+      if (note !== undefined) say(note);
       logMovement({ kind: "close", sessionId: id, direction: "in", amount: receipt.refunded, before: balanceAfter(id), link: session.links.close });
     } catch (error) {
       if (session.state === "closing") session.state = "open";
@@ -489,7 +491,9 @@ export function createDemo(options: DemoOptions): Demo {
       const paidFor = session.paidUntil === undefined || now() < session.paidUntil * 1000;
       if (!isRunning(session) || !paidFor) return { closed: [], failed: [] };
       say(session.sessionId ? `closing session ${session.sessionId}` : "closing the session being opened");
-      return tools.closeAll();
+      const outcome = await tools.closeAll();
+      for (const { note } of [...(outcome.waiting ?? []), ...(outcome.amountsUnknown ?? [])]) say(note);
+      return outcome;
     },
   };
 }

@@ -26,17 +26,21 @@ browser.
 ### Guarantees
 
 - **The seller can never receive more than the elapsed time** (with a minimum duration, set in
-  the session's terms, which only the seller can waive) at the session's rate. The one addition is
-  the residual described next, if the buyer has closed its refund account (section 4.3).
+  the session's terms, which only the seller can waive) at the session's rate. There are two
+  additions, both from section 4.3: the residual described next, and a refund that nobody could pay
+  or claim for 30 days because the buyer closed its refund account, or for a year because that
+  account is frozen.
 - **The buyer's unused remainder always returns to the account it came from,** as long as the
-  buyer keeps that account. The payout maths is enforced by the program. Once the paid time has
-  ended, nothing unused is left, only a residual: a rounding remainder plus any tokens sent to the
-  vault by mistake. Both are zero when only exact payments (multiples of the rate) reached the
-  vault, as with the facilitator. If the buyer has closed its refund account by then, that
-  residual goes to the seller (section 4.3).
+  buyer keeps that account. If the buyer has closed it, the remainder waits in the program, and the
+  buyer has 30 days to recreate the account and claim it. The payout maths is enforced by the
+  program. Once the paid time has ended, nothing unused is left, only a residual: a rounding
+  remainder plus any tokens sent to the vault by mistake. Both are zero when only exact payments
+  (multiples of the rate) reached the vault, as with the facilitator. If the buyer's refund account
+  is closed or frozen by then, that residual goes to the seller (section 4.3).
 - **The buyer can end a session without the seller's gate:** through the facilitator, which
-  sponsors the fee, or on-chain with its own SOL. After the session ends, settling it needs
-  nobody's cooperation: anyone may do it.
+  sponsors the fee, or on-chain with its own SOL. It stops paying at that moment, whatever the state
+  of anybody's token account. After the paid time ends, closing the session needs nobody's
+  cooperation: anyone may do it.
 - **No intermediary holds funds.** The facilitator pays transaction fees and fronts account rent,
   but never takes custody of the payment.
 
@@ -116,8 +120,8 @@ are listed here once, and the sections that depend on them cite them as (S1) to 
   amount. *Used in 10.1.*
 - **S9. A transfer from a token account to itself succeeds and moves nothing.** *Used in 4.3.*
 - **S10. The mint's freeze authority can freeze any token account of that mint.** Nothing can be
-  transferred into or out of a frozen account. USDC's mint has a freeze authority, on devnet as on
-  mainnet. *Used in 4.6, 6.4, 11, 12.*
+  transferred into or out of a frozen account, and only the freeze authority can thaw it. USDC's
+  mint has a freeze authority, on devnet as on mainnet. *Used in 4.3, 4.6, 5.4, 6.4, 9.8, 11, 12.*
 
 **Rent, opening and closing**
 
@@ -128,7 +132,8 @@ are listed here once, and the sections that depend on them cite them as (S1) to 
   - It is a deposit, not a fee: it is released when the account is closed, to whichever account
     the closer names (S12), not necessarily to whoever funded it. *Used in 4.1, 4.3, 5.3, 6.3, 6.5, 9.1.*
 - **S12. Closing an account releases its deposit.** A token account with a zero balance can be
-  closed by its `owner` (or its close authority), unless it is frozen (S10).
+  closed by its `owner` (or its close authority), even when it is frozen (S10). An associated token
+  account created again at its address is not frozen. One that holds tokens cannot be closed.
   - Its whole SOL deposit goes to whichever account the closer names, whoever paid for it.
   - From the next transaction on, the address is empty: no data, owned by the System program. It
     has no lamports either, but anyone can send it some, and it then stays a System-owned account
@@ -143,7 +148,7 @@ are listed here once, and the sections that depend on them cite them as (S1) to 
     data or belongs to a program. Anchor's `init` relies on this; only `init_if_needed` accepts an
     account that already exists.
 
-  *Used in 4.1, 4.3, 5.3, 6.3, 7.3, 11.*
+  *Used in 4.1, 4.3, 5.3, 6.3, 6.4, 7.3, 9.8, 11.*
 
 **Transactions and time**
 
@@ -316,11 +321,11 @@ registry: each session records its own terms.
 ### 4.1 Accounts
 
 **Session**: a PDA at seeds `["session", authority, seed]`, where `seed` is a `u64` (little-endian
-bytes) chosen at random by the client. About 250 bytes. Only the Stint program can change its data
+bytes) chosen at random by the client. 274 bytes. Only the Stint program can change its data
 (S1) or sign for it (S3), which is what makes the program, and nobody else, the escrow's keeper. An
 address is unique only while its account exists: after a close, the same `(authority, seed)` could
 open again (S12), so clients draw a fresh random seed for every session. For the same reason, what
-off-chain components keep about a session ends when its account closes: the facilitator's record
+off-chain components keep about a session ends when a close ends it: the facilitator's record
 of the API key it opened through, and the gate's timers, subscription and connections. An open at
 a reused address starts with new records. The facilitator's settlement records (section 5.5) are
 the exception: they are kept per transaction, not per session, and follow their own expiry, which
@@ -342,14 +347,28 @@ can outlast the session.
 | `max_seconds` | `u32` | Maximum paid duration |
 | `started_at` | `i64` | Unix time at open (`Clock::unix_timestamp`) |
 | `deposited` | `u64` | Total credited deposits |
-| `claimed` | `u64` | Total paid to the receiver so far |
+| `claimed` | `u64` | Total paid to the receiver so far, for the session's time |
+| `ended_at` | `i64` | The chain's clock at the close that ended the session; 0 while it runs |
+| `receiver_waiting` | `u64` | What the receiver is still owed since the end (section 4.3) |
+| `closed_claim_seconds` | `u32` | Seconds after `ended_at` from which a share owed to a closed account can go to the other party |
+| `frozen_claim_seconds` | `u32` | The same, for a frozen account |
+
+The last two are copied at open from constants of the program, `CLOSED_CLAIM_SECONDS` (2,592,000: 30
+days) and `FROZEN_CLAIM_SECONDS` (31,536,000: 365 days). Changing a constant takes an upgrade, and
+applies to the sessions opened afterwards: a deadline already given is never shortened.
+
+**A session runs, then has ended.** It runs while its account exists and `ended_at` is 0. It has
+ended once a close has set `ended_at`, or once its account is gone. An ended session's account is
+there only while a share waits in the vault (section 4.3), and for every off-chain component that
+session is over, as if the account were gone: the gate, the facilitator and the client answer and act
+alike in both cases. Only a claim, and what looks for one, reads it.
 
 **Vault**: the associated token account of the session address for `mint` (S7). It holds the
 escrowed tokens; anyone can read its balance. Its `owner` is the session PDA, so only the Stint
 program can move the tokens out (S3, S4).
 
-Both accounts hold rent deposits fronted by the rent payer (S11). They are closed when the session
-closes, and their lamports return to `rent_payer` (S12).
+Both accounts hold rent deposits fronted by the rent payer (S11). They are closed by the instruction
+that empties the vault, the close in the usual case, and their lamports return to `rent_payer` (S12).
 
 **Account checks, in every instruction.** The caller supplies every account (S2), so:
 - `vault` MUST be exactly the associated token account of `session` for `mint`. A token account
@@ -381,8 +400,9 @@ owed       = max(claimed, due) - claimed              at close: what is still to
 refund     = vault.amount - owed                      at close
 ```
 
-`owed` excludes what earlier claims already paid, so it is exactly what the close transfers to the
-receiver. `refund` includes the rounding remainder (`deposited mod rate`) and any tokens that reached the
+`owed` excludes what earlier claims already paid, so it is exactly the receiver's share of the vault at
+the close, and `refund` is the buyer's. The close fixes both: whether a share is paid at once or waits
+(section 4.3), no later moment changes it. `refund` includes the rounding remainder (`deposited mod rate`) and any tokens that reached the
 vault without being credited.
 
 `claim` never pays the minimum: it pays `earned - claimed`. Both are running totals since
@@ -418,7 +438,8 @@ instruction that credits it succeed or fail together.
   - token and system programs.
 - **Checks:**
   - no session exists at the address. `session` is created with `init`, never `init_if_needed`, so
-    an open at the address of a live session fails and leaves it untouched (S12): a seed already
+    an open at the address of a live session, or of one that has ended while a share waits, fails and
+    leaves it untouched (S12): a seed already
     in use costs the client a retry with a fresh one, never a reset of that session's `claimed` or
     `deposited`;
   - `rate > 0`;
@@ -430,9 +451,9 @@ instruction that credits it succeed or fail together.
   - `vault.amount ≤ rate × max_seconds`;
   - the account checks of section 4.1.
 - **Effects:**
-  - stores the terms and accounts;
+  - stores the terms and accounts, and the two claim periods (section 4.1);
   - `started_at = now`;
-  - `deposited = vault.amount`, `claimed = 0`.
+  - `deposited = vault.amount`, `claimed = 0`, `ended_at = 0`, `receiver_waiting = 0`.
 - Emits `Opened`.
 
 **`top_up()`**
@@ -441,11 +462,12 @@ instruction that credits it succeed or fail together.
 - **Accounts:** `session`, `vault`.
 - **Checks:**
   - the account checks of section 4.1;
+  - `ended_at` is 0, else `SessionEnded`;
   - `now < paid_until`: a session that has run out cannot be extended, so a buyer never pays for
     a gap;
   - `vault.amount + claimed > deposited`: tokens have arrived since the last credit;
   - `vault.amount + claimed ≤ rate × max_seconds`.
-- **Effects:** `deposited = vault.amount + claimed`. Only claims take tokens out of an open
+- **Effects:** `deposited = vault.amount + claimed`. Only claims take tokens out of a running
   session's vault, so this adds exactly the newly arrived amount, `vault.amount - (deposited -
   claimed)`.
 - Emits `ToppedUp`.
@@ -453,12 +475,16 @@ instruction that credits it succeed or fail together.
 **`claim()`**
 
 - **Signer:** none required. Anyone may call it.
-- **Accounts:** `session`, `vault`, `receiver_token`, token program.
+- **Accounts:** `session`, `vault`, `receiver_token`, `refund_to`, `rent_payer`, token program.
 - **Checks:** the account checks of section 4.1.
-- **Effects:** when `earned(now) > claimed`:
-  - transfers `earned(now) - claimed` to `receiver_token`;
-  - `claimed = earned(now)`.
-- Emits `Claimed` when it transfers something; a claim that finds nothing newly earned succeeds and emits nothing.
+- **Effects, while the session runs:** when `earned(now) > claimed`, transfers `earned(now) - claimed`
+  to `receiver_token` and sets `claimed = earned(now)`. It fails if that account cannot receive
+  tokens. Emits `Claimed` when it transfers something; a claim that finds nothing newly earned
+  succeeds and emits nothing.
+- **Effects, once the session has ended:** pays what waits and can now be paid, by the rules of
+  "Who is paid" below, and, if that empties the vault, closes the vault and the session and returns
+  their lamports to `rent_payer`. Emits `Claimed`. If it can neither pay anything nor close the
+  accounts, it fails with `NothingToClaim`, so that a simulation says so before a fee is paid.
 
 **`close(kind: CloseKind)`**
 
@@ -481,65 +507,90 @@ instruction that credits it succeed or fail together.
   ends a session through the gate (section 7.7). Only the receiver authorizer, which acts for the
   receiver, may give up the minimum, before or after `paid_until`; any other closer fails with
   `Unauthorized`.
-- **Checks:** the account checks of section 4.1.
+- **Checks:** the account checks of section 4.1, and `ended_at` is 0, else `SessionEnded`.
 - **Effects:**
-  1. transfers `owed` to `receiver_token`;
-  2. transfers the vault's remaining balance (the residual) to `refund_to`. From `paid_until` on,
-     if `refund_to` no longer exists, the residual goes to `receiver_token` instead and is
-     reported as `redirected`. "No longer exists" means **owned by the System program**, whatever
-     its lamports (S12). A balance check would not do: anyone can send lamports to the address,
-     which would block the redirect and leave the session unclosable. The address can only ever
-     hold an SPL Token account or a System-owned one (S3, S7), so this check is complete;
-  3. closes the vault and the session, returning their lamports to `rent_payer`.
-- Emits `Closed`.
+  1. ends the session: `ended_at = now`, and `receiver_waiting = owed`. The charge stops here,
+     whatever happens to the payouts;
+  2. pays what can be paid, by the rules of "Who is paid" below. What cannot be paid **waits** in the
+     vault;
+  3. if the vault is empty, closes the vault and the session, returning their lamports to
+     `rent_payer`. Otherwise both stay until a claim empties the vault.
+- Emits `Closed`, once per session.
 
-**A transfer of zero is skipped, and its destination need not exist.** Payout accounts belong to
-other parties, who can empty and close them at any time (S12), and one failed transfer would fail
-the whole close (S13).
-- A close **pays** a payout account when it transfers a non-zero amount to it: `receiver_token`
-  when `owed` plus any `redirected` residual is not zero, and `refund_to` when the residual is not
-  zero and not redirected. This is wider than `owed > 0`: once claims have taken everything
-  earned, a redirected residual alone still pays the receiver.
-- An account the close pays must exist (S4). If it has been closed, the close fails until someone
-  recreates it (S7).
-- Whoever closes a recreated account keeps its deposit (S12), whichever payout account it is.
-  The facilitator therefore recreates a closed `receiver_token` only because the seller is
-  accountable through its API key, which each recreation counts against. It never recreates a
-  `refund_to` (section 5.3).
-- **After the paid time, a missing refund account never blocks a close.** From `paid_until` on,
-  a residual whose `refund_to` no longer exists goes to `receiver_token` (effect 2).
-  - By then the deposit has been charged in full, so the residual is only the rounding remainder
-    plus tokens sent to the vault by mistake. Both are zero when only exact payments (multiples
-    of the rate, as the facilitator requires) reached the vault.
-  - Without this rule, a buyer could close its refund account, send one base unit to the vault,
-    and leave the session unclosable. Its rent would stay locked, and the seller's earnings
-    unpaid.
-  - Before `paid_until`, a close that pays a missing `refund_to` still fails, since the
-    unused time belongs to the buyer.
-- Frozen accounts are covered in section 4.6.
+**Who is paid.** Payout accounts belong to other parties, who can empty and close them at any time
+(S12), and the mint's freeze authority can freeze them or the vault (S10). One failed transfer would
+fail the whole instruction (S13). So `close`, and `claim` on an ended session, read the state of every
+account first, and never try a transfer that would fail:
+- an account is **closed** when **the System program owns it**, whatever its lamports (S12). A
+  balance check would not do: anyone can send lamports to the address, and so change the answer. The
+  address can only ever hold an SPL Token account or a System-owned one (S3, S7), so this check is
+  complete;
+- it is **frozen** when its SPL Token state says so (S10), and **usable** otherwise.
+
+The vault holds two shares: the receiver's, `receiver_waiting`, and the buyer's, which is the rest,
+`vault.amount - receiver_waiting`. Tokens sent to the vault after the end are therefore part of the
+buyer's share.
+
+| Share | Its owner's account is usable | Closed | Frozen |
+|---|---|---|---|
+| The receiver's | Paid to `receiver_token` | From `ended_at + closed_claim_seconds`, paid to `refund_to` if that is usable; waits otherwise | From `ended_at + frozen_claim_seconds`, the same |
+| The buyer's, when the session ended before `paid_until` | Paid to `refund_to` | From `ended_at + closed_claim_seconds`, paid to `receiver_token` if that is usable; waits otherwise | From `ended_at + frozen_claim_seconds`, the same |
+| The buyer's, when it ended at or after `paid_until` | Paid to `refund_to` | Paid to `receiver_token` at once if that is usable; waits otherwise | As for closed |
+
+- If the vault is frozen, both shares wait. **The deadlines run all the same:** once the vault is thawed, a
+  share past its deadline can go to the other party. A usable account has no deadline, so an owner whose
+  account is closed should create it again before the deadline, which needs neither a claim nor a thaw.
+- A transfer of zero is skipped, so a party that is owed nothing needs no account.
+- **Each party is paid on its own:** one whose account is usable is paid at once, whatever the state of
+  the other's.
+- **A deadline only adds a second destination.** After it, a share still goes to its owner if its account
+  is usable when the claim runs. The owner of a closed account can recreate it at any time (S7), so it
+  has 30 days; a freeze is not in its owner's hands, so it has a year. Without a deadline, a party that
+  never comes back would lock the rent for ever.
+- **The third row is immediate** because nothing unused is left at `paid_until`: the deposit has been
+  charged in full, and the buyer's share is only the rounding remainder plus tokens sent to the vault by
+  mistake, both zero when only exact payments (multiples of the rate, as the facilitator requires)
+  reached the vault. Without it, a buyer could close its refund account, send one base unit to the
+  vault, and lock the rent of a session that ran to its end.
+- **A close recreates no account.** Anyone can, before a claim (S7). Whoever closes a recreated account
+  keeps its deposit (S12), which is why the facilitator never does (section 5.3).
+
+**The state that counts is the one when the claim runs.** An account can change state while its
+owner's share waits:
+- **From frozen to closed.** The owner of a frozen account can close it when it is empty, and create it
+  again: the new one is not frozen (S12). While it is closed, the shorter deadline applies. Closing
+  takes the signature of the account's close authority, or of its owner if it has none, so the other
+  party cannot bring its own deadline forward, unless the owner had made it the close authority.
+- **From closed to frozen.** Only the mint's freeze authority can freeze, so a party cannot trade the
+  shorter deadline for the longer one to keep the rent locked.
+
+**An owner that replaces its frozen account MUST close it, create it and claim in one transaction.**
+With the account closed in one transaction and created in the next, a claim that lands in between
+finds it closed, and past 30 days pays the share to the other party.
 
 In Anchor, `receiver_token` and `refund_to` are therefore declared as mutable unchecked accounts
 with an `address` constraint on the derived associated token account, not as typed token accounts.
 A closed account arrives as a System-owned account with no data (S12), which a typed token account
-would reject. SPL Token validates the destination whenever the amount is not zero.
+would reject.
 
 ### 4.4 Events
 
 Events are emitted with Anchor's `emit_cpi!`, so they can be read from the transaction's inner
-instructions even when its logs are truncated. The gate reads `Closed` to report what was paid and
-refunded.
+instructions even when its logs are truncated. The gate reads `Closed` to report what was paid,
+refunded and left waiting.
 
 | Event | Fields |
 |---|---|
 | `Opened` | `session`, `authority`, `rate`, `min_seconds`, `max_seconds`, `deposited`, `started_at`, `paid_until` |
 | `ToppedUp` | `session`, `added`, `deposited`, `paid_until` |
-| `Claimed` | `session`, `amount`, `claimed` |
-| `Closed` | `session`, `kind`, `claimed` (paid by earlier claims), `owed` (paid by this close), `refunded`, `redirected`, `closed_by`, `paid_until` (as computed at the close), `at` (the chain's clock at the close: `Clock::unix_timestamp`) |
+| `Claimed` | `session`, `amount` (the receiver's share, paid to the receiver), `claimed`; and, for a session that has ended: `refunded` (the buyer's share, paid to the buyer), `redirected` (the buyer's share, paid to the receiver), `returned` (the receiver's share, paid to the buyer), `finished` (nothing waits any more: the accounts are closed) |
+| `Closed` | `session`, `kind`, `claimed` (paid by earlier claims), `owed` (what the close charges beyond them: paid by it, except for `receiver_waiting`), `refunded`, `redirected`, `closed_by`, `paid_until` (as computed at the close), `at` (the chain's clock at the close: `Clock::unix_timestamp`), `receiver_waiting` and `refund_waiting` (what waits in the vault; both 0 in the usual case), `waits_until` (`at + closed_claim_seconds`, the shortest deadline: until then, whatever happens to an account, a share that waits is only ever paid to its owner; the exception is the buyer's share of a session that ended at or after `paid_until`, which has no deadline) |
 
 ### 4.5 Errors
 
 `InvalidTerms`, `DepositTooSmall`, `DepositTooLarge`, `SessionExpired`, `NotExpired`,
-`NothingToTopUp`, `Unauthorized`, `MintMismatch`, `AccountMismatch`, `MathOverflow`.
+`NothingToTopUp`, `Unauthorized`, `MintMismatch`, `AccountMismatch`, `MathOverflow`,
+`SessionEnded`, `NothingToClaim`.
 
 ### 4.6 Trust properties and limits
 
@@ -558,13 +609,23 @@ refunded.
     agent's session.
   - The program does not check `refund_owner` against the funding source. A session opened directly on-chain can
     therefore name any wallet, which may then close it early. Only the opener is affected, since it chose that wallet.
-- **Frozen accounts.** USDC's mint has a freeze authority (S10).
-  - If it freezes `receiver_token` or `refund_to`, a close that pays that account (section 4.3)
-    fails (S13) until the account is thawed. A close that pays it nothing still settles.
-  - If it freezes the vault itself, no `claim` or `close` can move tokens out until the vault is
-    thawed.
-
-  In both cases the funds stay in the vault meanwhile.
+- **Frozen accounts.** USDC's mint has a freeze authority (S10). A freeze never keeps a session
+  running, and never delays the party it does not concern (section 4.3):
+  - if it freezes `receiver_token` or `refund_to`, the share owed to that account waits for the thaw,
+    and after a year the other party can claim it. Neither party can cause a freeze, so neither gains a
+    lever;
+  - if it freezes the vault itself, both shares and the rent wait for the thaw, however long it takes,
+    while the deadlines run (section 4.3): SPL Token refuses to move or burn the tokens of a frozen account, and to close an account that holds
+    some. The same goes for a session whose two payout accounts stay frozen.
+- **A seller gains a refund that its buyer abandons.** A seller that sees that the buyer's refund
+  account is closed can end the session at once, and claim the refund 30 days later if the buyer has
+  not. Until then the buyer can prevent it: anyone can recreate the account, at any time and even while
+  the vault is frozen, and a usable account has no deadline. Afterwards it is soon too late, since the
+  facilitator claims once a day (section 6.4). This is why the gate, the facilitator and the client
+  say, after a close, what waits and until when (section 5.5).
+- **A party can lock the facilitator's rent for 30 days,** by closing its own token account before its
+  sessions end. After that, the other party has a reason to claim, and the facilitator has one whatever
+  the amount (section 6.4).
 - **Upgrades:** the program is upgradeable on devnet, built verifiably. Before any mainnet
   deployment, its upgrade authority MUST move to a multisig or be revoked.
 
@@ -605,7 +666,7 @@ Standard x402 v2 fields, with the scheme's terms in `extra`.
 | Field | Meaning |
 |---|---|
 | `amount` | **The exact deposit** for this entry: `rate × extra.seconds`, in base units |
-| `payTo` | **The final payment recipient.** The deposit goes into the session's escrow first; `payTo`'s associated token account for `asset` receives only what `close` or `claim` pays out. Tokens can be received only into an existing token account (S4), so it MUST exist when the session opens: the facilitator checks this, since the program does not |
+| `payTo` | **The final payment recipient.** The deposit goes into the session's escrow first; `payTo`'s associated token account for `asset` receives only what `close` or `claim` pays out. Tokens can be received only into an existing token account (S4), so it MUST exist, and not be frozen, when the session opens: the facilitator checks this, since the program does not |
 | `extra.paymentFlow` | `"escrow"`: the deposit is committed before the resource runs, and a second settlement records the final charge. In `elapsed`, that second settlement happens at close, on a later request (section 5.5) |
 | `extra.action` | `"open"`, or `"topUp"` with `extra.session` set to the session address. `"close"` appears only in the requirements the gate sends with a close (section 5.5), never in an offer |
 | `extra.rate`, `seconds`, `minSeconds`, `maxSeconds` | The session's terms |
@@ -674,30 +735,26 @@ left unsigned by the client: the facilitator pays the fees, and the client holds
 |---|---|
 | `open` | [compute budget, optional] → create the vault, idempotent (S7), its rent deposit funded by `rentPayer` (S11) → **exactly one** funding instruction: a `TransferChecked` from the authority's associated token account (or one allowance pull, section 10) into the vault for exactly `amount` → `stint.open` |
 | `topUp` | [compute budget, optional] → exactly one funding instruction into the vault for exactly `amount` → `stint.top_up` |
-| `close` | [compute budget, optional] → [recreate a closed `receiver_token` that the close pays (section 4.3), idempotent, funded by `rentPayer`; optional] → `stint.close`, whose `closer` is `receiverAuthorizer` (gate), the authority (sponsored close) or the rent payer (sweeper) |
+| `close` | [compute budget, optional] → `stint.close`, whose `closer` is `receiverAuthorizer` (gate), the authority (sponsored close) or the rent payer (sweeper) |
 
 **Where the facilitator's keys may appear.** The facilitator co-signs transactions that clients
 build, and its signature authorizes every instruction in which its key appears as a signer (S14).
 Its keys are therefore confined:
 - **the fee payer** only as the fee payer: in no instruction's accounts, and as no program;
 - **the rent payer** only as:
-  - the funder of an idempotent associated-token-account creation: the vault at open, or a closed
-    `receiver_token` at close, never a `refund_to`;
+  - the funder of the vault's idempotent creation at open;
   - `stint.open`'s `rent_payer`;
   - `stint.close`'s `rent_payer`, which receives lamports and does not sign;
-  - and, in the sweeper's own transactions, the `closer`.
+  - and, in the sweeper's own transactions, the `closer` of a close and the `rent_payer` of a claim.
 
   It is never an authority, a token-account owner, a transfer source or any other account. The
-  rent payer signs open transactions, close transactions in which it recreates `receiver_token`,
-  and the sweeper's closes.
+  rent payer signs open transactions and the sweeper's closes.
 
-**Recreating an account is a cost, not an advance.** The creator pays the new account's deposit
-(S11), but its owner gets that deposit when it closes the account (S12). A buyer could close its
-refund account, have the facilitator recreate it, and pocket the deposit, over and over. The
-facilitator therefore never recreates a buyer's `refund_to`. It recreates a seller's
-`receiver_token` only when the close pays it (section 4.3), and counts each recreation against the
-seller's API key (section 6.5). Sponsored and sweeper closes carry no API key, so when an open
-settles, the facilitator records which API key it came through.
+**The facilitator never recreates a token account.** The creator pays the new account's deposit (S11),
+but its owner gets that deposit when it closes the account (S12). A party could close its account,
+have the facilitator recreate it, and pocket the deposit, over and over. A close needs no account to
+exist: the share owed to a closed one waits for its owner's claim (section 4.3), which its owner, or
+anyone else, pays for (section 9.8).
 
 ### 5.4 Verification (facilitator `/verify`)
 
@@ -722,7 +779,7 @@ been submitted, so its payload is verified as any other.
 - **Simulation** (including inner instructions):
   - the transaction succeeds;
   - the fee payer is debited only the fee;
-  - the rent payer funds only the session and vault accounts, or a recreated `receiver_token`;
+  - the rent payer funds only the session and vault accounts;
   - for an open or a top-up, the vault receives exactly `amount` (`invalid_amount` otherwise): the token transfers into
     it, less those out of it, among the instructions the transaction executes and those its programs invoke. A pull from
     an allowance moves its tokens in an inner instruction (section 10.2).
@@ -734,10 +791,10 @@ been submitted, so its payload is verified as any other.
 
 | Type | Checks |
 |---|---|
-| `open` | The `stint.open` terms equal `extra` (`rate`, `minSeconds`, `maxSeconds`), and `receiver_authorizer` equals `extra.receiverAuthorizer`. `receiver` is `payTo`, and its associated token account for `asset` exists. `refund_owner` owns the associated token account the funding comes from. `rent_payer` is `rentPayer`. The funding moves **exactly `amount`** of `asset` into the vault. The authority signed |
-| `topUp` | The session exists and its terms match the gate's offer. The signer is its `authority`. `paid_until` is at least 10 s away on the facilitator's clock, so the transaction lands before the end (`session_expired` otherwise). The funding moves exactly `amount` of the session's mint into its vault, from the associated token account of its stored `refund_owner`, so that a refund goes back to the account the money came from. The total stays within `maxSeconds` (`invalid_amount` otherwise, unless the simulation reports the message already processed: a top-up that landed is already in the deposit, and is answered `already_processed`). The rent payer appears nowhere: a top-up creates no account |
-| `close` (from the gate, through `/settle`) | The session exists and its terms match the requirements. The `closer` is its `receiver_authorizer` |
-| `close` (sponsored, through `closeUrl`) | The session exists, in an account the program owns (else `unknown_session`), and its `rent_payer` is one of this facilitator's keys (else `invalid_terms`). The `closer` is its `authority` (else `invalid_payload`), and `kind` is `Standard` or `AtExpiry` (else `invalid_terms`). The payload, `accepted` and requirements checks do not apply: the request carries only the transaction. The fee-payer, facilitator-key, program, layout, simulation and blockhash checks do, and the rent payer funds nothing |
+| `open` | The `stint.open` terms equal `extra` (`rate`, `minSeconds`, `maxSeconds`), and `receiver_authorizer` equals `extra.receiverAuthorizer`. `receiver` is `payTo`, and its associated token account for `asset` exists and is not frozen: its share would otherwise wait, and the facilitator's rent with it (section 4.3). `refund_owner` owns the associated token account the funding comes from. `rent_payer` is `rentPayer`. The funding moves **exactly `amount`** of `asset` into the vault. The authority signed |
+| `topUp` | The session is running (section 4.1) and its terms match the gate's offer. The signer is its `authority`. `paid_until` is at least 10 s away on the facilitator's clock, so the transaction lands before the end (`session_expired` otherwise). The funding moves exactly `amount` of the session's mint into its vault, from the associated token account of its stored `refund_owner`, so that a refund goes back to the account the money came from. The total stays within `maxSeconds` (`invalid_amount` otherwise, unless the simulation reports the message already processed: a top-up that landed is already in the deposit, and is answered `already_processed`). The rent payer appears nowhere: a top-up creates no account |
+| `close` (from the gate, through `/settle`) | The session is running and its terms match the requirements. The `closer` is its `receiver_authorizer` |
+| `close` (sponsored, through `closeUrl`) | The session is running, in an account the program owns (else `unknown_session`), and its `rent_payer` is one of this facilitator's keys (else `invalid_terms`). The `closer` is its `authority` (else `invalid_payload`), and `kind` is `Standard` or `AtExpiry` (else `invalid_terms`). The payload, `accepted` and requirements checks do not apply: the request carries only the transaction. The fee-payer, facilitator-key, program, layout, simulation and blockhash checks do, and the rent payer funds nothing |
 
 Refusals return `isValid: false` with one of these reasons. Where x402 defines a standard reason,
 it is used.
@@ -747,14 +804,14 @@ it is used.
 | `invalid_x402_version` | `x402Version` is not 2 |
 | `invalid_payload` | The payload or its transaction cannot be decoded, or the transaction's signers or its closer are not the expected ones |
 | `invalid_payment_requirements` | `accepted` differs from the issued entry, or the scheme, network or asset differ |
-| `invalid_terms` | The terms differ from the offer; for a sponsored close, the session is not this facilitator's to sponsor, or the close's `kind` is not allowed |
+| `invalid_terms` | The terms differ from the offer; for an open, the seller's token account is missing or frozen; for a sponsored close, the session is not this facilitator's to sponsor, or the close's `kind` is not allowed |
 | `invalid_amount` | The funding is not exactly `amount`, or a top-up would take the session past `maxSeconds` |
 | `unexpected_instruction` | An instruction outside the allowed layout |
 | `payer_misuse` | The fee payer or the rent payer appears where section 5.3 forbids it |
 | `blockhash_expired` | The transaction's blockhash is no longer valid |
 | `session_expired` | A top-up after `paid_until`, or within 10 s of it |
 | `simulation_failed` | Including an exhausted allowance |
-| `unknown_session` | No such session |
+| `unknown_session` | No such session, or it has ended (section 4.1) |
 | `already_processed` | The chain has already processed this message, and the facilitator holds no record of it (section 5.5). **Not final:** the payment may have landed |
 
 ### 5.5 Settlement (facilitator `/settle`)
@@ -763,7 +820,7 @@ it is used.
    or record exists for that hash. If one exists, the payload is a retry and is answered as
    described under Idempotency, below.
 2. Re-verify.
-3. The rent payer signs (`open`, and a `close` that recreates `receiver_token`).
+3. The rent payer signs (`open` only).
 4. Kora signs as fee payer.
 5. Complete the record (see Idempotency), then submit the transaction and wait for `confirmed`.
 
@@ -778,9 +835,9 @@ taken the transaction: the facilitator waits for its outcome as for one it submi
 The response follows x402 v2:
 - `success`, `transaction`, `network`;
 - **`payer` = the session authority** (not the fee payer);
-- `amount`: for `open` and `topUp`, the amount deposited; for `close`, `owed + redirected` from
-  the `Closed` event, which is what this transaction paid the receiver. It leaves out earlier
-  claims, which the gate's `paid` adds (below);
+- `amount`: for `open` and `topUp`, the amount deposited; for `close`, `owed - receiver_waiting +
+  redirected` from the `Closed` event, which is what this transaction paid the receiver. It leaves
+  out earlier claims and what waits, which the gate's `paid` adds (below);
 - `settlement_pending` is a non-final `errorReason`, accompanied by a non-empty `transaction`. The one exception needs
   a store shared by instances: an instance that finds the message claimed by another, which has not recorded its
   transaction yet, has no transaction to give, and answers with an empty one.
@@ -793,8 +850,16 @@ Servers MUST derive the payer from the signed transaction, not from the response
 - `paymentRequirements`: the gate's offer for the session's terms, with `amount: "0"` (a close
   deposits nothing), `extra.action: "close"` and `extra.session` set.
 
-The gate takes `paid` and `refunded` from the `Closed` event in the confirmed transaction:
-`paid` is `claimed + owed + redirected`, and `refunded` is `refunded`.
+The gate takes the amounts from the `Closed` event in the confirmed transaction:
+- `paid` is `claimed + owed + redirected`: what the session cost the buyer, whether the receiver has
+  been paid it or it waits;
+- `refunded` is `refunded`: what reached the refund account;
+- `waiting` is there only when a share waits (section 4.3): `{refund, receiver, until}`, with the
+  buyer's waiting share and the receiver's, in base units, as decimal strings, and `until`, the event's
+  `waits_until` in Unix seconds. Until then a waiting share is only ever paid to its owner; a share
+  that waits for a frozen account keeps that protection longer. The remainder of a session that ended
+  at or after `paid_until` has no such protection (section 4.3).
+
 If the event cannot be read after the retries, the close is still a success: the gate ends the
 session and answers with the transaction alone, and the client reports a close without amounts.
 
@@ -871,8 +936,8 @@ One endpoint for buyers, without an API key:
 
 | Endpoint | Behaviour |
 |---|---|
-| `GET /close` (the `closeUrl`) | What a client needs to build a close without access to a Solana node: `{feePayer, recentBlockhash, lastValidBlockHeight, blockHeight, programId}`, read at most a few seconds before the request (see below), with `lastValidBlockHeight` and `blockHeight` as decimal strings. `blockHeight` is read at `confirmed`, and also tells a client without node access when one of its own transactions can no longer land (section 9.3). With `?session=<address>`, also `session`: the session's `address` and its stored fields (section 4.1) other than `version` and `bump`, with `u64` values as decimal strings, `u32` values as numbers and `startedAt` in Unix seconds; or `404 {error: "unknown_session"}` if no account of the program exists at that address (no session was opened there, or it has closed) |
-| `POST /close` (the `closeUrl`) | The **sponsored close**. Body: `{transaction}`, a `close` transaction signed by the session's authority. Accepted only for sessions whose `rent_payer` is one of this facilitator's keys. Verified as in section 5.4 (sponsored row) and submitted as in section 5.5, steps 4 and 5, without a settlement record: once a close of the session has landed, its account is gone, so the same close sent again is refused at verification (`unknown_session`), which the client reads as a closed session (section 9.3). Returns `200 {success: true, transaction, paid, refunded}`, with `paid` = `claimed + owed + redirected` from the `Closed` event, as for the gate, or `200 {success: true, transaction}` when the close is confirmed but its `Closed` event cannot be read. A refusal or a failure is `200 {success: false, errorReason, errorMessage, transaction}`, with a reason of section 5.4 or 5.5, and `errorMessage` when there is one; `transaction` is empty when the close was refused before it was submitted, and otherwise carries its signature, also when the node rejected it (`simulation_failed`) or when it may still land (`settlement_pending`). While a sponsored close of a session is being settled, another sponsored close of the same session that passes verification is not submitted: it gets that close's answer. A body that is not JSON is `400 {error: "invalid_json"}` |
+| `GET /close` (the `closeUrl`) | What a client needs to build a close without access to a Solana node: `{feePayer, recentBlockhash, lastValidBlockHeight, blockHeight, programId}`, read at most a few seconds before the request (see below), with `lastValidBlockHeight` and `blockHeight` as decimal strings. `blockHeight` is read at `confirmed`, and also tells a client without node access when one of its own transactions can no longer land (section 9.3). With `?session=<address>`, also `session`: the session's `address` and its stored fields (section 4.1) other than `version`, `bump` and those that only an ended session uses, with `u64` values as decimal strings, `u32` values as numbers and `startedAt` in Unix seconds; or `404 {error: "unknown_session"}` if no session is running at that address (none was opened there, or it has ended: section 4.1) |
+| `POST /close` (the `closeUrl`) | The **sponsored close**. Body: `{transaction}`, a `close` transaction signed by the session's authority. Accepted only for sessions whose `rent_payer` is one of this facilitator's keys. Verified as in section 5.4 (sponsored row) and submitted as in section 5.5, steps 4 and 5, without a settlement record: once a close of the session has landed, the session has ended, so the same close sent again is refused at verification (`unknown_session`), which the client reads as a closed session (section 9.3). Returns `200 {success: true, transaction, paid, refunded, waiting?}`, with the amounts of section 5.5, as for the gate, or `200 {success: true, transaction}` when the close is confirmed but its `Closed` event cannot be read. A refusal or a failure is `200 {success: false, errorReason, errorMessage, transaction}`, with a reason of section 5.4 or 5.5, and `errorMessage` when there is one; `transaction` is empty when the close was refused before it was submitted, and otherwise carries its signature, also when the node rejected it (`simulation_failed`) or when it may still land (`settlement_pending`). While a sponsored close of a session is being settled, another sponsored close of the same session that passes verification is not submitted: it gets that close's answer. A body that is not JSON is `400 {error: "invalid_json"}` |
 
 Both are rate-limited per session and per client address. `GET` serves a blockhash cached for a few
 seconds, so unauthenticated requests do not each reach the node.
@@ -903,30 +968,54 @@ Kora runs beside the facilitator and is reachable only by it, with an API key.
 | Cost | Who pays | Amount | Recovered |
 |---|---|---|---|
 | Transaction fees | The fee payer (Kora) | 5,000 lamports per signature. A typical session costs about 3 transactions | No (sponsored) |
-| Rent for the session and vault accounts (S11) | The rent payer | `(128 + size) × lamports_per_byte` per account, read from the chain | Yes, at close (S12) |
+| Rent for the session and vault accounts (S11) | The rent payer | `(128 + size) × lamports_per_byte` per account, read from the chain | Yes, at close, or at the claim that empties the vault when a share had to wait (S12, section 6.4) |
 
 The rent payer MAY be a pool of keys: each session records its own `rent_payer`. Keys are loaded
 from the environment or a mounted volume.
 
 ### 6.4 The sweeper
 
-The sweeper periodically lists sessions whose `rent_payer` is one of this facilitator's keys and
-whose `paid_until` has passed, and closes them with `close(AtExpiry)`, the rent payer signing as
-`closer`:
-- the rent returns to the facilitator;
-- the receiver is paid;
-- the buyer gets any residual, or the receiver does if the buyer has closed its refund account
-  (section 4.3).
+The sweeper does two things, on two intervals: it closes the sessions that nobody closed, and it
+recovers the rent of those that ended while a share waited.
 
-If the close pays the receiver (section 4.3: `owed`, plus the residual when it is redirected) and
-`receiver_token` has been closed, it recreates that account in the same transaction (S7). It never
-recreates `refund_to` (section 5.3), and never needs to: after `paid_until`, a residual whose
-refund account is closed goes to the receiver (section 4.3). Every expired session therefore
-closes, and its rent comes back. A close that fails because an account is frozen (S10) is retried
-with an increasing back-off.
+**Closes.** It periodically lists the running sessions whose `rent_payer` is one of this facilitator's
+keys (a filter on `ended_at = 0` leaves the ended ones out of the answer), and closes those whose
+`paid_until` has passed with `close(AtExpiry)`, the rent payer signing as `closer`:
+- the receiver is paid;
+- the buyer gets any residual, or the receiver does if the buyer's refund account is closed or frozen
+  (section 4.3);
+- the rent returns to the facilitator.
+
+A closed or frozen token account makes no close fail: the share it concerns waits (section 4.3). The
+session has ended, and the sweeper does not close it again. A close that fails for another reason, such
+as a node that does not answer, is tried again at the next interval.
 
 It runs on one elected instance, or on all of them tolerating duplicates: a second close finds the
-account gone and is skipped.
+session over and is skipped.
+
+**Rent.** A share can be worth less than the fee of the claim that pays it. Neither party then has a
+reason to claim, and the rent would stay locked. The facilitator has one whatever the amount: a claim
+costs it one signature fee, 5,000 lamports, and the one that empties the vault returns the rent of both
+accounts. So once a day by default, the sweeper lists the ended sessions that name its rent payer, reads
+the vault and the two payout accounts of each, and sends a `claim` **when, and only when, that claim
+would close the accounts**:
+
+| Situation | Who can end it | What the facilitator does |
+|---|---|---|
+| The account was thawed or recreated | Either party, or the facilitator | Claims |
+| The account is past its deadline, and the other one is usable | The other party, or the facilitator | Claims |
+| The account is closed or frozen, before its deadline | Its owner | Waits |
+| Neither account is usable past the deadlines, and one of them is closed | Its owner, or the operator by hand: `stint claim` with that party's wallet (section 9.8) recreates the account, which frees every session it blocks | Waits |
+| The vault is frozen, or both payout accounts are | Nobody, until a thaw | Waits |
+
+The rule needs no price and no minimum amount. A claim that would pay one party and leave the accounts
+open is not sent. A token that reaches the vault between the read and the claim can still cost the
+facilitator one fee, as it costs its sender one: the session then stays, and the next pass looks at it
+again. The program still decides who is paid, so a share waits until its deadline here too. And the
+sweeper recreates no account (section 5.3). This pass serves the facilitator, not the parties: they may
+be paid by it, but nothing promises when, and a party that wants its money claims it.
+
+The fee payer is the only signer of these claims.
 
 It lists sessions through an endpoint that may differ from the facilitator's main one (`scanRpcUrl`), because
 a provider's free tier can refuse the listing of a program's accounts.
@@ -940,7 +1029,7 @@ A Docker Compose stack: the facilitator, Kora and a configuration template.
 | `RPC_URL`, `NETWORK`, `PROGRAM_ID` | Where and what to settle. `RPC_URL` reaches a node, or a proxy that does not send a `sendTransaction` on to another backend: a node's refusal before forwarding, returned after another backend has forwarded the same transaction, would release the claim and answer as refused a payment that can still land (section 5.5) |
 | Key paths | Fee-payer and rent-payer keys |
 | API keys | One per resource server; REQUIRED on `/verify` and `/settle` by default |
-| Limits per API key | Open sessions, rent fronted, recreated receiver accounts, and the session horizon: offers with a `maxSeconds` above the cap (default 86,400 s) are refused |
+| Limits per API key | Open sessions, rent fronted (ended sessions whose share waits included), and the session horizon: offers with a `maxSeconds` above the cap (default 86,400 s) are refused |
 | Rate limits | Per API key and per authority; for `/close`, per session and per client address |
 | Seller allowlist | Optional, for hosted operators |
 | Sponsorship policy | Who pays fees (sponsored by default) |
@@ -956,10 +1045,10 @@ sessions it opens with itself. The API key and the limits per key bound that.
 
 | Endpoint | Purpose | Responses |
 |---|---|---|
-| `POST /sessions?seconds=N` | Open | `402` (offers); `201 {session, paidUntil, wsUrl}`; `202 {session, transaction}` while the settlement is pending; `503 already_processed` (the payment may have landed: below); `503 resource_unavailable {session, paid, refunded, transaction}`, `{session, transaction}` (the close is confirmed but its `Closed` event cannot be read) or `{session, closing: true}` (the payment settled, but the resource could not start: below); `400 invalid_duration` |
+| `POST /sessions?seconds=N` | Open | `402` (offers); `201 {session, paidUntil, wsUrl}`; `202 {session, transaction}` while the settlement is pending; `503 already_processed` (the payment may have landed: below); `503 resource_unavailable {session, paid, refunded, waiting?, transaction}`, `{session, transaction}` (the close is confirmed but its `Closed` event cannot be read) or `{session, closing: true}` (the payment settled, but the resource could not start: below); `400 invalid_duration` |
 | `POST /sessions/:id/top-up?seconds=N` | Top up | `402` (offers for this session; once the end timer has fired, or when the facilitator answers `session_expired`, the reason `session_expired` with offers for a new session); `200 {paidUntil}`; `202 {transaction}` while the settlement is pending; `503 already_processed` (the payment may have landed: below); `400 invalid_duration` (for a request that carries a payment, the duration is checked only against 1…`maxSeconds`, not against the deposit: a payment sent again after it landed is already in the deposit, and is answered from the facilitator's record, and the facilitator refuses a new one that does not fit with `invalid_amount`. A refused payment is answered `400` too, with the deposit's bounds, as the request for offers is, when none of the durations the request names fits the deposit, its `seconds` or else the seller's menu, which leaves nothing to offer); `404` for a session this gate does not track, and after a top-up settled when the session, read once the chain shows its transaction, is gone or holds another session (section 7.3); `503 resource_unavailable` (the resource has failed, or has ended the session, and the session is closing: section 7.3); `502` after a top-up settled when the node does not show its transaction within the gate's reads (section 7.3) |
-| `POST /sessions/:id/close` | Normal close, with a `close` token | `200 {paid, refunded, transaction}`, or `200 {transaction}` when the close is confirmed but its `Closed` event cannot be read; `202 {transaction}` while the settlement is pending (the client polls the status until `404`, for at most `closeWaitSeconds`: section 9.3); `401`; `404`; `409 {error: "refund_account_closed", message}` (the buyer's `refund_to` is closed and the close would pay it; the session continues: section 7.3) |
-| `GET /sessions/:id` | Status from the chain, public like the chain. Body: `session`, `paidUntil`, `startedAt`, `deposited`, `claimed`, `rate`, `minSeconds`, `maxSeconds`, a fresh `blockhash` with its `lastValidBlockHeight`, and, as estimates at the gate's session clock (section 7.3), `timeLeft`, `earned` (section 4.2), `due` (what a close then charges in total) and `refundable` (`deposited - max(claimed, due)`). `u64` values are decimal strings. The chain's clock decides the amounts (section 4.2). It works for a session the gate does not track yet. It reads the chain on every call and is not authenticated: a deployment rate-limits it like any public route | `200`; `404` for an address that holds no session, or a session with other terms (section 4.6) |
+| `POST /sessions/:id/close` | Normal close, with a `close` token | `200 {paid, refunded, waiting?, transaction}`, with the amounts of section 5.5 (`waiting` is there when a token account is closed or frozen and its owner's share waits: the session has ended all the same), or `200 {transaction}` when the close is confirmed but its `Closed` event cannot be read; `202 {transaction}` while the settlement is pending (the client polls the status until `404`, for at most `closeWaitSeconds`: section 9.3); `401`; `404` |
+| `GET /sessions/:id` | Status from the chain, public like the chain. Body: `session`, `paidUntil`, `startedAt`, `deposited`, `claimed`, `rate`, `minSeconds`, `maxSeconds`, a fresh `blockhash` with its `lastValidBlockHeight`, and, as estimates at the gate's session clock (section 7.3), `timeLeft`, `earned` (section 4.2), `due` (what a close then charges in total) and `refundable` (`deposited - max(claimed, due)`). `u64` values are decimal strings. The chain's clock decides the amounts (section 4.2). It works for a session the gate does not track yet. It reads the chain on every call and is not authenticated: a deployment rate-limits it like any public route | `200`; `404` for an address that holds no running session (section 4.1), or a session with other terms (section 4.6) |
 | `GET /sessions/:id/ws` | WebSocket upgrade, with a `connect` token | Upgrade; `401`; `402` (the session has ended or is within the margin of its end: offers for a new session); `403`; `404`; `502` (the chain cannot be read for a session the gate does not track); `503` (the gate is stopping, or the resource has failed or has ended the session) |
 | `GET /.well-known/jwks.json` | The gate's assertion keys (section 7.7) | `200` |
 
@@ -1033,6 +1122,9 @@ A short-lived JWS signed by the session's `authority` with its Ed25519 key.
 session account at `confirmed` commitment. It stays subscribed until the session ends, whether or
 not a connection is live.
 
+Everywhere in this section, a session whose account says that it has ended reads as one whose account is
+gone (section 4.1): "gone" covers both.
+
 | Trigger | Gate action | `close` kind |
 |---|---|---|
 | Open settled | Read the session at `confirmed`. If its account is gone, or holds a session this gate has ended (a repeated payment answered after the session closed, read from a node that still shows the account), answer `404` and do nothing more. Otherwise `provision()`; subscribe; start the idle timer and the end timer | — |
@@ -1043,14 +1135,13 @@ not a connection is live.
 | Connection accepted | `attach()`; stop the idle timer | — |
 | Last connection drops | Start the idle timer (`idleCloseSeconds`), unless forwarding is stopped (see "End timer fires") | — |
 | Idle timer fires (never connected, or not reconnected) | Close | `Standard` |
-| The buyer's close request | Close. Once the close is confirmed, drop connections (`4410`). If its settlement is pending, drop them when the account-closed notification arrives, and if the close's blockhash expires first, build and send the close again, once. If it fails, for example with `409` because `refund_to` is closed, keep them: the session continues | `Standard` |
+| The buyer's close request | Close. Once the close is confirmed, drop connections (`4410`). If its settlement is pending, drop them when the subscription finds the session gone, and if the close's blockhash expires first, build and send the close again, once. If it fails, keep them: the session continues. A closed or frozen token account does not make it fail (section 4.3): the session ends, and the answer says what waits | `Standard` |
 | Resource outage, reported by the resource (in middleware mode, `reportOutage(session)`: section 7.6) | With `closeOnOutage`: drop connections (`4503`) before anything else, stop the idle timer, close; the session is in outage. With it off, nothing changes | `WaiveMinimum` |
-| A session in outage, until it ends | A close that does not end the session is tried again on the waits of the end timer's retries (`endRetrySeconds` for 30 s, then twice the previous wait, up to 60 s). Every `Standard` close the gate sends, the buyer's included, waives the minimum instead. A close already in flight when the outage began is joined, and keeps its kind. A connect is answered `503`; a top-up `503 resource_unavailable`, before any payment. The idle timer is not armed again. This also holds when the close fails because the buyer's `refund_to` is closed (the row "A close before `paid_until` fails because ..." below does not apply): the waived close is tried again until `paid_until`, from which the program redirects the refund and the close succeeds | `WaiveMinimum` |
+| A session in outage, until it ends | A close that does not end the session is tried again on the waits of the end timer's retries (`endRetrySeconds` for 30 s, then twice the previous wait, up to 60 s). Every `Standard` close the gate sends, the buyer's included, waives the minimum instead. A close already in flight when the outage began is joined, and keeps its kind. A connect is answered `503`; a top-up `503 resource_unavailable`, before any payment. The idle timer is not armed again. | `WaiveMinimum` |
 | Admin command: the resource asks the gate to end the session (section 7.7) | As a resource outage, whatever `closeOnOutage` says, since the resource asked for it: drop connections (`4503`) before anything else, stop the idle timer, close; the session is in outage (the row "A session in outage"), and `teardown` runs with the reason `admin`. A close already in flight is joined, and keeps its kind and its reason. On a session already in outage, the command joins its close, and the session keeps the reason `outage` | `WaiveMinimum` |
 | A top-up seen on the account | Move the end timer | — |
 | End timer fires | Stop forwarding (the gate discards what the resource sends to a connection and what the connection sends to the resource, and forwards both again if the session continues), and stop the idle timer: it does not run while forwarding is stopped, a connection that drops then does not start it, and if the session continues with no connection left, it starts again for `idleCloseSeconds`. A close already in flight when the timer fires is joined with no re-read, and one that starts during the re-read decides the same way: that close, the buyer's or the idle timer's, ends the session with its own reason and code (`4410` for the buyer's), not `4402`. Re-read the session at `confirmed`. If the account is gone, or holds another session (another `started_at`, or terms the gate does not offer: an account opened again at the address after a close, section 4.1), the session the gate tracks has ended: drop its connections (`4402`), with no close. Once the lookup of a close by another party has started (the row "Account closed by another party"), that lookup decides instead, whatever the re-read finds. If `paid_until` moved on the same session, resume forwarding and reset the timer. Otherwise close. On `NotExpired`, re-read the same way: gone or another session, drop the connections (`4402`); `paid_until` moved on the same session (a top-up landed), resume forwarding and reset the timer; neither (the chain's clock is behind), retry. Whatever made a close fail while the session is unchanged, each retry waits `endRetrySeconds` for the first 30 s since the timer first fired at this `paid_until`, then twice the previous wait each time, up to 60 s (or `endRetrySeconds`, if that is longer), until the session ends; a session paid for longer starts again with the short wait. Once the gate's own close is confirmed, drop connections (`4402`) | `AtExpiry` |
 | Account closed by another party: the subscription finds the account gone, or holding another session (section 4.1) | A close of the gate's own in flight decides first: once confirmed, it ends the session with its own reason and code. Otherwise, or if that close does not confirm, stop forwarding at once, answer a new connection, a close or a top-up of the session with `404`, and drop connections, with no close: `4402` if the `Closed` event's `at` is at or after its `paid_until`, since the paid time ran out whoever closed it; otherwise `4410`. The gate lists the session address's transactions at `confirmed`, which still works once the account is gone. It takes the most recent successful one whose inner instructions hold a `Closed` event for this session (section 4.4). Failed transactions and later lamport transfers to the address (S12) can come after the close, so the latest entry alone is not enough. The node's list can lag the notification, so a lookup that finds nothing is repeated for a few seconds at most. If it still finds nothing, or fails, the gate compares its session clock with the last `paid_until` it saw | — |
-| A close before `paid_until` fails because the buyer's `refund_to` is closed and the close pays it | The gate learns it from the failure. When the facilitator answers a close `simulation_failed` before `paid_until` on the gate's session clock, the gate reads `refund_to` at `confirmed`: if no account is there, or the System program owns it (section 4.3), the buyer's close is answered `409 refund_account_closed`; otherwise `502`, and so is a read that fails or takes more than 2 seconds. The gate does not work out whether the close had anything to refund: when it had nothing, a close that failed for another reason is still answered `409` while `refund_to` is gone, and a later close lands once that other cause clears. Keep the connections, and do not retry: a failed idle close leaves the session to run to the end of its paid time, and the buyer's next close is tried anew, so it lands if the buyer has recreated the account. The session settles at expiry with `AtExpiry`, which pays any residual to the receiver (section 4.3). In an outage, the row "A session in outage" applies. The gate does not check `refund_to` before each close: that would add a read to every close for a rare case; whether a close pays `refund_to` depends on the chain's clock when it runs, which can lag the gate's, so near `paid_until` such a check would refuse closes that land; and the buyer can close or recreate the account between the read and the close, so a close the check let through can still fail this way. The facilitator's simulation already runs the program against the chain's state before anything is signed or sent; the read after it only names the cause | — |
 | The session ends, whatever the cause | `teardown(reason)`, once; unsubscribe | — |
 
 - **Clocks.** The gate has two injectable clocks.
@@ -1169,7 +1260,7 @@ replacing the hooks:
     keys, so that a key can be replaced without a moment when neither works. It compares them in
     constant time, and never logs them; it logs each refused request, without the key. A key is
     at least 32 characters long.
-  - The answers: `200 {session, paid, refunded, transaction}` once the close is confirmed
+  - The answers: `200 {session, paid, refunded, waiting?, transaction}` once the close is confirmed
     (`{session, transaction}` when its `Closed` event cannot be read, `{session}` when another
     party's close ended the session); `202 {session, closing: true}` while the close has not
     confirmed and the gate keeps trying; `404 unknown_session` for a session the gate does not
@@ -1318,7 +1409,7 @@ then moves on. A gate close that lands later is harmless: the next step first ch
 session is still open, and two closes of one session cannot both land.
 
 The client moves to the next step on any answer to the gate's close but `200` and `202`, and
-when the gate cannot be reached: a refusal of the close itself, such as `409`, is met again by
+when the gate cannot be reached: a refusal of the close itself is met again by
 the later steps, which judge the close for themselves. It also moves on when the facilitator
 cannot be reached, answers `GET closeUrl` with anything but the session's fields or `404
 unknown_session`, or does not close the session. A request with no answer is given up: a read
@@ -1331,9 +1422,12 @@ read in time) passes its signature on. The check finds the session closed when t
 or `GET closeUrl` answers `404 unknown_session`, and so does a sponsored close that the
 facilitator refuses with `unknown_session` (another close, such as the gate's pending one, landed
 between the `GET` and the `POST`): the latest close passed on is then the receipt, and with none
-the client reports the session closed by another party. When no step closes the session, the
+the client reports the session closed by another party, with that close's amounts and what waits if it
+has an `rpc` to read them. When no step closes the session, the
 client names the closes that may still land. Overlapping closes of one session share one chain.
-The receipt says which step closed the session.
+The receipt says which step closed the session, and, when a share could not be paid, what waits and
+until when (`waiting`, section 5.5). The session is over all the same: nothing is left for the client to
+close, and the owner of the account collects the share with `stint claim` (section 9.8).
 
 With an `rpc`, the client checks the gate's or the facilitator's word that the session is
 closed with its own read of the account: if the chain still shows the session, the chain goes
@@ -1364,6 +1458,10 @@ and `stint.allowance()` reads it with `rpc`.
 allowance's owner list its agent's sessions and close one (section 10.1); `sendInstructions(rpc, payer, instructions)`
 sends a transaction whose fee `payer` pays.
 
+`findWaitingSessions(rpc, wallet)` lists the ended sessions in which a share waits and `wallet` is the refund owner, the
+receiver or the rent payer, and `planClaim(rpc, { session, payer, wallet, now, replaceFrozen? })` says what waits in one of
+them, why and until when, with the instructions that claim what can be paid (section 9.8).
+
 ### 9.5 Tools
 
 Exported with strict schemas, for any tool-calling agent. They share one runtime with the MCP
@@ -1375,7 +1473,7 @@ server.
 | `stint_session_status` | `sessionId` | `paidUntil`, `timeLeftSeconds`, `spent` (what closing now would pay the seller, the minimum included), `refundable` (what it would return) |
 | `stint_top_up` | `sessionId`, `seconds` | `paidUntil`, cost |
 | `stint_allowance` | — | what the agent pays with; for an allowance, the cap per period, pulled this period, left, when the period ends, the expiry, the owner's balance |
-| `stint_close_session` | `sessionId` | paid, refunded, transaction |
+| `stint_close_session` | `sessionId` | paid, refunded, transaction; when a share could not be paid, `waiting`: the amounts, until when, and a note for the agent's user on what to do; when the amounts could not be read, a note that says so |
 | `stint_send` | `sessionId`, `message` | ok |
 | `stint_receive` | `sessionId`, `max?`, `timeoutSeconds`, `match?` | messages, or a timeout |
 
@@ -1385,7 +1483,8 @@ server.
 - Tool descriptions instruct agents to close sessions as soon as their task is done.
 - Policy refusals are returned as readable tool errors.
 - The runtime that holds the tools can close every session still open at once (`closeAll`), for a
-  process that is shutting down. No session can be opened after it.
+  process that is shutting down. No session can be opened after it. It returns what its closes left waiting and the closes whose
+  amounts could not be read, with the same notes, and `stint-mcp` writes them to stderr: no agent is left to pass them on.
 
 ### 9.6 MCP server
 
@@ -1414,6 +1513,46 @@ takes the payment as the difference between two consecutive messages.
 the client's policy in code, so content in the stream cannot raise one.
 
 The agent's key path and the API key are configured in `.env`.
+
+### 9.8 Claiming what waits
+
+```
+stint claim --keypair <keypair file> [--wallet <address>] [--session <address>] [--replace-frozen]
+stint claim --list [--keypair <keypair file>] [--wallet <address>] [--session <address>]
+```
+
+A party whose token account was closed or frozen when its session ended collects its share with this command, once
+the account can receive it. It serves the buyer and the seller alike, and any other wallet can run it for them: whoever
+pays, the money goes to the accounts fixed at open (section 4.3). The facilitator does not sponsor it.
+
+- **Which sessions:** every ended session in which `--wallet`, by default the keypair's own address, is the refund
+  owner, the receiver or the rent payer, or the one `--session` names. Finding them takes a listing of the program's
+  accounts, which a provider's free tier may refuse; `--session` needs none.
+- **Each is claimed in a transaction of its own.** One that fails is reported, and the others still go.
+- **A closed account is recreated first,** in the same transaction, when the wallet is owed a share, or when that lets it
+  be paid a share of the other party's that is past its deadline (section 6.4).
+- **While the vault is frozen,** nothing can be paid, but the wallet's closed account is still recreated if it is owed a
+  share: the deadline then no longer counts (section 4.3).
+- **It never gives away the wallet's own share, nor that of the keypair that pays.** Past the deadline of an account that is not usable, a claim would pay
+  the other party. The command does not send it, nor in the last 5 minutes before that deadline, since a claim can land
+  after it: it says so, and whether the account can be replaced. The chain's clock is read again for each session.
+- **Who pays:** the keypair pays the fee, 5,000 lamports, and the deposit of an account it recreates, which the account's
+  owner gets back by closing it (S12). An agent that holds no SOL needs some for this, or somebody who does.
+- **When nothing can be paid,** it sends nothing, and says for each share whose it is, which account is closed or frozen,
+  and from when the other party can claim it. If that party cannot receive it either, it names that account too and, for a
+  closed one, the `--wallet` that creates it again; or, to the owner of the share, that it goes to the other party if
+  anyone does so. `--list` only prints this: it signs nothing, so `--wallet` is enough and no keypair is needed.
+- **A claim that reports an error can have landed,** or somebody else's has. If nothing waits any more, or one of the
+  shares does not, the command says that, and not that the wallet was paid: past its deadline, the share may have gone to
+  the other party.
+- **An account that is created again has no delegate,** so it no longer funds an allowance (section 10.1). The command says
+  so, and how to restore the allowances: revoke each one, the last with `--close-authority`, then grant them again. A grant
+  alone does not set the approval while the owner's Subscription Authority exists, and is refused while the agent's
+  delegation does.
+- **`--replace-frozen`** closes the wallet's own frozen account, creates it again and claims, in one transaction, as
+  section 4.3 requires. It needs the wallet's own keypair and an empty account with no other close authority. It is never done
+  without the option, since it takes the account out of a freeze.
+- It reads its node and protects its URL as the command of section 10.1 does, and sends to devnet only.
 
 ## 10. Allowance funding
 
@@ -1447,10 +1586,13 @@ authority alone (`closeSubscriptionAuthority`) would leave the approval in place
   funded it, so `close` cannot select sessions by grant, and it refuses `--nonce`;
 - an address that holds an account that is not a session (an account of another program, or of this one with another
   layout) is refused and counts as a failure; an address with no account, or with an empty account of the System
-  Program, which lamports sent to a closed session leave, is a closed session;
+  Program, which lamports sent to a closed session leave, is a closed session, and so is a session that has ended while a
+  share waits;
 - each as a `Standard` close, signed by the owner as closer, in its own transaction whose fee the owner pays;
 - the seller is paid `max(min_seconds, elapsed)` and the remainder returns to the owner, and the gate drops the
   session's connections (`4410` before `paid_until`, `4402` from it on);
+- when the refund or the seller's share could not be paid, because a token account is closed or frozen, it says how much
+  waits and until when; the owner collects its refund with `stint claim` (section 9.8);
 - a session that is already closed when `close` reads it is reported as already closed, not as a failure; one that is
   gone when the send reports an error is reported as closed, without saying whose close ended it, since this
   command's own transaction may have landed; neither is a failure, and the reminder to revoke is printed when this
@@ -1538,9 +1680,9 @@ Facilitator checks:
 | End | A top-up lands just as the gate closes at expiry | The `AtExpiry` close fails; the session continues | The top-up counts |
 | Close | Gate unreachable | Sponsored close through the facilitator | Unused time above the minimum refunded |
 | Close | Gate and facilitator unreachable | Unilateral close if the authority holds SOL; otherwise the session runs to expiry | With SOL: unused time refunded. Without: the deposit is spent in full |
-| Close | The seller closed its `receiver_token` (S12) | The close transaction recreates it (S7), counted against the seller's API key | Unaffected |
-| Close | The buyer closed its `refund_to` (S12) | Before `paid_until`, closes that pay it fail (`409`) until the buyer recreates it. Otherwise the session settles at expiry, and any residual goes to the receiver | Unused time is charged unless the buyer recreates the account and closes again before `paid_until`. The residual at expiry (zero when only exact payments reached the vault) goes to the seller |
-| Close | The mint's freeze authority freezes a payout account that the close pays, or the vault itself (S10) | Closes, and for a frozen vault claims too, fail until it is thawed (S13) | Held in the vault |
+| Close | The seller closed its `receiver_token` (S12) | The session ends and the buyer is refunded. The seller's share waits: the seller recreates the account and claims it, within 30 days of the end; after that, the buyer can claim it too (section 4.3) | Refunded at once |
+| Close | The buyer closed its `refund_to` (S12) | The session ends and the seller is paid. Before `paid_until`, the refund waits: the buyer recreates the account and claims it, within 30 days of the end; after that, the seller can claim it too (section 4.3). From `paid_until` on, any residual goes to the receiver at once | Only the time used is charged, as in any close. The unused time is the buyer's to claim |
+| Close | The mint's freeze authority freezes a payout account, or the vault itself (S10) | The session ends. A frozen payout account's share waits for the thaw, and the other party is paid; after a year, the other party can claim that share too. With a frozen vault, both shares wait for the thaw, and the deadlines run meanwhile (section 4.6) | The charge stops at the close. The refund is paid at once, or claimed after the thaw |
 | Crash | The agent stops with a session open | On restart, closed via the store or a chain lookup; otherwise at expiry | Bounded by the deposit |
 
 Funds are only ever in the buyer's account, in a session's vault, or paid out by the program's
@@ -1552,9 +1694,9 @@ maths.
 
 | Layer | Tooling | Coverage |
 |---|---|---|
-| Program | LiteSVM, with clock control | The maths, including property tests: `claimed + owed ≤ deposited` always, `earned ≤ due` at every close, `claimed ≤ earned` while the clock never steps back, and every token that entered the vault leaves it exactly once (`claimed + owed + refunded + redirected = deposited + uncredited`). Every signer on every instruction, before and after `paid_until`. Every `close` kind: `AtExpiry` before and after `paid_until`, `WaiveMinimum` by each signer, a waiver after a claim. Account substitution on every instruction (S2, S6: a vault that is not the canonical one, payout accounts other than the derived ones, another rent payer; `receiver` or `refund_owner` equal to the session). Zero transfers skipped with a missing destination. A residual redirected to the receiver when `refund_to` is closed, at and after `paid_until` but never before, including when someone has sent lamports to the closed address. A clock that steps back. Funding by a preceding transfer. Top-up refused after expiry. Rent return. Events |
+| Program | LiteSVM, with clock control | The maths, including property tests: `claimed + owed ≤ deposited` always, `earned ≤ due` at every close, `claimed ≤ earned` while the clock never steps back, and every token that entered the vault leaves it exactly once (what the close and the claims paid, plus what waits, equals `deposited + uncredited`). Every signer on every instruction, before and after `paid_until`. Every `close` kind: `AtExpiry` before and after `paid_until`, `WaiveMinimum` by each signer, a waiver after a claim. Account substitution on every instruction (S2, S6: a vault that is not the canonical one, payout accounts other than the derived ones, another rent payer; `receiver` or `refund_owner` equal to the session). Zero transfers skipped with a missing destination. Payouts that wait (section 4.3), for `close` and for `claim`: every state of each payout account and of the vault, including when someone has sent lamports to a closed address; each deadline just before, at and after it; an account that goes from frozen to closed and from closed to frozen while a share waits; a frozen account closed, created and paid in one transaction; tokens sent to the vault after the end; `close` and `top_up` on an ended session. Only this layer tests the deadlines. A clock that steps back. Funding by a preceding transfer. Top-up refused after expiry. Rent return. Events |
 | Scheme | Unit tests | Offer construction, payload parsing, every refusal reason, byte-for-byte echo, number encoding |
-| Facilitator | Surfpool with the fixtures of section 12.3, and Kora | Every action in both funding modes; fee-payer and rent-payer isolation; the sponsored close, including `GET /close` for a client without node access; recreating a closed `receiver_token`, and never a `refund_to`; limits per API key; rent round trip; the sweeper, including its back-off on a frozen account; `settlement_pending`; settlement records: a retry answered from its record, a concurrent duplicate, a retry with other requirements or another API key, a record's expiry |
+| Facilitator | Surfpool with the fixtures of section 12.3, and Kora | Every action in both funding modes; fee-payer and rent-payer isolation; the sponsored close, including `GET /close` for a client without node access; an open refused for a seller whose account is closed or frozen; limits per API key; rent round trip; the sweeper, and its recovery of rent, which claims only when that closes the accounts; `settlement_pending`; settlement records: a retry answered from its record, a concurrent duplicate, a retry with other requirements or another API key, a record's expiry |
 | Gate | Unit tests, plus a fake upstream and injected clocks (section 7.3) | Tokens, close codes, policies, the lifecycle table of section 7.3, assertions, the JWKS, events, timers, restart recovery. The failures that stay inside the gate: a failed `provision()`, a connection replaced with `4429`, `402` on a connect within the margin or after the end, `404` |
 | Client | Unit tests against a fake gate | Policy refusals, closing paths, reconnects, top-up timing, the optional store and RPC |
 | End to end | The harness of section 12.2: the whole stack on Surfpool for every change, and the same scenarios against devnet on demand | The example agent's task, every scenario of section 12.7, and every failure in section 11 |
@@ -1613,9 +1755,11 @@ receiver authorizer is one of two keys:
 For scenario 20 it opens the session in a second mint that it holds, of 6 decimals like USDC, so that only the mint
 differs from the gate's terms (S5).
 
-**A closed refund account** (scenario 21). The harness closes a buyer's USDC account for it: what the account holds
-goes to a key of the harness, and so does its rent. The program then finds the account gone (section 4.3). The buyer
-signs as the account's owner, and the harness pays the fee.
+**A closed token account** (scenarios 21 and 27). The harness closes a buyer's USDC account, or the seller's, for it: what
+the account holds goes to a key of the harness, and so does its rent. The program then finds the account gone (section
+4.3). The owner signs, and the harness pays the fee. The scenario claims with the instruction of section 4.3, after
+recreating the account in the same transaction, and the harness gives the seller its account back when the scenario
+ends, whatever happened.
 
 **The example agent's task, scripted** (scenario 22): `stint_open_session` → `stint_send`
 (subscribe to a watched account) → the harness sends a payment to that account →
@@ -1728,9 +1872,9 @@ These let the harness run the services. They are part of each component's interf
 - **Configuration is passed in.** No service reads a fixed path or a fixed port. Keys are passed
   as values or as paths.
 - **Every timer a scenario exercises is configurable:** the gate's `idleCloseSeconds`, margin and
-  retry back-off; the facilitator's sweeper interval; the client's `topUpAheadSeconds` and
+  retry back-off; the facilitator's two sweeper intervals; the client's `topUpAheadSeconds` and
   `inactivityCloseSeconds`. The facilitator's `start` also returns a `sweepOnce()`, which runs one
-  sweep immediately.
+  sweep immediately, and a `recoverOnce()`, which runs one pass over the ended sessions (section 6.4).
 - **Clocks are injectable:** the gate's session clock and token clock (section 7.3), the client's
   timers, and the facilitator's clock, which runs the sweeper and the top-up margin of section 5.4.
 - **Health and logs.** Each service answers a health check, and writes structured logs to a
@@ -1781,10 +1925,10 @@ itself):
   alone: an open is signed by its `authority` and `rent_payer` only (section 4.3), so anyone may name the
   seller, for as long as they choose to pay for, and such a session is its opener's to close. A close is a
   `Standard` close (section 4.3) signed by the session's authority,
-  or, when the harness does not hold that key, by the session's `receiver_authorizer`. If the seller's
-  `receiver_token` has been closed, the same transaction recreates it first (S7, S13). It recreates the
-  buyer's refund account the same way, but only when the close is made before `paid_until`: from then on, a
-  residual owed to a closed refund account goes to the receiver (section 4.3). The clean-up
+  or, when the harness does not hold that key, by the session's `receiver_authorizer`. So that nothing is left waiting, the same transaction first recreates the seller's `receiver_token` if
+  it is closed (S7, S13), and the buyer's refund account when the close is made before `paid_until`: from
+  then on, a residual owed to a closed refund account goes to the receiver (section 4.3). A session that
+  has ended while a share waits gets a `claim` in place of the close, with both accounts recreated first. The clean-up
   starts from the keys alone, so it is the same after any run, and after none. The harness holds neither
   the authority nor the receiver authorizer of a session that an outside key opened with one of its keys as
   rent payer: from the session's `paid_until` on, anyone may close it (section 4.3), so the funding key,
@@ -1822,14 +1966,14 @@ section 12.2.
 | 18 | *(on `external`, only with `--facilitator` and `--facilitator-key`; otherwise not applicable)* Fee payer or rent payer in a forbidden position | — | Refused (`payer_misuse`) |
 | 19 | *(on `external`, only with `--facilitator` and `--facilitator-key`; otherwise not applicable)* `/verify` of a valid open | — | No change on-chain |
 | 20 | A session opened directly on-chain with the gate's terms but another mint (S5) | — | `403` on connect; not adopted |
-| 21 | The buyer sends one base unit to the vault, closes its refund account, asks the gate to close, then lets the session expire | — | The close request gets `409 refund_account_closed`; the connection stays open, and the gate does not send that close again. Closed at expiry with `AtExpiry`, and the connection dropped with `4402`; the receiver is paid the deposit, the residual (the stray unit) is redirected to it; the rent returns to the rent payer |
+| 21 | The buyer closes its refund account, then asks the gate to close its session | — | The close is answered `200`: the receiver is paid, and the refund waits, with the amounts of a close at that moment. The connection is dropped with `4410`. A claim that recreates the account first, in the same transaction, refunds the buyer; the session and the vault are closed, and the rent returns to the rent payer |
 | 22 | The example agent's task, scripted (section 12.2) | Stack | `stint_receive` returns the payment to the watched account (on `devnet`, with a `slot` at or after the payment's); `paid` and `refunded` equal the balance changes recorded in the session's close; the session account is closed and the rent payer's balance rises by exactly what the session account and the vault held, read from the close's own metadata |
 | 23 | The gate restarts with a session open | Stack | Timers restored from the chain; the session is not closed early, and settles at `paidUntil` as in scenario 3 |
 | 24 | The gate is unreachable when the buyer closes | Stack | The client's fallback (section 9.3) closes through `closeUrl`; refund as in scenario 1 |
 | 25 | The gate and the facilitator are unreachable when the buyer closes | Stack | With SOL on the authority: a unilateral close, refunded as in scenario 1. Without: the session runs to expiry |
 | 26 | An expired session that nobody closes (the gate is stopped) | Stack | The sweeper closes it with `AtExpiry`: the receiver is paid, the rent returns to the rent payer |
-| 27 | The seller has closed its `receiver_token` before a close that pays it | Stack | The close recreates it, counted against the seller's API key; the receiver is paid |
-| 28 | A payout account that the close pays is frozen (S10); in a second session, the vault | Chain, Stack | Closes (and, for the vault, claims) fail until the account is thawed, then succeed; the funds stay in the vault meanwhile |
+| 27 | The seller has closed its `receiver_token` when the buyer closes its session | — | The close refunds the buyer at once, and the seller's share waits. A claim that recreates the account first, in the same transaction, pays the seller, and the rent returns to the rent payer |
+| 28 | A freeze (S10) of an account that a close uses: the receiver's; in a second session, the vault; in a third, which runs to its end with a stray base unit in its vault, the refund account | Chain | The receiver's: the buyer is refunded at once, a claim is refused (`NothingToClaim`) while the account is frozen, and pays the seller after the thaw. The vault: the close ends the session and nothing moves; after the thaw, a claim pays both what they were due at the close. The refund account: the close at expiry pays the stray unit to the receiver, and nothing waits. The rent returns to the rent payer each time |
 | 29 | The buyer's process stops with a session open, then restarts: with the same store; and, in a second session, with no store but with an `rpc` | — | The restarted client finds the session (from the store; by a chain lookup) and closes it; refund as in scenario 1 |
 | 30 | The resource closes a session through the gate's admin port, while a connection is open | Stack | A command without the resource's key is refused (`401`) and changes nothing. With the key, the answer is `200` with the close's `paid`, `refunded` and `transaction`; the connection is dropped (`4503`) within 5 s; the session is closed with `WaiveMinimum` by the receiver authorizer: the receiver is paid `rate × elapsed` alone and the buyer refunded the rest |
 | 31 | A session bought for `maxSeconds`, with the network's time moved forward to its end | Chain, Stack | Forwarding stops and the session settles with `AtExpiry` within the timing tolerance, measured on the network's clock |

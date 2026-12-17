@@ -1,13 +1,13 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { catalogue, exitCodeFor, renderReport, runScenarios, writeReport, type ScenarioContext, type Target } from "@lxfoundry/stint-conformance";
+import { catalogue, exitCodeFor, renderReport, runScenarios, writeReport, type Scenario, type ScenarioContext, type Target } from "@lxfoundry/stint-conformance";
 import { overrun, tallyRun } from "./budget.js";
 import { loadDevnetConfig } from "./devnet/config.js";
 import { BUYER_POOL } from "./devnet/keys.js";
 import { parseOnly } from "./only.js";
 import { REPO_ROOT, REPORT_DIR } from "./paths.js";
 import { redactOutcomes } from "./redact.js";
-import { MINIMUM_FUNDS, cleanDevnet, devnetFunds, startDevnetStack } from "./targets/devnet.js";
+import { DEVNET_CAPABILITIES, MINIMUM_FUNDS, cleanDevnet, devnetFunds, startDevnetStack } from "./targets/devnet.js";
 import { startLocalStack } from "./targets/local.js";
 
 /**
@@ -150,9 +150,10 @@ if (mode === "serve") {
   // run's report.
   try {
     // On the local target, a run of every scenario also counts what its buyers take from the funding key and the key pool that a
-    // devnet run has, so that a scenario that would not fit a devnet run fails here, where it is cheap to find.
-    const tally = targetName === "local" && !only ? tallyRun() : undefined;
-    const contextOf = () => (tally ? tally.watch(stack.context()) : stack.context());
+    // devnet run has, so that a scenario that would not fit a devnet run fails here, where it is cheap to find. One that a
+    // devnet run reports as not applicable is not counted.
+    const tally = targetName === "local" && !only ? tallyRun(DEVNET_CAPABILITIES) : undefined;
+    const contextOf = (scenario: Scenario) => (tally ? tally.watch(scenario, stack.context()) : stack.context());
     // A failing service can quote the RPC URL, key included, in the error a scenario reports: URLs are reduced to their host.
     const outcomes = redactOutcomes(await runScenarios(scenarios, stack.target, contextOf, undefined, { timeoutMs: SCENARIO_TIMEOUT_MS }));
     writeReport(REPORT_DIR, outcomes);

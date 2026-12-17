@@ -23,4 +23,8 @@ pub enum StintError {
     AccountMismatch,
     #[msg("Arithmetic overflow")]
     MathOverflow,
+    #[msg("The session has ended")]
+    SessionEnded,
+    #[msg("Nothing can be paid yet")]
+    NothingToClaim,
 }

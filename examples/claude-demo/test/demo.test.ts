@@ -56,12 +56,16 @@ interface Behave {
   openFails?: Error;
   topUpFails?: Error;
   closeFails?: Error;
-  /** The close answers with its transaction alone, as when its amounts could not be read. */
+  /** The close, or the shutdown's, answers without amounts, which could not be read, and with the note that says so. */
   closeWithoutAmounts?: boolean;
+  /** What the close, or the shutdown's, could not pay: it waits for a claim. */
+  waiting?: CloseOutput["waiting"];
   receiveFails?: Error;
   balanceFails?: Error;
   lookupFails?: Error;
 }
+
+const AMOUNTS_UNREAD = "its amounts could not be read";
 
 /** A demo over fake session tools, whose open reports to the sink as the recorder would, and over a fake chain. */
 function setup(options: { balance?: bigint; stateReadCapMs?: number; launchSeconds?: number } = {}) {
@@ -118,13 +122,15 @@ function setup(options: { balance?: bigint; stateReadCapMs?: number; launchSecon
         counts.close++;
         await behave.holdClose;
         if (behave.closeFails) throw behave.closeFails;
-        return behave.closeWithoutAmounts ? { transaction: CLOSE_TX } : { paid: "12000", refunded: "88000", transaction: CLOSE_TX };
+        if (behave.waiting) return { paid: "12000", refunded: "0", waiting: behave.waiting, transaction: CLOSE_TX };
+        return behave.closeWithoutAmounts ? { note: AMOUNTS_UNREAD, transaction: CLOSE_TX } : { paid: "12000", refunded: "88000", transaction: CLOSE_TX };
       }),
     },
     closeCode: (sessionId) => closeCodes.get(sessionId),
     closeAll: async (): Promise<CloseAllOutput> => {
       counts.closeAll++;
-      return { closed: [SESSION], failed: [] };
+      const amountsUnknown = [{ sessionId: SESSION, note: AMOUNTS_UNREAD }];
+      return { closed: [SESSION], failed: [], ...(behave.closeWithoutAmounts ? { amountsUnknown } : {}), ...(behave.waiting ? { waiting: [{ sessionId: SESSION, ...behave.waiting }] } : {}) };
     },
   };
   let balance = options.balance ?? 1_000_000n;
@@ -306,6 +312,28 @@ describe("the demo's session", () => {
     expect(state.session).toMatchObject({ state: "ended", closeCode: 4503, paid: "20000", refunded: "80000" });
     expect(t.logs.filter((line) => /resource is unavailable/.test(line))).toHaveLength(1);
     expect(state.wallet.usdc).toBe("980000");
+  });
+
+  it.each([
+    ["a close", async (demo: Demo) => demo.close()],
+    ["the shutdown", async (demo: Demo) => demo.shutdown()],
+  ])("logs the note about a refund that %s left waiting", async (_, end) => {
+    const t = setup();
+    await t.demo.launch();
+    t.behave.waiting = { refund: "88000", receiver: "0", note: "88000 base units could not be refunded" };
+    await end(t.demo);
+    expect(t.logs).toContain("88000 base units could not be refunded");
+  });
+
+  it.each([
+    ["a close", async (demo: Demo) => demo.close()],
+    ["the shutdown", async (demo: Demo) => demo.shutdown()],
+  ])("logs the note of %s whose amounts could not be read", async (_, end) => {
+    const t = setup();
+    await t.demo.launch();
+    t.behave.closeWithoutAmounts = true;
+    await end(t.demo);
+    expect(t.logs).toContain(AMOUNTS_UNREAD);
   });
 
   it("closes a running session at shutdown, opens none after, and leaves alone one whose paid time is over", async () => {

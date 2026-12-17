@@ -60,7 +60,7 @@ const preflight = (cause: SolanaError) => () => {
 };
 
 /** A confirmed close as `getTransaction` returns it with `json` encoding: one inner `Closed` event. */
-function closeTransaction(session: Address, closedBy: Address) {
+function closeTransaction(session: Address, closedBy: Address, receiverWaiting = 0n) {
   const event = getClosedEventEncoder().encode({
     session,
     kind: CloseKind.Standard,
@@ -71,6 +71,9 @@ function closeTransaction(session: Address, closedBy: Address) {
     closedBy,
     paidUntil: 1_800_000_030n,
     at: 1_800_000_008n,
+    receiverWaiting,
+    refundWaiting: 0n,
+    waitsUntil: 0n,
   });
   const data = getBase58Decoder().decode(Uint8Array.from([...EVENT_IX_TAG, ...event]));
   return {
@@ -133,6 +136,11 @@ describe("submitSettlement (spec §5.5)", () => {
       amount: "7500",
     });
     expect(reads.transactions).toBe(2);
+  });
+
+  it("reports only what reached the receiver when its share waits: a claim pays that later", async () => {
+    const { rpc } = fakeRpc({ statuses: [confirmed], transactions: [() => closeTransaction(session, payer, 7_000n)] });
+    expect(await submitSettlement(ctx(rpc), signed("close"))).toMatchObject({ success: true, amount: "500" });
   });
 
   it("answers success with the signature, and no amount, when a confirmed close cannot be read at all", async () => {

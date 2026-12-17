@@ -11,7 +11,7 @@ import {
   type Rpc,
   type SolanaRpcApi,
 } from "@solana/kit";
-import { CloseKind, STINT_PROGRAM_ADDRESS, decodeSession, type ClosedEvent, type Session } from "@lxfoundry/stint-program-client";
+import { CloseKind, STINT_PROGRAM_ADDRESS, decodeSession, hasEnded, type ClosedEvent, type Session } from "@lxfoundry/stint-program-client";
 import {
   HEADERS,
   OWN_FUNDS,
@@ -22,6 +22,7 @@ import {
   buildOpenTransaction,
   buildSponsoredClose,
   buildTopUpTransaction,
+  closeAmountsOf,
   createSessionToken,
   decodePaymentRequiredHeader,
   encodePaymentSignatureHeader,
@@ -37,6 +38,8 @@ import {
   type SessionStatus,
   type SponsoredCloseResponse,
   type TokenPurpose,
+  type CloseAmounts,
+  type WaitingPayouts,
 } from "@lxfoundry/stint-x402";
 import { WebSocket } from "ws";
 import { allowanceShortfall, readAllowance, type AllowanceReport } from "./allowance.js";
@@ -59,10 +62,25 @@ export class StintError extends Error {
  */
 export type CloseVia = "gate" | "sponsored" | "unilateral";
 
-/** `paid` and `refunded` are absent when the amounts of a confirmed close could not be read, or a pending close was not. */
+/** What a close could not pay, because a token account was closed or frozen: it waits in the vault for a claim (spec §4.3). */
+export interface WaitingShares {
+  readonly refund: bigint;
+  readonly receiver: bigint;
+  /**
+   * Unix seconds: until then the share can only be paid to its owner; from then on it may go to the other party. What a
+   * session that ended at or after its `paidUntil` leaves the buyer has no deadline, and may go to the seller at any time.
+   */
+  readonly until: number;
+}
+
+/**
+ * `paid` is what the session cost, `refunded` what came back. Both are absent when the amounts of a confirmed close could
+ * not be read, or a pending close was not. `waiting` is there only when something waits.
+ */
 export interface CloseReceipt {
   readonly paid?: bigint;
   readonly refunded?: bigint;
+  readonly waiting?: WaitingShares;
   readonly transaction: string;
   readonly via: CloseVia;
 }
@@ -188,14 +206,16 @@ const SIGNATURE_FEE_LAMPORTS = 5_000n;
 const EVENT_READ_RETRY = { attempts: 5, delayMs: 200 };
 
 /**
- * The session at `session`, read at `confirmed`, or undefined if no account of the program is there: anyone can send
- * lamports to the address of a closed session (S12), which leaves a wallet there, not a session. The read is given up
- * when `limit.abortSignal` fires.
+ * The running session at `session`, read at `confirmed`, or undefined if no account of the program is there, or if a close
+ * has ended the session: its account then stays while a share waits (spec §4.3). Anyone can send lamports to the address
+ * of a closed session (S12), which leaves a wallet there, not a session. The read is given up when `limit.abortSignal`
+ * fires.
  */
 async function readOwnSession(rpc: Rpc<SolanaRpcApi>, session: Address, limit: { readonly abortSignal: AbortSignal }): Promise<Session | undefined> {
   const account = await fetchEncodedAccount(rpc, session, { commitment: "confirmed", ...limit });
   if (!account.exists || account.programAddress !== STINT_PROGRAM_ADDRESS) return undefined;
-  return decodeSession(account).data;
+  const stored = decodeSession(account).data;
+  return hasEnded(stored) ? undefined : stored;
 }
 
 /**
@@ -224,8 +244,39 @@ const signatureOf = (wire: string): string => getSignatureFromTransaction(getTra
  */
 const refusedByNode = (error: unknown): boolean => isSolanaError(error) && error.context.__code < 0;
 
-/** A close's amounts as a receipt reports them, from its `Closed` event: `paid` is all the receiver was paid for the session. */
-const amountsOf = (event: ClosedEvent) => ({ paid: event.claimed + event.owed + event.redirected, refunded: event.refunded });
+/** An amount as the gate reports it, in base units, or undefined for anything but digits: an agent reads what it goes into. */
+const reportedAmount = (value: unknown): string | undefined => (typeof value === "string" && /^\d+$/.test(value) ? value : undefined);
+
+/**
+ * A close's amounts as a receipt reports them, from the fields of an answer to it, each absent when it is not known. The
+ * answer is another party's word: when one amount it gives is not one, none is reported, since the close went through all
+ * the same, and the others could mislead.
+ */
+function amountsFrom(answer: { readonly paid?: unknown; readonly refunded?: unknown; readonly waiting?: unknown }): Pick<CloseReceipt, "paid" | "refunded" | "waiting"> {
+  const { paid, refunded } = answer;
+  const waiting = answer.waiting as Partial<WaitingPayouts> | null | undefined;
+  const given = [paid, refunded, ...(waiting === undefined ? [] : [waiting?.refund ?? null, waiting?.receiver ?? null])].filter((value) => value !== undefined);
+  if (given.some((value) => reportedAmount(value) === undefined)) return {};
+  return {
+    ...(paid === undefined ? {} : { paid: BigInt(paid as string) }),
+    ...(refunded === undefined ? {} : { refunded: BigInt(refunded as string) }),
+    ...(waiting ? { waiting: { refund: BigInt(waiting.refund!), receiver: BigInt(waiting.receiver!), until: Number(waiting.until) } } : {}),
+  };
+}
+
+const amountsOf = (event: ClosedEvent) => amountsFrom(closeAmountsOf(event));
+
+/** A refund that waits, as an error says it, after the amounts. */
+const refundWaits = (refund: string) => `, and ${refund} base units of the refund wait for a claim, because a token account is closed or frozen`;
+
+/**
+ * The amounts of a close that another party sent, as the error of a later close says them. `early`: it came before
+ * `paid_until`. What a later one leaves the buyer has no deadline (spec §4.3).
+ */
+function describeAmounts({ paid, refunded, waiting }: CloseAmounts, early: boolean): string {
+  const until = waiting && `; ${early ? `from ${new Date(waiting.until * 1000).toISOString()} on` : "at any time"} they may go to the seller`;
+  return `paid ${paid}, refunded ${refunded}${waiting && waiting.refund !== "0" ? `${refundWaits(waiting.refund)}${until}` : ""}`;
+}
 
 /** The longest delay Node's timers keep: `AbortSignal.timeout` takes up to 2^32 - 1, but fires at once past this. */
 const MAX_TIME_LIMIT_MS = 2_147_483_647;
@@ -257,13 +308,8 @@ const neverSent = (error: unknown): boolean =>
 
 /** The receipt of a close whose answer reports it: the gate's `200`, or the facilitator's successful sponsored close. */
 function receiptFrom(body: unknown, via: CloseVia): CloseReceipt {
-  const answer = body as { paid?: string; refunded?: string; transaction: string };
-  return {
-    ...(answer.paid === undefined ? {} : { paid: BigInt(answer.paid) }),
-    ...(answer.refunded === undefined ? {} : { refunded: BigInt(answer.refunded) }),
-    transaction: answer.transaction,
-    via,
-  };
+  const answer = body as Parameters<typeof amountsFrom>[0] & { transaction: string };
+  return { ...amountsFrom(answer), transaction: answer.transaction, via };
 }
 
 /**
@@ -405,20 +451,21 @@ export function createStintClient(options: ClientOptions): StintClient {
      * The session is closed. A close passed on by an earlier step is the receipt: with the client's `rpc`, the one the
      * chain shows landed (`findClose`), with its amounts; without it, while the chain shows no close yet, or when the
      * lookup cannot be read within `requestTimeoutMs`, the latest, without amounts. With none passed on, or when the close
-     * that landed is none of them, another party closed the session: that is reported, and the session counts as closed.
+     * that landed is none of them, another party closed the session: that is reported, with the amounts the chain shows and
+     * what waits, and the session counts as closed.
      */
     async function alreadyClosed(pending: readonly CloseReceipt[]): Promise<CloseReceipt> {
       let mine = pending.at(-1);
-      if (options.rpc && mine) {
-        const landed = await within(findClose(options.rpc, address(opened.session)), requestTimeoutMs).catch(() => undefined);
-        if (landed) {
-          const match = pending.find((close) => close.transaction === landed.signature);
-          mine = match && { ...match, ...amountsOf(landed.event) };
-        }
+      const landed = options.rpc && (await within(findClose(options.rpc, address(opened.session)), requestTimeoutMs).catch(() => undefined));
+      if (landed && mine) {
+        const match = pending.find((close) => close.transaction === landed.signature);
+        mine = match && { ...match, ...amountsOf(landed.event) };
       }
       if (mine) return mine;
       closed = true;
-      throw new StintError("The session is already closed", 404);
+      if (!landed) throw new StintError("The session is already closed", 404);
+      const amounts = closeAmountsOf(landed.event);
+      throw new StintError(`The session is already closed: ${describeAmounts(amounts, landed.event.at < landed.event.paidUntil)}`, 404, { ...amounts, transaction: landed.signature });
     }
 
     /**
@@ -439,9 +486,9 @@ export function createStintClient(options: ClientOptions): StintClient {
     /**
      * Step 1: the gate's close. `200` is the receipt, and a `202` is waited for. Any other answer moves the chain on, as
      * does a gate that cannot be reached or does not answer within `closeRequestTimeoutMs`: a `404` (it does not track the
-     * session, as after a restart), a `5xx`, a `401` (a token it refuses, say from a skewed clock), and a refusal of the
-     * close itself, such as `409`, which the later steps judge for themselves. A connection that is refused means the close
-     * was never sent; one that drops once it was sent, like no answer, leaves a close that may still land.
+     * session, as after a restart), a `5xx`, and a `401` (a token it refuses, say from a skewed clock). A connection that
+     * is refused means the close was never sent; one that drops once it was sent, like no answer, leaves a close that may
+     * still land.
      */
     async function closeThroughGate(): Promise<CloseStep> {
       const authorization = `Bearer ${await token("close")}`;
@@ -551,7 +598,7 @@ export function createStintClient(options: ClientOptions): StintClient {
 
     /**
      * Step 3: a close of the client's own, sent with its `rpc`, its fee paid by the signer (spec §9.1, §9.3). The session
-     * account is read first: no session of the program at the address means it is closed, which ends the chain. The
+     * account is read first: no running session of the program at the address means it is closed, which ends the chain. The
      * signer must hold the fee on top of a rent-exempt balance. The close is a `Standard` close by the authority, built
      * from the stored fields, and nothing else. Each read is given up after `requestTimeoutMs`, which moves the chain on
      * before anything is sent; the send and the wait for its confirmation, after `closeRequestTimeoutMs` together.
@@ -779,18 +826,19 @@ export function createStintClient(options: ClientOptions): StintClient {
       // closing it (spec §7.1, §7.3). That is final: the client does not poll. Once the close is confirmed with its
       // amounts, only what it paid stays locked in the period budget. While the gate is still closing the session, or
       // when it could not read the close's amounts, the deposit does.
-      const failed = (answer.body ?? {}) as { error?: unknown; session?: unknown; paid?: unknown; refunded?: unknown; transaction?: unknown; closing?: unknown };
+      const failed = (answer.body ?? {}) as { error?: unknown; session?: unknown; paid?: unknown; refunded?: unknown; transaction?: unknown; closing?: unknown; waiting?: { refund?: unknown } };
       if (answer.status === 503 && failed.error === "resource_unavailable" && failed.session === built.session) {
         // What the gate reports is capped at the deposit this open paid: a gate cannot free more of the budget than that.
-        const reported = typeof failed.paid === "string" && /^\d+$/.test(failed.paid) ? BigInt(failed.paid) : undefined;
-        const paid = reported === undefined ? undefined : reported < check.amount ? reported : check.amount;
+        const reported = reportedAmount(failed.paid);
+        const paid = reported === undefined ? undefined : BigInt(reported) < check.amount ? BigInt(reported) : check.amount;
         if (paid !== undefined) {
           release();
           reserve(paid);
         }
+        const waits = reportedAmount(failed.waiting?.refund);
         const outcome =
           paid !== undefined
-            ? `closed without the minimum charge (paid ${paid}, refunded ${String(failed.refunded)})`
+            ? `closed without the minimum charge (paid ${paid}, refunded ${reportedAmount(failed.refunded) ?? "unknown"}${waits !== undefined && waits !== "0" ? refundWaits(waits) : ""})`
             : failed.closing === true
               ? "the gate is closing it without the minimum charge"
               : `closed without the minimum charge in transaction ${String(failed.transaction)}`;

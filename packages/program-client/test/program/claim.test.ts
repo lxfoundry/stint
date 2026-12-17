@@ -45,13 +45,19 @@ describe("claim", () => {
     expect(fixture.tokenAmount(fixture.seller.token)).toBe(8_000n);
     expect(fixture.tokenAmount(vault)).toBe(22_000n);
     expect(stored(session).claimed).toBe(8_000n);
-    expect(findClaimedEvent(sent.inner)).toMatchObject({ session, amount: 8_000n, claimed: 8_000n });
+    expect(findClaimedEvent(sent.inner)).toMatchObject({ session, amount: 8_000n, claimed: 8_000n, refunded: 0n, redirected: 0n, returned: 0n, finished: false });
   });
 
   it("declares no signer, so anyone may call it: the fee payer is the only key that signs", async () => {
     const { session, vault } = await openAndWait(8n);
-    const accounts = { session, vault, receiverToken: fixture.seller.token, ...(await eventAccounts()) };
-    const instruction = getClaimInstruction(accounts);
+    const instruction = getClaimInstruction({
+      session,
+      vault,
+      receiverToken: fixture.seller.token,
+      refundTo: buyer.token,
+      rentPayer: fixture.rentPayer.address,
+      ...(await eventAccounts()),
+    });
 
     expect(instruction.accounts.some((meta) => isSignerRole(meta.role))).toBe(false);
     const sent = await fixture.send([instruction]);
@@ -165,7 +171,7 @@ describe("claim", () => {
     expect(stored(session).claimed).toBe(0n);
   });
 
-  it.each(["vault", "receiverToken"] as const)("refuses a substituted %s with AccountMismatch (S2)", async (field) => {
+  it.each(["vault", "receiverToken", "refundTo", "rentPayer"] as const)("refuses a substituted %s with AccountMismatch (S2)", async (field) => {
     const { session } = await openAndWait(8n);
     const other = await fixture.wallet(0n);
     const sent = await fixture.claim({ session, [field]: other.token });

@@ -35,6 +35,10 @@ export const STINT_ERROR__MINT_MISMATCH = 0x1777; // 6007
 export const STINT_ERROR__ACCOUNT_MISMATCH = 0x1778; // 6008
 /** MathOverflow: Arithmetic overflow */
 export const STINT_ERROR__MATH_OVERFLOW = 0x1779; // 6009
+/** SessionEnded: The session has ended */
+export const STINT_ERROR__SESSION_ENDED = 0x177a; // 6010
+/** NothingToClaim: Nothing can be paid yet */
+export const STINT_ERROR__NOTHING_TO_CLAIM = 0x177b; // 6011
 
 export type StintError =
   | typeof STINT_ERROR__ACCOUNT_MISMATCH
@@ -44,7 +48,9 @@ export type StintError =
   | typeof STINT_ERROR__MATH_OVERFLOW
   | typeof STINT_ERROR__MINT_MISMATCH
   | typeof STINT_ERROR__NOT_EXPIRED
+  | typeof STINT_ERROR__NOTHING_TO_CLAIM
   | typeof STINT_ERROR__NOTHING_TO_TOP_UP
+  | typeof STINT_ERROR__SESSION_ENDED
   | typeof STINT_ERROR__SESSION_EXPIRED
   | typeof STINT_ERROR__UNAUTHORIZED;
 
@@ -58,7 +64,9 @@ if (process.env["NODE_ENV"] !== "production") {
     [STINT_ERROR__MATH_OVERFLOW]: `Arithmetic overflow`,
     [STINT_ERROR__MINT_MISMATCH]: `The mint does not match the session's`,
     [STINT_ERROR__NOT_EXPIRED]: `The session has not expired yet`,
+    [STINT_ERROR__NOTHING_TO_CLAIM]: `Nothing can be paid yet`,
     [STINT_ERROR__NOTHING_TO_TOP_UP]: `No new tokens have reached the vault`,
+    [STINT_ERROR__SESSION_ENDED]: `The session has ended`,
     [STINT_ERROR__SESSION_EXPIRED]: `The session has expired`,
     [STINT_ERROR__UNAUTHORIZED]: `The signer may not perform this action`,
   };

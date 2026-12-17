@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { generateKeyPairSigner, type Address } from "@solana/kit";
 import type { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import { ToolError, createSessionTools, createStintClient, type CloseReceipt, type StintClient } from "../src/index.js";
+import { StintError, ToolError, createSessionTools, createStintClient, type CloseReceipt, type StintClient } from "../src/index.js";
 import { startTestGate, type TestGate } from "./gate.js";
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -29,7 +29,7 @@ async function controlledClient(count: number) {
         status: () => Promise.reject(new Error("not used")),
         close: () =>
           new Promise<CloseReceipt>((resolve, reject) => {
-            closes.push({ id, settle: (error) => (error ? reject(error) : resolve({ transaction: `close-of-${id}`, via: "gate" })) });
+            closes.push({ id, settle: (error) => (error ? reject(error) : resolve({ transaction: `close-of-${id}`, via: "gate", paid: 0n, refunded: 0n })) });
           }),
         [Symbol.asyncDispose]: async () => {},
       };
@@ -119,7 +119,46 @@ describe("session tools (spec §9.5)", () => {
     const { tools } = createSessionTools(client);
     const opened = await tools.stint_open_session.run({ url: gate.url, seconds: 30, reason: "test" });
     gate.hideClosedEvent = true;
-    expect(await tools.stint_close_session.run({ sessionId: opened.sessionId })).toEqual({ transaction: "sig" });
+    expect(await tools.stint_close_session.run({ sessionId: opened.sessionId })).toEqual({
+      transaction: "sig",
+      note: expect.stringMatching(/its amounts could not be read\. If a refund was due and does not reach the account the deposit came from, it may be waiting/),
+    });
+  });
+
+  it("tells the agent that its refund waits, who can claim it and until when, and that a seller's share needs nothing from it", async () => {
+    const buyer = await generateKeyPairSigner();
+    const testGate = (gate = await startTestGate(buyer.address));
+    const client = createStintClient({
+      signer: buyer,
+      policy: { maxRate: 1_000n, maxPerSession: 100_000n, budget: { amount: 100_000n, periodSeconds: 3_600 } },
+    });
+    const { tools } = createSessionTools(client);
+    const open = () => tools.stint_open_session.run({ url: testGate.url, seconds: 30, reason: "test" });
+
+    gate.waits = { receiver: 0n, refund: 22_000n };
+    expect(await tools.stint_close_session.run({ sessionId: (await open()).sessionId })).toEqual({
+      paid: "8000",
+      refunded: "0",
+      transaction: "sig",
+      waiting: {
+        refund: "22000",
+        receiver: "0",
+        until: "2027-02-14T08:00:08.000Z",
+        note: expect.stringMatching(/22000 base units could not be refunded[\s\S]*The owner of that account can claim them[\s\S]*The seller may be able to claim them instead from 2027-02-14T08:00:08\.000Z on, or at once if the paid time had run out/),
+      },
+    });
+
+    gate.waits = { receiver: 8_000n, refund: 0n };
+    expect(await tools.stint_close_session.run({ sessionId: (await open()).sessionId })).toMatchObject({
+      refunded: "22000",
+      waiting: { note: expect.stringMatching(/because a token account is closed or frozen: this needs nothing from you/) },
+    });
+
+    // A time no date can hold: the close went through, so the agent still gets its receipt.
+    gate.waits = { receiver: 0n, refund: 22_000n, until: 10n ** 15n };
+    const { waiting, transaction } = await tools.stint_close_session.run({ sessionId: (await open()).sessionId });
+    expect(transaction).toBe("sig");
+    expect(waiting).toEqual({ refund: "22000", receiver: "0", note: expect.stringMatching(/claim them instead, after a time, or at once if/) });
   });
 
   it("reports the status of an open session, and refuses it once the session is closed", async () => {
@@ -279,7 +318,7 @@ describe("session tools (spec §9.5)", () => {
   ];
 
   /** Opens a session and connects it. `dropWith` closes the connection from the gate's side, as the gate does when it ends a session. */
-  async function connected() {
+  async function connected(closeFails?: Error) {
     const buyer = await generateKeyPairSigner();
     const attached: WebSocket[] = [];
     gate = await startTestGate(buyer.address, (socket) => {
@@ -289,7 +328,11 @@ describe("session tools (spec §9.5)", () => {
       signer: buyer,
       policy: { maxRate: 1_000n, maxPerSession: 100_000n, budget: { amount: 100_000n, periodSeconds: 3_600 } },
     });
-    const runtime = createSessionTools(client);
+    const open: typeof client.open = async (...args) => {
+      const session = await client.open(...args);
+      return closeFails ? Object.assign(session, { close: () => Promise.reject(closeFails) }) : session;
+    };
+    const runtime = createSessionTools({ ...client, open });
     const { sessionId } = await runtime.tools.stint_open_session.run({ url: gate.url, seconds: 30, reason: "test" });
     await runtime.tools.stint_send.run({ sessionId, message: "hello" });
     await expect.poll(() => attached.length).toBe(1);
@@ -343,6 +386,28 @@ describe("session tools (spec §9.5)", () => {
     // The gate's outage close confirmed: the gate no longer answers a close, and the facilitator's node shows no session.
     gate!.gateDown = true;
     gate!.sessionOpen = false;
+
+    expect(await session.closeAll()).toEqual({
+      closed: [],
+      failed: [],
+      amountsUnknown: [{ sessionId: session.sessionId, note: expect.stringMatching(/its amounts could not be read/) }],
+    });
+  });
+
+  it("reports from closeAll what the gate's own close left waiting, when its close finds the session gone and the chain says so", async () => {
+    const waiting = { refund: 22_000n, receiver: 0n, until: 1_802_592_008 };
+    const session = await connected(new StintError("The session is already closed", 404, { paid: 8_000n, refunded: 0n, waiting, transaction: "sig" }));
+    await session.dropWith(OUTAGE[0]);
+
+    const outcome = await session.closeAll();
+
+    expect(outcome).toMatchObject({ closed: [], failed: [], waiting: [{ sessionId: session.sessionId, refund: "22000", receiver: "0" }] });
+    expect(outcome).not.toHaveProperty("amountsUnknown");
+  });
+
+  it("reports nothing more from closeAll when the gate's own close paid everything", async () => {
+    const session = await connected(new StintError("The session is already closed", 404, { paid: 8_000n, refunded: 22_000n, transaction: "sig" }));
+    await session.dropWith(OUTAGE[0]);
 
     expect(await session.closeAll()).toEqual({ closed: [], failed: [] });
   });
@@ -411,7 +476,7 @@ describe("session tools (spec §9.5)", () => {
       sessionId,
       /** The closes the tools have sent to the session, answered or not. */
       closesSent: () => sent,
-      settle: () => pending.shift()?.({ transaction: "sig", via: "gate" }),
+      settle: () => pending.shift()?.({ transaction: "sig", via: "gate", paid: 0n, refunded: 0n }),
       async dropWith(code: number) {
         socket.emit("close", code, "test");
         await expect.poll(() => runtime.closeCode(sessionId)).toBe(code);
@@ -427,9 +492,48 @@ describe("session tools (spec §9.5)", () => {
     const second = session.tools.stint_close_session.run({ sessionId: session.sessionId });
     session.settle();
 
-    expect(await closing).toEqual({ transaction: "sig" });
-    expect(await second).toEqual({ transaction: "sig" });
+    expect(await closing).toMatchObject({ transaction: "sig" });
+    expect(await second).toMatchObject({ transaction: "sig" });
     expect(session.closesSent()).toBe(1);
+  });
+
+  it("reports from closeAll what its closes left waiting, so that the runtime can say it on its way out", async () => {
+    const session = await connected();
+    gate!.waits = { receiver: 0n, refund: 22_000n };
+
+    expect(await session.closeAll()).toEqual({
+      closed: [session.sessionId],
+      failed: [],
+      waiting: [
+        {
+          sessionId: session.sessionId,
+          refund: "22000",
+          receiver: "0",
+          until: "2027-02-14T08:00:08.000Z",
+          note: expect.stringMatching(/22000 base units could not be refunded/),
+        },
+      ],
+    });
+  });
+
+  it("reports from closeAll a close whose amounts could not be read: a refund may wait", async () => {
+    const session = await connected();
+    gate!.hideClosedEvent = true;
+
+    expect(await session.closeAll()).toEqual({
+      closed: [session.sessionId],
+      failed: [],
+      amountsUnknown: [{ sessionId: session.sessionId, note: expect.stringMatching(/it may be waiting because a token account is closed or frozen/) }],
+    });
+  });
+
+  it("reports from closeAll what a close already in flight left waiting: nobody may be left to read that close's answer", async () => {
+    const session = await connected();
+    gate!.waits = { receiver: 0n, refund: 22_000n };
+    const closing = session.tools.stint_close_session.run({ sessionId: session.sessionId });
+
+    expect(await session.closeAll()).toMatchObject({ closed: [], failed: [], waiting: [{ sessionId: session.sessionId, refund: "22000" }] });
+    await closing;
   });
 
   it("makes closeAll wait for the buyer's own close in flight, though the gate's 4410 has arrived, and reports neither", async () => {
@@ -447,7 +551,7 @@ describe("session tools (spec §9.5)", () => {
 
     session.settle();
     expect(await all).toEqual({ closed: [], failed: [] });
-    expect(await closing).toEqual({ transaction: "sig" });
+    expect(await closing).toMatchObject({ transaction: "sig" });
     expect(session.closesSent()).toBe(1);
   });
 
@@ -455,7 +559,7 @@ describe("session tools (spec §9.5)", () => {
     const session = await heldSession();
     const closing = session.tools.stint_close_session.run({ sessionId: session.sessionId });
     session.settle();
-    expect(await closing).toEqual({ transaction: "sig" });
+    expect(await closing).toMatchObject({ transaction: "sig" });
     await session.dropWith(4410);
 
     await expect(session.tools.stint_close_session.run({ sessionId: session.sessionId })).rejects.toThrow("The session was closed (4410)");

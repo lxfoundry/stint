@@ -47,7 +47,7 @@ async function sessionArgs(): Promise<SessionArgs> {
     Array.from({ length: 6 }, async () => (await generateKeyPairSigner()).address),
   );
   return {
-    version: 1,
+    version: 2,
     bump: 255,
     authority: authority!,
     seed: 7n,
@@ -62,6 +62,10 @@ async function sessionArgs(): Promise<SessionArgs> {
     startedAt: 1_800_000_000n,
     deposited: 30_000n,
     claimed: 0n,
+    endedAt: 0n,
+    receiverWaiting: 0n,
+    closedClaimSeconds: 2_592_000,
+    frozenClaimSeconds: 31_536_000,
   };
 }
 
@@ -75,6 +79,11 @@ describe("the RPC chain's session read", () => {
     const read = await createRpcChain(rpcHolding({ owner: STINT_PROGRAM_ADDRESS, data })).readSession(where);
 
     expect(read).toMatchObject({ authority: args.authority, rate: 1_000n, deposited: 30_000n });
+  });
+
+  it("returns undefined for a session that a close has ended, though its account stays while a share waits", async () => {
+    const data = new Uint8Array(getSessionEncoder().encode({ ...(await sessionArgs()), endedAt: 1_800_000_008n, receiverWaiting: 8_000n }));
+    expect(await createRpcChain(rpcHolding({ owner: STINT_PROGRAM_ADDRESS, data })).readSession(where)).toBeUndefined();
   });
 
   it("returns undefined where no account exists", async () => {
@@ -113,40 +122,6 @@ describe("the RPC chain's session read", () => {
       }),
     } as unknown as Rpc<SolanaRpcApi>;
     await expect(createRpcChain(down).readSession(where)).rejects.toThrow(/fetch failed/);
-  });
-});
-
-describe("the RPC chain's read of a payout account", () => {
-  const someAddress = async () => (await generateKeyPairSigner()).address;
-
-  it("finds the account gone where none exists", async () => {
-    expect(await createRpcChain(rpcHolding(null)).accountGone(await someAddress())).toBe(true);
-  });
-
-  it("finds the account gone where the System program owns it, whatever its lamports", async () => {
-    // `rpcHolding` gives every account 1,000,000 lamports: someone sent lamports to the closed address (S12).
-    expect(await createRpcChain(rpcHolding({ owner: SYSTEM_PROGRAM, data: new Uint8Array() })).accountGone(await someAddress())).toBe(true);
-  });
-
-  it("finds a token account there", async () => {
-    expect(await createRpcChain(rpcHolding({ owner: TOKEN_PROGRAM, data: new Uint8Array(165) })).accountGone(await someAddress())).toBe(false);
-  });
-
-  it("still rejects when the node cannot be reached", async () => {
-    const down = { getAccountInfo: () => ({ send: async () => Promise.reject(new Error("rpc down")) }) } as unknown as Rpc<SolanaRpcApi>;
-    await expect(createRpcChain(down).accountGone(await someAddress())).rejects.toThrow("rpc down");
-  });
-
-  it("reads at confirmed: finalized lags, and would still show an account just closed", async () => {
-    const reads: unknown[] = [];
-    const recording = {
-      getAccountInfo: (account: Address, config: unknown) => (reads.push({ account, config }), rpcHolding(null).getAccountInfo(account)),
-    } as unknown as Rpc<SolanaRpcApi>;
-    const account = await someAddress();
-
-    await createRpcChain(recording).accountGone(account);
-
-    expect(reads).toEqual([{ account, config: expect.objectContaining({ commitment: "confirmed" }) }]);
   });
 });
 
@@ -209,6 +184,20 @@ describe("the RPC chain's subscription to a session", () => {
     expect(errors).toEqual([]);
   });
 
+  it("reports undefined once a close has ended the session, though its account stays while a share waits", async () => {
+    const args = await sessionArgs();
+    const { subscriptions } = subscriptionsYielding([
+      notification({ owner: STINT_PROGRAM_ADDRESS, data: new Uint8Array(getSessionEncoder().encode(args)) }),
+      notification({ owner: STINT_PROGRAM_ADDRESS, data: new Uint8Array(getSessionEncoder().encode({ ...args, endedAt: 1_800_000_008n })) }),
+    ]);
+    const seen: (bigint | undefined)[] = [];
+
+    const stop = createRpcChain(rpcHolding(null), subscriptions).watchSession!(where, (stored) => seen.push(stored?.deposited), () => {});
+
+    await expect.poll(() => seen).toEqual([30_000n, undefined]);
+    stop();
+  });
+
   it.each([
     ["fails", "fail" as const, /socket closed/],
     ["ends", "end" as const, /notifications ended/],
@@ -258,6 +247,9 @@ function closedEventData(session: Address, at: bigint): string {
     closedBy: session,
     paidUntil: 1_800_000_030n,
     at,
+    receiverWaiting: 0n,
+    refundWaiting: 0n,
+    waitsUntil: 0n,
   });
   return getBase58Decoder().decode(Uint8Array.from([...EVENT_IX_TAG, ...event]));
 }

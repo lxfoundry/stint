@@ -48,6 +48,8 @@ interface Node {
   blockhashValid: boolean;
   simulation: { err: unknown; logs?: string[] };
   closedEvent: boolean;
+  /** What the close left waiting, of the receiver's 7,000 and the buyer's 22,000. */
+  waits: { receiver: bigint; refund: bigint };
   failLifetime: boolean;
   /** Set: `sendTransaction` answers once it settles. */
   holdSend?: Promise<void>;
@@ -102,17 +104,20 @@ function fakeRpc(node: Node, closed: () => unknown): Rpc<SolanaRpcApi> {
 }
 
 /** A confirmed close as `getTransaction` returns it with `json` encoding: one inner `Closed` event. */
-function closeTransaction(session: Address, closedBy: Address) {
+function closeTransaction(session: Address, closedBy: Address, waits: Node["waits"]) {
   const event = getClosedEventEncoder().encode({
     session,
     kind: CloseKind.Standard,
     claimed: 1_000n,
     owed: 7_000n,
-    refunded: 22_000n,
+    refunded: 22_000n - waits.refund,
     redirected: 500n,
     closedBy,
     paidUntil: 1_800_000_030n,
     at: 1_800_000_008n,
+    receiverWaiting: waits.receiver,
+    refundWaiting: waits.refund,
+    waitsUntil: 1_802_592_008n,
   });
   const data = getBase58Decoder().decode(Uint8Array.from([...EVENT_IX_TAG, ...event]));
   return {
@@ -142,10 +147,10 @@ describe("the sponsored close (spec §6.1)", () => {
   let session: Address;
   let node: Node;
 
-  const sessionData = (rentPayerOf: Address) =>
+  const sessionData = (rentPayerOf: Address, endedAt = 0n) =>
     Uint8Array.from(
       getSessionEncoder().encode({
-        version: 1,
+        version: 2,
         bump: 255,
         authority: buyer.address,
         seed: 1n,
@@ -160,6 +165,10 @@ describe("the sponsored close (spec §6.1)", () => {
         startedAt: 1_800_000_000n,
         deposited: 30_000n,
         claimed: 0n,
+        endedAt,
+        receiverWaiting: 0n,
+        closedClaimSeconds: 2_592_000,
+        frozenClaimSeconds: 31_536_000,
       }),
     );
 
@@ -190,7 +199,7 @@ describe("the sponsored close (spec §6.1)", () => {
   };
 
   const context = (kora: KoraClient = fakeKora(feePayer)): FacilitatorContext => ({
-    rpc: fakeRpc(node, () => closeTransaction(session, buyer.address)),
+    rpc: fakeRpc(node, () => closeTransaction(session, buyer.address, node.waits)),
     network: NETWORK,
     keys: { feePayer: feePayer.address, rentPayer: rentPayer.address },
     rentPayer,
@@ -217,6 +226,7 @@ describe("the sponsored close (spec §6.1)", () => {
       blockhashValid: true,
       simulation: { err: null },
       closedEvent: true,
+      waits: { receiver: 0n, refund: 0n },
       failLifetime: false,
       calls: { read: 0, simulate: 0, send: 0, lifetime: 0 },
     };
@@ -252,6 +262,10 @@ describe("the sponsored close (spec §6.1)", () => {
         claimed: "0",
       });
       expect(await source.read((await generateKeyPairSigner()).address)).toBeUndefined();
+      // Nor is a session that a close has ended, though its account stays while a share waits.
+      node.accounts.set(session, sessionData(rentPayer.address, 1_800_000_008n));
+      expect(await source.read(session)).toBeUndefined();
+      node.accounts.set(session, sessionData(rentPayer.address));
       // Another program's account is no session, whatever its bytes decode to.
       node.owner = (await generateKeyPairSigner()).address;
       expect(await source.read(session)).toBeUndefined();
@@ -403,6 +417,23 @@ describe("the sponsored close (spec §6.1)", () => {
         refunded: "22000",
       });
       expect(node.calls.send).toBe(1);
+    });
+
+    it("says what the close left waiting, and until when, when it could not pay a party", async () => {
+      node.waits = { receiver: 0n, refund: 22_000n };
+      expect(await createSponsoredCloser(context())(await closeBy(buyer))).toEqual({
+        success: true,
+        transaction: expect.any(String),
+        paid: "8500",
+        refunded: "0",
+        waiting: { refund: "22000", receiver: "0", until: 1_802_592_008 },
+      });
+    });
+
+    it("refuses a close of a session that has ended, as one that does not exist, and sends nothing", async () => {
+      node.accounts.set(session, sessionData(rentPayer.address, 1_800_000_008n));
+      expect(await createSponsoredCloser(context())(await closeBy(buyer))).toMatchObject({ success: false, errorReason: "unknown_session" });
+      expect(node.calls.send).toBe(0);
     });
 
     it("settles one close at a time per session: a close sent meanwhile gets the first one's answer and is not sent", async () => {

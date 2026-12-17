@@ -34,6 +34,7 @@ async function main(): Promise<void> {
       limit.unref();
       const outcome = await closeAll();
       for (const sessionId of outcome.closed) console.error(`stint-mcp: closed session ${sessionId}`);
+      for (const { sessionId, note } of [...(outcome.waiting ?? []), ...(outcome.amountsUnknown ?? [])]) console.error(`stint-mcp: session ${sessionId}: ${note}`);
       for (const { sessionId, error } of outcome.failed) console.error(`stint-mcp: could not close session ${sessionId}: ${error}`);
       process.exit(outcome.failed.length === 0 ? 0 : 1);
     })();

@@ -36,15 +36,21 @@ export type OutageOutcome = "closed" | "closing" | "ignored" | "unknown";
 /**
  * What `Gate.closeByResource` did (spec §7.3, §7.7):
  * - `closed`: the session has ended. When the gate's close, or a close already in flight that it joined, ended it: that
- *   close's `transaction`, with its `paid` and `refunded` when its `Closed` event could be read. Neither when another
- *   party's close ended it;
+ *   close's `transaction`, with its `paid` and `refunded` when its `Closed` event could be read, and `waiting` when a
+ *   share could not be paid (spec §4.3; `until` in Unix seconds). None of them when another party's close ended it;
  * - `closing`: the session is in outage, its connections are dropped, and its close did not confirm: the gate tries it
  *   again until the session ends;
  * - `unknown`: as for `reportOutage`: this gate does not track the session, the session has ended, the gate has stopped,
  *   or the session's `provision()` is still running.
  */
 export type ResourceCloseOutcome =
-  | { readonly status: "closed"; readonly paid?: bigint; readonly refunded?: bigint; readonly transaction?: string }
+  | {
+      readonly status: "closed";
+      readonly paid?: bigint;
+      readonly refunded?: bigint;
+      readonly waiting?: { readonly refund: bigint; readonly receiver: bigint; readonly until: number };
+      readonly transaction?: string;
+    }
   | { readonly status: "closing" }
   | { readonly status: "unknown" };
 

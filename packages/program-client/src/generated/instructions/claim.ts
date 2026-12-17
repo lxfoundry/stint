@@ -51,6 +51,8 @@ export type ClaimInstruction<
   TAccountSession extends string | AccountMeta<string> = string,
   TAccountVault extends string | AccountMeta<string> = string,
   TAccountReceiverToken extends string | AccountMeta<string> = string,
+  TAccountRefundTo extends string | AccountMeta<string> = string,
+  TAccountRentPayer extends string | AccountMeta<string> = string,
   TAccountTokenProgram extends string | AccountMeta<string> =
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
   TAccountEventAuthority extends string | AccountMeta<string> = string,
@@ -69,6 +71,12 @@ export type ClaimInstruction<
       TAccountReceiverToken extends string
         ? WritableAccount<TAccountReceiverToken>
         : TAccountReceiverToken,
+      TAccountRefundTo extends string
+        ? WritableAccount<TAccountRefundTo>
+        : TAccountRefundTo,
+      TAccountRentPayer extends string
+        ? WritableAccount<TAccountRentPayer>
+        : TAccountRentPayer,
       TAccountTokenProgram extends string
         ? ReadonlyAccount<TAccountTokenProgram>
         : TAccountTokenProgram,
@@ -114,6 +122,8 @@ export type ClaimInput<
   TAccountVault extends InstructionAccountInput = InstructionAccountInput,
   TAccountReceiverToken extends InstructionAccountInput =
     InstructionAccountInput,
+  TAccountRefundTo extends InstructionAccountInput = InstructionAccountInput,
+  TAccountRentPayer extends InstructionAccountInput = InstructionAccountInput,
   TAccountTokenProgram extends InstructionAccountInput =
     InstructionAccountInput,
   TAccountEventAuthority extends InstructionAccountInput =
@@ -123,6 +133,8 @@ export type ClaimInput<
   session: TAccountSession;
   vault: TAccountVault;
   receiverToken: TAccountReceiverToken;
+  refundTo: TAccountRefundTo;
+  rentPayer: TAccountRentPayer;
   tokenProgram?: TAccountTokenProgram;
   eventAuthority: TAccountEventAuthority;
   program: TAccountProgram;
@@ -132,6 +144,8 @@ export function getClaimInstruction<
   TAccountSession extends InstructionAccountInput,
   TAccountVault extends InstructionAccountInput,
   TAccountReceiverToken extends InstructionAccountInput,
+  TAccountRefundTo extends InstructionAccountInput,
+  TAccountRentPayer extends InstructionAccountInput,
   TAccountTokenProgram extends InstructionAccountInput,
   TAccountEventAuthority extends InstructionAccountInput,
   TAccountProgram extends InstructionAccountInput,
@@ -141,6 +155,8 @@ export function getClaimInstruction<
     TAccountSession,
     TAccountVault,
     TAccountReceiverToken,
+    TAccountRefundTo,
+    TAccountRentPayer,
     TAccountTokenProgram,
     TAccountEventAuthority,
     TAccountProgram
@@ -161,6 +177,14 @@ export function getClaimInstruction<
   ResolvedInstructionAccountMeta<
     TAccountReceiverToken,
     InstructionAccountInputAddress<TAccountReceiverToken>
+  >,
+  ResolvedInstructionAccountMeta<
+    TAccountRefundTo,
+    InstructionAccountInputAddress<TAccountRefundTo>
+  >,
+  ResolvedInstructionAccountMeta<
+    TAccountRentPayer,
+    InstructionAccountInputAddress<TAccountRentPayer>
   >,
   ResolvedInstructionAccountMeta<
     TAccountTokenProgram,
@@ -198,6 +222,16 @@ export function getClaimInstruction<
       isSigner: false,
       isWritable: true,
     },
+    refundTo: {
+      value: input.refundTo ?? null,
+      isSigner: false,
+      isWritable: true,
+    },
+    rentPayer: {
+      value: input.rentPayer ?? null,
+      isSigner: false,
+      isWritable: true,
+    },
     tokenProgram: {
       value: input.tokenProgram ?? null,
       isSigner: false,
@@ -230,6 +264,8 @@ export function getClaimInstruction<
       getAccountMeta("session", accounts.session),
       getAccountMeta("vault", accounts.vault),
       getAccountMeta("receiverToken", accounts.receiverToken),
+      getAccountMeta("refundTo", accounts.refundTo),
+      getAccountMeta("rentPayer", accounts.rentPayer),
       getAccountMeta("tokenProgram", accounts.tokenProgram),
       getAccountMeta("eventAuthority", accounts.eventAuthority),
       getAccountMeta("program", accounts.program),
@@ -249,6 +285,14 @@ export function getClaimInstruction<
     ResolvedInstructionAccountMeta<
       TAccountReceiverToken,
       InstructionAccountInputAddress<TAccountReceiverToken>
+    >,
+    ResolvedInstructionAccountMeta<
+      TAccountRefundTo,
+      InstructionAccountInputAddress<TAccountRefundTo>
+    >,
+    ResolvedInstructionAccountMeta<
+      TAccountRentPayer,
+      InstructionAccountInputAddress<TAccountRentPayer>
     >,
     ResolvedInstructionAccountMeta<
       TAccountTokenProgram,
@@ -274,9 +318,11 @@ export type ParsedClaimInstruction<
     session: TAccountMetas[0];
     vault: TAccountMetas[1];
     receiverToken: TAccountMetas[2];
-    tokenProgram: TAccountMetas[3];
-    eventAuthority: TAccountMetas[4];
-    program: TAccountMetas[5];
+    refundTo: TAccountMetas[3];
+    rentPayer: TAccountMetas[4];
+    tokenProgram: TAccountMetas[5];
+    eventAuthority: TAccountMetas[6];
+    program: TAccountMetas[7];
   };
   data: ClaimInstructionData;
 };
@@ -289,12 +335,12 @@ export function parseClaimInstruction<
     InstructionWithAccounts<TAccountMetas> &
     InstructionWithData<ReadonlyUint8Array>,
 ): ParsedClaimInstruction<TProgram, TAccountMetas> {
-  if (instruction.accounts.length < 6) {
+  if (instruction.accounts.length < 8) {
     throw new SolanaError(
       SOLANA_ERROR__PROGRAM_CLIENTS__INSUFFICIENT_ACCOUNT_METAS,
       {
         actualAccountMetas: instruction.accounts.length,
-        expectedAccountMetas: 6,
+        expectedAccountMetas: 8,
       },
     );
   }
@@ -310,6 +356,8 @@ export function parseClaimInstruction<
       session: getNextAccount(),
       vault: getNextAccount(),
       receiverToken: getNextAccount(),
+      refundTo: getNextAccount(),
+      rentPayer: getNextAccount(),
       tokenProgram: getNextAccount(),
       eventAuthority: getNextAccount(),
       program: getNextAccount(),

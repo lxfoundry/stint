@@ -279,8 +279,8 @@ function failure(ctx: SubmitContext, signed: SignedSettlement, errorReason: stri
 
 /**
  * The answer for a confirmed transaction: an open's or a top-up's deposit; for a close, what this transaction paid the
- * receiver, `owed + redirected` from its `Closed` event, or no amount when the event cannot be read. Earlier claims are
- * the gate's to add (spec §5.5).
+ * receiver, `owed - receiver_waiting + redirected` from its `Closed` event, or no amount when the event cannot be read.
+ * Earlier claims are the gate's to add (spec §5.5).
  */
 async function confirmedResponse(ctx: SubmitContext, signed: SignedSettlement): Promise<SettleResponse> {
   const network = ctx.network as Network;
@@ -291,7 +291,7 @@ async function confirmedResponse(ctx: SubmitContext, signed: SignedSettlement): 
     ctx.readRetry ?? DEFAULT_READ_RETRY,
   );
   if (!event) return { success: true, transaction: signature, network, payer };
-  return { success: true, transaction: signature, network, payer, amount: (event.owed + event.redirected).toString() };
+  return { success: true, transaction: signature, network, payer, amount: (event.owed - event.receiverWaiting + event.redirected).toString() };
 }
 
 /**

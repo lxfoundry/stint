@@ -14,10 +14,11 @@ import {
   grantInstructions,
   revokeInstructions,
 } from "@lxfoundry/stint-subscriptions-client";
-import { USDC_DEVNET, redactUrls } from "@lxfoundry/stint-x402";
+import type { ClosedEvent } from "@lxfoundry/stint-program-client";
+import { USDC_DEVNET, fetchClosedEvent, findClose, redactUrls, waitingOf } from "@lxfoundry/stint-x402";
 import { readAllowance } from "./allowance.js";
 import { parseKeyFile } from "./keypair.js";
-import { OwnerCloseError, findOwnerSessions, isSessionGone, ownerCloseInstruction } from "./owner-close.js";
+import { OwnerCloseError, findOwnerSessions, isSessionOver, ownerCloseInstruction } from "./owner-close.js";
 
 /** Devnet's genesis hash: the command sends nothing to any other network. */
 export const DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
@@ -201,13 +202,26 @@ export async function runAllowanceCommand(argv: readonly string[], deps: Command
   }
 }
 
-/** Whether `session` is gone now. A read that fails says nothing, so the caller keeps the failure it has. */
+/** Whether `session` is over now. A read that fails says nothing, so the caller keeps the failure it has. */
 async function closedMeanwhile(rpc: Rpc<SolanaRpcApi>, session: Address): Promise<boolean> {
   try {
-    return await isSessionGone(rpc, session);
+    return await isSessionOver(rpc, session);
   } catch {
     return false;
   }
+}
+
+/** Says what a close left waiting, if anything (spec §4.3). A read that fails says nothing: the close has landed. */
+async function printWaiting(deps: CommandDeps, close: Promise<ClosedEvent | undefined>): Promise<void> {
+  const event = await close.catch(() => undefined);
+  const waiting = event && waitingOf(event);
+  if (!waiting) return;
+  if (waiting.refund !== "0") {
+    // What a session that ended at or after `paid_until` leaves has no deadline.
+    const from = event.at < event.paidUntil ? `from ${new Date(waiting.until * 1000).toISOString()} on` : "at any time";
+    deps.print(`${waiting.refund} base units could not be refunded, because a token account is closed or frozen: they wait for a claim, and the seller may be able to claim them ${from}`);
+  }
+  if (waiting.receiver !== "0") deps.print(`${waiting.receiver} base units wait for the seller, because a token account is closed or frozen`);
 }
 
 /**
@@ -242,17 +256,19 @@ async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Add
       closed += 1;
       deps.print(`closed: session ${target}`);
       deps.print(`transaction ${signature}`);
+      await printWaiting(deps, fetchClosedEvent(deps.rpc, signature, { attempts: 5, delayMs: 400 }));
     } catch (error) {
       // Another close came first (the gate's, the sweeper's or the agent's): nothing is left to do.
       if (error instanceof OwnerCloseError && error.reason === "closed") {
         deps.print(`already closed: session ${target}`);
         continue;
       }
-      // The close reported an error and the session is gone: this run's own transaction may have landed (a confirmation
+      // The close reported an error and the session is over: this run's own transaction may have landed (a confirmation
       // timeout, an error while polling), so the close is not attributed to anyone else.
       if (!(error instanceof OwnerCloseError) && (await closedMeanwhile(deps.rpc, target))) {
         closed += 1;
         deps.print(`closed: session ${target} (the close reported an error, but the session is closed)`);
+        await printWaiting(deps, findClose(deps.rpc, target).then((found) => found?.event));
         continue;
       }
       failed += 1;

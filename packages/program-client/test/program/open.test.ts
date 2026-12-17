@@ -30,7 +30,7 @@ describe("open", () => {
     if (!account.exists) throw new Error("no session");
     const stored = getSessionDecoder().decode(account.data);
     expect(stored).toMatchObject({
-      version: 1,
+      version: 2,
       authority: buyer.signer.address,
       seed: 7n,
       mint: fixture.mint,
@@ -44,6 +44,10 @@ describe("open", () => {
       startedAt: now,
       deposited: 30_000n,
       claimed: 0n,
+      endedAt: 0n,
+      receiverWaiting: 0n,
+      closedClaimSeconds: 2_592_000,
+      frozenClaimSeconds: 31_536_000,
     });
     expect(fixture.tokenAmount(vault)).toBe(30_000n);
     expect(findOpenedEvent(sent.inner)).toMatchObject({

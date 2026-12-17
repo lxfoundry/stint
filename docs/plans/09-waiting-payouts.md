@@ -7025,8 +7025,25 @@ where the clock is not stepped.
 
 - [ ] **Step 2: Empty the program on devnet (the operator)**
 
-The new program does not read version 1 accounts. A session left open would keep its deposit and its rent until the
-program is downgraded. No devnet run may be in progress, from this checkout or any other.
+The new program does not read version 1 accounts. A session left open would keep its deposit and its rent, and the way
+back is not safe: once sessions of version 2 exist, the previous program takes one that has ended while a share waits for a
+running one, and anyone's claim then pays the buyer's share to the seller. So the program is emptied before the upgrade, and
+would have to be before any downgrade, with every waiting share claimed. While one cannot be claimed, correct the program
+with another upgrade instead. No devnet run may be in progress, from this checkout or any other.
+
+Build first, from the commit that will be merged and not from the checkout of `main` used below, so that the check below
+is recent when the upgrade is sent:
+
+```bash
+rm -f target/verifiable/stint.so && anchor build --verifiable && sha256sum target/verifiable/stint.so
+```
+
+The old file is removed first: a build that fails would leave it there, the scripts of Step 3 would deploy it again, and
+the verification would pass. The sha256 must differ from the one in `README.md`, which is the deployed program's.
+
+The deploy script also needs the program's keypair in `target/deploy/stint-keypair.json`. In a fresh checkout,
+`anchor build` writes another key there, which the script refuses: put the program's own keypair back, or name it with
+`--program-keypair`.
 
 1. Stop every seller deployed on devnet, so that no session opens.
 2. Close the sessions that are open, **from a checkout of `main` as it is before this branch**. This branch's tools look for
@@ -7041,7 +7058,7 @@ program is downgraded. No devnet run may be in progress, from this checkout or a
 3. Check that the program holds no account, of any size. The command reads the program's address from its source:
 
 ```bash
-curl -s https://api.devnet.solana.com -H "Content-Type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getProgramAccounts\",\"params\":[\"$(grep -oP 'declare_id!\("\K[^"]+' programs/stint/src/lib.rs)\",{\"encoding\":\"base64\",\"dataSlice\":{\"offset\":0,\"length\":0}}]}"
+curl -s https://api.devnet.solana.com -H "Content-Type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getProgramAccounts\",\"params\":[\"$(grep -oP 'declare_id!\("\K[^"]+' programs/stint/src/lib.rs)\",{\"commitment\":\"confirmed\",\"encoding\":\"base64\",\"dataSlice\":{\"offset\":0,\"length\":0}}]}"
 ```
 
 Expected: `"result":[]`. Do not upgrade while it lists a session of one of the operator's sellers or buyers. Anybody can
@@ -7057,15 +7074,32 @@ Give the two scripts no RPC URL: they pass it on a command line, which other pro
 default endpoint needs no key ([#64](https://github.com/lxfoundry/stint/issues/64)).
 
 ```bash
-anchor build --verifiable
 scripts/deploy-devnet.sh --payer <payer keypair> --upgrade-authority <upgrade authority keypair> --program target/verifiable/stint.so --dry-run
+```
+
+Run the check of Step 2 once more, then go on at once if it still lists nothing:
+
+```bash
 scripts/deploy-devnet.sh --payer <payer keypair> --upgrade-authority <upgrade authority keypair> --program target/verifiable/stint.so
 scripts/verify-deployment.sh target/verifiable/stint.so
 ```
 
 Expected: the dry run prints the upgrade it would send. The program is about 9,000 bytes larger than the one deployed, so
-the script extends its data account first. The verification exits 0, the deployed bytes equal the verifiable build's. Note
-the size and the sha256 it prints.
+the upgrade extends its data account first, by 10,240 bytes, the least the loader accepts. The verification exits 0, the
+deployed bytes equal the verifiable build's. Note the size and the sha256 it prints.
+
+Run the check of Step 2 a last time, before any seller starts again: the upload takes a while, and anybody can open a
+session in the meantime. Expected: `"result":[]`. An account whose `space` is 250 is a session of the previous program that
+this one cannot read, and its deposit is stuck. To free it, while the list holds no account of 274 bytes:
+
+1. In the checkout of `main` of Step 2, build the previous program with the same command. Its sha256 must be the one in
+   `README.md`.
+2. Run the check again: if an account of 274 bytes has appeared, stop here. Otherwise deploy the previous program at once.
+3. Close the session with the tools of that checkout.
+4. Back in this checkout, start this step again from its first check, and build again if `target/verifiable/stint.so` is no
+   longer the new program.
+
+If an account of 274 bytes exists, do not go back to the previous program: the operator decides, as in Step 2.
 
 - [ ] **Step 4: Devnet runs (the operator, with the devnet seed)**
 

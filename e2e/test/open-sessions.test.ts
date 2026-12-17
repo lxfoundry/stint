@@ -11,7 +11,7 @@ const OTHER_MINT = key(3);
 
 function sessionAccount(pubkey: Address, mint: Address, rentPayer: Address, discriminator?: Uint8Array) {
   const data = new Uint8Array(getSessionEncoder().encode({
-    version: 1,
+    version: 2,
     bump: 255,
     authority: key(4),
     seed: 1n,
@@ -26,6 +26,10 @@ function sessionAccount(pubkey: Address, mint: Address, rentPayer: Address, disc
     startedAt: 0n,
     deposited: 10n,
     claimed: 0n,
+    endedAt: 0n,
+    receiverWaiting: 0n,
+    closedClaimSeconds: 2_592_000,
+    frozenClaimSeconds: 31_536_000,
   }));
   if (discriminator) data.set(discriminator, 0);
   return { pubkey, account: { data: [getBase64Decoder().decode(data), "base64"] as const } };

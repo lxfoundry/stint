@@ -4,7 +4,7 @@ import type { Capability, IsolationGroup } from "../src/types.js";
 
 const byId = new Map(catalogue.map((scenario) => [scenario.id, scenario]));
 /** The scenarios the build has made required: each passes on `local`, and none goes back to pending (spec §12.2). */
-const REQUIRED = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 30, 32, 34, 35, 36];
+const REQUIRED = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 30, 32, 34, 35, 36];
 
 function idsWhere(predicate: (needs: readonly Capability[]) => boolean): number[] {
   return catalogue.filter((scenario) => predicate(scenario.needs)).map((scenario) => scenario.id);
@@ -32,12 +32,13 @@ describe("scenario catalogue", () => {
   it("states the needs of spec section 12.7", () => {
     const same = (needs: readonly Capability[], expected: Capability[]) =>
       needs.length === expected.length && expected.every((capability) => needs.includes(capability));
-    expect(idsWhere((needs) => same(needs, ["stack"]))).toEqual([10, 11, 22, 23, 24, 25, 26, 27, 30, 33, 34]);
-    expect(idsWhere((needs) => same(needs, ["chain", "stack"]))).toEqual([28, 31]);
+    expect(idsWhere((needs) => same(needs, ["stack"]))).toEqual([10, 11, 22, 23, 24, 25, 26, 30, 33, 34]);
+    expect(idsWhere((needs) => same(needs, ["chain"]))).toEqual([28]);
+    expect(idsWhere((needs) => same(needs, ["chain", "stack"]))).toEqual([31]);
     expect(idsWhere((needs) => same(needs, ["allowance"]))).toEqual([12, 36]);
     expect(idsWhere((needs) => same(needs, ["facilitatorApi"]))).toEqual([18, 19]);
     expect(idsWhere((needs) => needs.length === 0)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 15, 16, 17, 20, 21, 29, 32, 35,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 15, 16, 17, 20, 21, 27, 29, 32, 35,
     ]);
   });
 

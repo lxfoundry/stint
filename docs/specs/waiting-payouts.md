@@ -1,8 +1,9 @@
 # Waiting payouts: a close that always ends the session
 
-**Status: agreed, not built yet.** It changes sections 1, 2 (S12), 4 to 7, and 9 to 12 of
-[stint-system.md](stint-system.md), which stays the reference until this is built. Facts cited as (S1) to (S16) are
-those of its section 2.
+**Status: agreed, and built in part.** The program, the facilitator, the gate and the client do what it says. Two things
+are not built yet: the `stint claim` command (section 5), with what points to it, and the facilitator's recovery of its
+rent (section 5.1).
+[stint-system.md](stint-system.md) is the reference; facts cited as (S1) to (S16) are those of its section 2.
 
 It answers three issues with one change to the program: a frozen account
 ([#34](https://github.com/lxfoundry/stint/issues/34)), the time that keeps running while a close is blocked
@@ -138,7 +139,8 @@ address of a session whose payouts still wait, since the account exists.
 
 **Events.** `Closed` gains `receiver_waiting` and `refund_waiting`, both 0 in the usual case, and `waits_until`, which is
 `at + closed_claim_seconds`: the earliest moment at which a share can go to the other party, whatever the account's state
-becomes. It is emitted once per session, by the close that ends it. `Claimed` gains `refunded` (the buyer's share, paid to
+becomes. The buyer's share of a session that ended at or after `paid_until` is the exception: it has no deadline
+(section 3.2). It is emitted once per session, by the close that ends it. `Claimed` gains `refunded` (the buyer's share, paid to
 the buyer), `redirected` (the buyer's share, paid to the receiver), `returned` (the receiver's share, paid to the buyer)
 and `finished` (the accounts are closed).
 
@@ -207,10 +209,13 @@ pnpm stint claim --keypair <keypair> [--wallet <address>] [--session <address>] 
   owed nothing: the command names that account too and, if it is closed, the `--wallet` that frees the session. To
   the owner of the share, it says instead that the share goes to the other party if anyone creates that account again.
 - A claim that reports an error can still have landed, or somebody else's has. The command then says that nothing waits any
-  more, and not that the wallet was paid: past the deadline, the share may have gone to the other party.
+  more, or which share does not, and not that the wallet was paid: past the deadline, the share may have gone to the other
+  party.
 - `--replace-frozen` closes the wallet's own frozen account, creates it again and claims, in one transaction. It needs
   the wallet's keypair, and an empty account with no other close authority. It is never done without the option: it takes the account out of a freeze.
-- `--list` only prints what waits, why, and until when.
+- `--list` only prints what waits, why, and until when. It signs nothing, so with `--wallet` it needs no keypair.
+- An account that is created again has no delegate, so it no longer funds an agent's allowance: the command says so, and how
+  to restore the allowance.
 
 Finding the sessions takes `getProgramAccounts`, which some providers refuse: `--session` names one session and needs no
 listing, as for the owner's close. The same functions are exported by the client package.
@@ -265,6 +270,11 @@ No session needs to survive the upgrade. Version 1 accounts are not read by the 
 the operator takes the sellers off the network, closes every session with the sellers and the tools of the version being
 replaced, since it is a seller's own sweeper that closes a session at the end of its paid time, and checks that the
 program has no account left. The sellers and the clients are then updated together.
+
+**Going back to the previous version is not safe while a share waits.** That version decodes a version 2 account but
+ignores `ended_at`: it takes an ended session for a running one, and a claim, which anyone can send, then pays the buyer's
+waiting share to the seller. So a downgrade needs the same empty program as the upgrade, with every waiting share claimed
+first. While one cannot be claimed, the program is corrected by another upgrade instead.
 
 ## 8. Tests
 

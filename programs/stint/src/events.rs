@@ -32,8 +32,17 @@ pub struct ToppedUp {
 #[event]
 pub struct Claimed {
     pub session: Pubkey,
+    /// The receiver's share, paid to the receiver.
     pub amount: u64,
     pub claimed: u64,
+    /// The buyer's share, paid to the refund account. The last four fields are zero while the session runs.
+    pub refunded: u64,
+    /// The buyer's share, paid to the receiver.
+    pub redirected: u64,
+    /// The receiver's share, paid to the refund account.
+    pub returned: u64,
+    /// Whether nothing waits any more: the session and the vault are closed.
+    pub finished: bool,
 }
 
 #[event]
@@ -42,7 +51,7 @@ pub struct Closed {
     pub kind: CloseKind,
     /// Paid by earlier claims.
     pub claimed: u64,
-    /// Paid by this close.
+    /// What the close charges beyond `claimed`: paid by it, except for `receiver_waiting`.
     pub owed: u64,
     pub refunded: u64,
     pub redirected: u64,
@@ -51,4 +60,11 @@ pub struct Closed {
     pub paid_until: i64,
     /// The chain's clock at the close: `Clock::unix_timestamp`.
     pub at: i64,
+    /// The part of `owed` that waits in the vault, because the receiver's account or the vault cannot move tokens.
+    pub receiver_waiting: u64,
+    /// The buyer's share that waits in the vault, for the same reason.
+    pub refund_waiting: u64,
+    /// `at` plus the shortest deadline: until then, a share that waits can only be paid to its owner. The exception is the
+    /// buyer's share of a session that ended at or after `paid_until`, which has no deadline.
+    pub waits_until: i64,
 }
