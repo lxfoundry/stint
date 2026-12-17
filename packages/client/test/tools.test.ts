@@ -119,7 +119,10 @@ describe("session tools (spec §9.5)", () => {
     const { tools } = createSessionTools(client);
     const opened = await tools.stint_open_session.run({ url: gate.url, seconds: 30, reason: "test" });
     gate.hideClosedEvent = true;
-    expect(await tools.stint_close_session.run({ sessionId: opened.sessionId })).toEqual({ transaction: "sig" });
+    expect(await tools.stint_close_session.run({ sessionId: opened.sessionId })).toEqual({
+      transaction: "sig",
+      note: expect.stringMatching(/its amounts could not be read\. If no refund reaches the account the deposit came from/),
+    });
   });
 
   it("tells the agent that its refund waits, who can claim it and until when, and that a seller's share needs nothing from it", async () => {
@@ -463,9 +466,37 @@ describe("session tools (spec §9.5)", () => {
     const second = session.tools.stint_close_session.run({ sessionId: session.sessionId });
     session.settle();
 
-    expect(await closing).toEqual({ transaction: "sig" });
-    expect(await second).toEqual({ transaction: "sig" });
+    expect(await closing).toMatchObject({ transaction: "sig" });
+    expect(await second).toMatchObject({ transaction: "sig" });
     expect(session.closesSent()).toBe(1);
+  });
+
+  it("reports from closeAll what its closes left waiting, so that the runtime can say it on its way out", async () => {
+    const session = await connected();
+    gate!.waits = { receiver: 0n, refund: 22_000n };
+
+    expect(await session.closeAll()).toEqual({
+      closed: [session.sessionId],
+      failed: [],
+      waiting: [
+        {
+          sessionId: session.sessionId,
+          refund: "22000",
+          receiver: "0",
+          until: "2027-02-14T08:00:08.000Z",
+          note: expect.stringMatching(/22000 base units could not be refunded/),
+        },
+      ],
+    });
+  });
+
+  it("reports from closeAll what a close already in flight left waiting: nobody may be left to read that close's answer", async () => {
+    const session = await connected();
+    gate!.waits = { receiver: 0n, refund: 22_000n };
+    const closing = session.tools.stint_close_session.run({ sessionId: session.sessionId });
+
+    expect(await session.closeAll()).toMatchObject({ closed: [], failed: [], waiting: [{ sessionId: session.sessionId, refund: "22000" }] });
+    await closing;
   });
 
   it("makes closeAll wait for the buyer's own close in flight, though the gate's 4410 has arrived, and reports neither", async () => {
@@ -483,7 +514,7 @@ describe("session tools (spec §9.5)", () => {
 
     session.settle();
     expect(await all).toEqual({ closed: [], failed: [] });
-    expect(await closing).toEqual({ transaction: "sig" });
+    expect(await closing).toMatchObject({ transaction: "sig" });
     expect(session.closesSent()).toBe(1);
   });
 
@@ -491,7 +522,7 @@ describe("session tools (spec §9.5)", () => {
     const session = await heldSession();
     const closing = session.tools.stint_close_session.run({ sessionId: session.sessionId });
     session.settle();
-    expect(await closing).toEqual({ transaction: "sig" });
+    expect(await closing).toMatchObject({ transaction: "sig" });
     await session.dropWith(4410);
 
     await expect(session.tools.stint_close_session.run({ sessionId: session.sessionId })).rejects.toThrow("The session was closed (4410)");

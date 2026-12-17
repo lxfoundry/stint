@@ -335,6 +335,50 @@ describe("stint allowance (spec §10.1)", () => {
       expect(h.printed.join("\n")).toMatch(/revoke/);
     });
 
+    it("says what waits when its own close landed though the send reported an error", async () => {
+      const { owner, agent, mine1, h } = await setUp();
+      const event = getClosedEventEncoder().encode({
+        session: mine1,
+        kind: CloseKind.Standard,
+        claimed: 0n,
+        owed: 8_000n,
+        refunded: 0n,
+        redirected: 0n,
+        closedBy: owner.address as Address,
+        paidUntil: 1_800_000_030n,
+        at: 1_800_000_008n,
+        receiverWaiting: 0n,
+        refundWaiting: 22_000n,
+        waitsUntil: 1_802_592_008n,
+      });
+      const data = getBase58Decoder().decode(Uint8Array.from([...EVENT_IX_TAG, ...event]));
+      const close = {
+        transaction: { message: { accountKeys: [STINT_PROGRAM_ADDRESS], instructions: [] } },
+        meta: { err: null, innerInstructions: [{ index: 0, instructions: [{ programIdIndex: 0, accounts: [], data }] }] },
+      };
+      const signature = getBase58Decoder().decode(new Uint8Array(64).fill(7));
+      const deps = h.deps(owner.json);
+      const ended = await sessionAccount({ authority: agent, refundOwner: owner.address as Address, endedAt: 1_800_000_008n });
+      let landed = false;
+      const rpc = {
+        ...deps.rpc,
+        getAccountInfo: (target: Address) => (landed && target === mine1 ? accountsRpc(new Map([[mine1, ended]])) : deps.rpc).getAccountInfo(target),
+        getSignaturesForAddress: () => ({ send: async () => [{ signature, err: null }] }),
+        getTransaction: () => ({ send: async () => close }),
+      } as unknown as Rpc<SolanaRpcApi>;
+      const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", mine1], {
+        ...deps,
+        rpc,
+        send: async () => {
+          landed = true;
+          throw new Error("the confirmation timed out");
+        },
+      });
+      expect(code).toBe(0);
+      expect(h.printed).toContain(`closed: session ${mine1} (the close reported an error, but the session is closed)`);
+      expect(h.printed.join("\n")).toMatch(/22000 base units could not be refunded/);
+    });
+
     it("does not print the revoke reminder when every session was closed before the send", async () => {
       const owner = await ownerFile();
       const agent = (await generateKeyPairSigner()).address;

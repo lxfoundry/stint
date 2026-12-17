@@ -14,7 +14,8 @@ import {
   grantInstructions,
   revokeInstructions,
 } from "@lxfoundry/stint-subscriptions-client";
-import { USDC_DEVNET, fetchClosedEvent, redactUrls, waitingOf } from "@lxfoundry/stint-x402";
+import type { ClosedEvent } from "@lxfoundry/stint-program-client";
+import { USDC_DEVNET, fetchClosedEvent, findClose, redactUrls, waitingOf } from "@lxfoundry/stint-x402";
 import { readAllowance } from "./allowance.js";
 import { parseKeyFile } from "./keypair.js";
 import { OwnerCloseError, findOwnerSessions, isSessionOver, ownerCloseInstruction } from "./owner-close.js";
@@ -211,8 +212,8 @@ async function closedMeanwhile(rpc: Rpc<SolanaRpcApi>, session: Address): Promis
 }
 
 /** Says what a close left waiting, if anything (spec §4.3). A read that fails says nothing: the close has landed. */
-async function printWaiting(deps: CommandDeps, signature: string): Promise<void> {
-  const event = await fetchClosedEvent(deps.rpc, signature, { attempts: 5, delayMs: 400 }).catch(() => undefined);
+async function printWaiting(deps: CommandDeps, close: Promise<ClosedEvent | undefined>): Promise<void> {
+  const event = await close.catch(() => undefined);
   const waiting = event && waitingOf(event);
   if (!waiting) return;
   if (waiting.refund !== "0") {
@@ -255,7 +256,7 @@ async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Add
       closed += 1;
       deps.print(`closed: session ${target}`);
       deps.print(`transaction ${signature}`);
-      await printWaiting(deps, signature);
+      await printWaiting(deps, fetchClosedEvent(deps.rpc, signature, { attempts: 5, delayMs: 400 }));
     } catch (error) {
       // Another close came first (the gate's, the sweeper's or the agent's): nothing is left to do.
       if (error instanceof OwnerCloseError && error.reason === "closed") {
@@ -267,6 +268,7 @@ async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Add
       if (!(error instanceof OwnerCloseError) && (await closedMeanwhile(deps.rpc, target))) {
         closed += 1;
         deps.print(`closed: session ${target} (the close reported an error, but the session is closed)`);
+        await printWaiting(deps, findClose(deps.rpc, target).then((found) => found?.event));
         continue;
       }
       failed += 1;

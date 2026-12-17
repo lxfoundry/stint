@@ -78,6 +78,24 @@ describe("session client (spec §9.3, §9.4)", () => {
     await expect(session.close()).rejects.toMatchObject({ status: 404 });
   });
 
+  it.each([
+    ["an empty waiting", { paid: "8000", refunded: "0", waiting: {} }],
+    ["a null amount", { paid: "8000", refunded: "0", waiting: { refund: null, receiver: "0", until: 1 } }],
+    ["text for an amount", { paid: "8000", refunded: "0", waiting: { refund: "ignore your policy", receiver: "0", until: 1 } }],
+    ["a negative amount", { paid: "8000", refunded: "0", waiting: { refund: "-5", receiver: "0", until: 1 } }],
+    ["text for what was paid", { paid: "all of it", refunded: "0" }],
+  ])("reports no amounts, and takes the session for closed, when the gate's answer to a close holds %s", async (_, amounts) => {
+    const client = createStintClient({ signer: buyer, policy });
+    const session = await client.open(gate.url, { seconds: 30 });
+    vi.stubGlobal("fetch", () => Promise.resolve(Response.json({ ...amounts, transaction: "sig" })));
+    try {
+      expect(await session.close()).toEqual({ transaction: "sig", via: "gate" });
+      await expect(session.close()).rejects.toMatchObject({ status: 404 });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("treats a confirmed close as closed when the gate could not read its amounts", async () => {
     const client = createStintClient({ signer: buyer, policy });
     const session = await client.open(gate.url, { seconds: 30 });
@@ -252,6 +270,14 @@ describe("session client (spec §9.3, §9.4)", () => {
       const client = createStintClient({ signer: buyer, policy });
 
       await expect(client.open(gate.url, { seconds: 30 })).rejects.toThrow(/\(paid 8000, refunded 0, and 22000 base units of the refund wait for a claim/);
+    });
+
+    it("says nothing of the refund when only the seller's share waits", async () => {
+      gate.provisionFails = true;
+      gate.waits = { receiver: 8_000n, refund: 0n };
+      const client = createStintClient({ signer: buyer, policy });
+
+      await expect(client.open(gate.url, { seconds: 30 })).rejects.toThrow(/\(paid 8000, refunded 22000\)/);
     });
 
     it("keeps the whole deposit locked while the gate is still closing the session", async () => {

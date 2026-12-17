@@ -35,7 +35,7 @@ function mockedClient(responses: unknown[]): { client: Anthropic; sent: Sent[] }
 }
 
 /** The five session tools, recording each call; `failing` names a tool that throws a policy refusal. */
-function fakeTools(calls: string[], failing?: string): SessionTools {
+function fakeTools(calls: string[], failing?: string, left: Awaited<ReturnType<SessionTools["closeAll"]>> = { closed: [], failed: [] }): SessionTools {
   const loose = { type: "object", properties: {}, additionalProperties: true };
   // The schema of the real tool: a required field, typed fields and no others.
   const receiveSchema = {
@@ -71,7 +71,7 @@ function fakeTools(calls: string[], failing?: string): SessionTools {
     closeCode: () => undefined,
     closeAll: async () => {
       calls.push("closeAll");
-      return { closed: [], failed: [] };
+      return left;
     },
   };
 }
@@ -183,6 +183,22 @@ describe("runAgent", () => {
     expect(result.outcome).toBe("refused");
     expect(result.text).toMatch(/declined/);
     expect(calls).toEqual(["closeAll"]);
+  });
+
+  it("says what the sessions it closed on its way out left waiting", async () => {
+    const { client } = mockedClient([message([{ type: "text", text: "Done." }], "end_turn")]);
+    const lines: string[] = [];
+    const waiting = [{ sessionId: "S1", refund: "22000", receiver: "0", note: "22000 base units could not be refunded" }];
+
+    await runAgent({
+      client,
+      tools: fakeTools([], undefined, { closed: ["S1"], failed: [], waiting }),
+      gateUrl: "http://gate",
+      account: "WATCHED",
+      log: (line) => lines.push(line),
+    });
+
+    expect(lines).toEqual(expect.arrayContaining(["closed session S1", "session S1: 22000 base units could not be refunded"]));
   });
 
   it("closes every session even when the API fails", async () => {

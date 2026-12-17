@@ -596,6 +596,15 @@ describe("the client's own close on the chain (spec §9.3, step 3)", () => {
     expect(node.sent).toEqual([]);
   });
 
+  it("says nothing of the refund when another party's close left only the seller's share waiting", async () => {
+    const node: FakeNode = { lamports: 1_000_000n, sent: [] };
+    const session = await strandedSession(node);
+    node.closed = { ...closedBy(session), receiverWaiting: 8_000n, waitsUntil: 1_802_592_008n };
+    node.landed = fakeSignature(3);
+
+    await expect(session.close()).rejects.toMatchObject({ status: 404, message: "The session is already closed: paid 8000, refunded 22000" });
+  });
+
   it("returns the latest pending close, without amounts, when the list of the address's transactions cannot be read", async () => {
     const node: FakeNode = { lamports: 1_000_000n, listFails: true, sent: [] };
     const { session, sponsoredClose } = await bothClosesPending(node);

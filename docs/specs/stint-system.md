@@ -584,7 +584,7 @@ refunded and left waiting.
 | `Opened` | `session`, `authority`, `rate`, `min_seconds`, `max_seconds`, `deposited`, `started_at`, `paid_until` |
 | `ToppedUp` | `session`, `added`, `deposited`, `paid_until` |
 | `Claimed` | `session`, `amount` (the receiver's share, paid to the receiver), `claimed`; and, for a session that has ended: `refunded` (the buyer's share, paid to the buyer), `redirected` (the buyer's share, paid to the receiver), `returned` (the receiver's share, paid to the buyer), `finished` (nothing waits any more: the accounts are closed) |
-| `Closed` | `session`, `kind`, `claimed` (paid by earlier claims), `owed` (what the close charges beyond them: paid by it, except for `receiver_waiting`), `refunded`, `redirected`, `closed_by`, `paid_until` (as computed at the close), `at` (the chain's clock at the close: `Clock::unix_timestamp`), `receiver_waiting` and `refund_waiting` (what waits in the vault; both 0 in the usual case), `waits_until` (`at + closed_claim_seconds`, the shortest deadline: until then, whatever happens to an account, a share that waits is only ever paid to its owner) |
+| `Closed` | `session`, `kind`, `claimed` (paid by earlier claims), `owed` (what the close charges beyond them: paid by it, except for `receiver_waiting`), `refunded`, `redirected`, `closed_by`, `paid_until` (as computed at the close), `at` (the chain's clock at the close: `Clock::unix_timestamp`), `receiver_waiting` and `refund_waiting` (what waits in the vault; both 0 in the usual case), `waits_until` (`at + closed_claim_seconds`, the shortest deadline: until then, whatever happens to an account, a share that waits is only ever paid to its owner; the exception is the buyer's share of a session that ended at or after `paid_until`, which has no deadline) |
 
 ### 4.5 Errors
 
@@ -1473,7 +1473,7 @@ server.
 | `stint_session_status` | `sessionId` | `paidUntil`, `timeLeftSeconds`, `spent` (what closing now would pay the seller, the minimum included), `refundable` (what it would return) |
 | `stint_top_up` | `sessionId`, `seconds` | `paidUntil`, cost |
 | `stint_allowance` | — | what the agent pays with; for an allowance, the cap per period, pulled this period, left, when the period ends, the expiry, the owner's balance |
-| `stint_close_session` | `sessionId` | paid, refunded, transaction; when a share could not be paid, `waiting`: the amounts, until when, and a note for the agent's user on what to do |
+| `stint_close_session` | `sessionId` | paid, refunded, transaction; when a share could not be paid, `waiting`: the amounts, until when, and a note for the agent's user on what to do; when the amounts could not be read, a note that says so |
 | `stint_send` | `sessionId`, `message` | ok |
 | `stint_receive` | `sessionId`, `max?`, `timeoutSeconds`, `match?` | messages, or a timeout |
 
@@ -1483,7 +1483,8 @@ server.
 - Tool descriptions instruct agents to close sessions as soon as their task is done.
 - Policy refusals are returned as readable tool errors.
 - The runtime that holds the tools can close every session still open at once (`closeAll`), for a
-  process that is shutting down. No session can be opened after it.
+  process that is shutting down. No session can be opened after it. It returns what its closes left waiting, with the same
+  notes, and `stint-mcp` writes them to stderr: no agent is left to pass them on.
 
 ### 9.6 MCP server
 

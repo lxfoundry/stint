@@ -244,20 +244,27 @@ const signatureOf = (wire: string): string => getSignatureFromTransaction(getTra
  */
 const refusedByNode = (error: unknown): boolean => isSolanaError(error) && error.context.__code < 0;
 
-/** A close's amounts as a receipt reports them, from the fields of an answer to it, each absent when it is not known. */
-function amountsFrom(answer: { readonly paid?: string; readonly refunded?: string; readonly waiting?: WaitingPayouts }) {
-  const { paid, refunded, waiting } = answer;
+/** An amount as the gate reports it, in base units, or undefined for anything but digits: an agent reads what it goes into. */
+const reportedAmount = (value: unknown): string | undefined => (typeof value === "string" && /^\d+$/.test(value) ? value : undefined);
+
+/**
+ * A close's amounts as a receipt reports them, from the fields of an answer to it, each absent when it is not known. The
+ * answer is another party's word: when one amount it gives is not one, none is reported, since the close went through all
+ * the same, and the others could mislead.
+ */
+function amountsFrom(answer: { readonly paid?: unknown; readonly refunded?: unknown; readonly waiting?: unknown }): Pick<CloseReceipt, "paid" | "refunded" | "waiting"> {
+  const { paid, refunded } = answer;
+  const waiting = answer.waiting as Partial<WaitingPayouts> | null | undefined;
+  const given = [paid, refunded, ...(waiting === undefined ? [] : [waiting?.refund ?? null, waiting?.receiver ?? null])].filter((value) => value !== undefined);
+  if (given.some((value) => reportedAmount(value) === undefined)) return {};
   return {
-    ...(paid === undefined ? {} : { paid: BigInt(paid) }),
-    ...(refunded === undefined ? {} : { refunded: BigInt(refunded) }),
-    ...(waiting ? { waiting: { refund: BigInt(waiting.refund), receiver: BigInt(waiting.receiver), until: waiting.until } } : {}),
+    ...(paid === undefined ? {} : { paid: BigInt(paid as string) }),
+    ...(refunded === undefined ? {} : { refunded: BigInt(refunded as string) }),
+    ...(waiting ? { waiting: { refund: BigInt(waiting.refund!), receiver: BigInt(waiting.receiver!), until: Number(waiting.until) } } : {}),
   };
 }
 
 const amountsOf = (event: ClosedEvent) => amountsFrom(closeAmountsOf(event));
-
-/** An amount as the gate reports it, in base units, or undefined for anything but digits: an agent reads the error it goes into. */
-const reportedAmount = (value: unknown): string | undefined => (typeof value === "string" && /^\d+$/.test(value) ? value : undefined);
 
 /** A refund that waits, as an error says it, after the amounts. */
 const refundWaits = (refund: string) => `, and ${refund} base units of the refund wait for a claim, because a token account is closed or frozen`;

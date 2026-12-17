@@ -48,11 +48,15 @@ export interface WaitingOutput {
   readonly until?: string;
   readonly note: string;
 }
-/** `paid` and `refunded` are absent when the close is confirmed but its amounts could not be read; `waiting`, when nothing waits. */
+/**
+ * `paid` and `refunded` are absent when the session is closed but the close's amounts could not be read: `note` then says
+ * so, since a refund may wait. With the amounts, `waiting` is absent when nothing waits.
+ */
 export interface CloseOutput {
   readonly paid?: string;
   readonly refunded?: string;
   readonly waiting?: WaitingOutput;
+  readonly note?: string;
   readonly transaction: string;
 }
 
@@ -95,6 +99,8 @@ export interface AllowanceOutput {
 export interface CloseAllOutput {
   readonly closed: string[];
   readonly failed: { readonly sessionId: string; readonly error: string }[];
+  /** What the closes could not pay, for the runtime to say on its way out: no agent is left to. Absent when nothing waits. */
+  readonly waiting?: (WaitingOutput & { readonly sessionId: string })[];
 }
 
 export interface SessionTools {
@@ -150,6 +156,10 @@ function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOut
       : "The session is closed. The seller could not be paid yet, because a token account is closed or frozen: this needs nothing from you.";
   return { refund: refund.toString(), receiver: receiver.toString(), ...(date === undefined ? {} : { until: date }), note };
 }
+
+/** What a close's answer says when it has no amounts. */
+const AMOUNTS_UNKNOWN =
+  "The session is closed, but its amounts could not be read. If no refund reaches the account the deposit came from, a token account is closed or frozen and the refund waits: the owner of that account can claim it.";
 
 /** The close codes a gate sends only once the session is over on chain (spec §7.4), and what a tool says about each. */
 const ENDED_BY_GATE: ReadonlyMap<number, string> = new Map([
@@ -257,6 +267,10 @@ export function createSessionTools(client: StintClient): SessionTools {
     closeCode: (sessionId) => live.get(sessionId)?.closeCode,
     async closeAll() {
       const outcome: { closed: string[]; failed: { sessionId: string; error: string }[] } = { closed: [], failed: [] };
+      const waiting: (WaitingOutput & { sessionId: string })[] = [];
+      const note = (sessionId: string, receipt: CloseReceipt | undefined) => {
+        if (receipt?.waiting) waiting.push({ sessionId, ...describeWaiting(receipt.waiting) });
+      };
       // No open starts from here on; one still in flight registers its session when it ends: wait for it, or its deposit is orphaned.
       closing = true;
       await Promise.allSettled([...opens]);
@@ -265,14 +279,15 @@ export function createSessionTools(client: StintClient): SessionTools {
         open.map(async ([sessionId, state]) => {
           // A close already in flight is waited for, not repeated, and is not counted as this one's; if it fails, this tries once more.
           if (state.closing) {
-            await state.closing.catch(() => undefined);
-            if (state.closed) return;
+            const receipt = await state.closing.catch(() => undefined);
+            if (state.closed) return note(sessionId, receipt);
           }
           // The gate ended it by itself: nothing is left to close, and the gate would answer 404. Not a failure.
           if (endedByGate(state)) return;
           try {
-            await closeSession(state);
+            const receipt = await closeSession(state);
             outcome.closed.push(sessionId);
+            note(sessionId, receipt);
           } catch (error) {
             // The gate's outage close had confirmed: the session is gone, as for one ended with 4402 or 4410. Not a failure.
             if (droppedForOutage(state) && error instanceof StintError && error.status === 404) return;
@@ -280,7 +295,7 @@ export function createSessionTools(client: StintClient): SessionTools {
           }
         }),
       );
-      return outcome;
+      return { ...outcome, ...(waiting.length === 0 ? {} : { waiting }) };
     },
     tools: {
       stint_open_session: {
@@ -422,7 +437,7 @@ export function createSessionTools(client: StintClient): SessionTools {
       stint_close_session: {
         name: "stint_close_session",
         description:
-          "Closes the session as soon as your task is done: the seller is paid for the time used and the rest of the deposit is refunded. If the answer has `waiting`, tell the user what its note says.",
+          "Closes the session as soon as your task is done: the seller is paid for the time used and the rest of the deposit is refunded. If the answer, or its `waiting`, has a `note`, tell the user what it says.",
         inputSchema: strict({ sessionId: sessionIdSchema }, ["sessionId"]),
         async run(input) {
           const state = get(input.sessionId);
@@ -434,6 +449,7 @@ export function createSessionTools(client: StintClient): SessionTools {
             ...(receipt.paid === undefined ? {} : { paid: receipt.paid.toString() }),
             ...(receipt.refunded === undefined ? {} : { refunded: receipt.refunded.toString() }),
             ...(receipt.waiting === undefined ? {} : { waiting: describeWaiting(receipt.waiting) }),
+            ...(receipt.paid === undefined ? { note: AMOUNTS_UNKNOWN } : {}),
             transaction: receipt.transaction,
           };
         },
