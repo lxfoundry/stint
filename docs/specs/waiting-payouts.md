@@ -193,6 +193,8 @@ pnpm stint claim --keypair <keypair> [--wallet <address>] [--session <address>] 
 
 - It finds the ended sessions in which `--wallet` (by default the keypair's own address) is the refund owner, the
   receiver or the rent payer, and claims each of them. The keypair pays.
+- It claims devnet USDC only. The program takes any token, so anyone can open and close a session in a worthless one that
+  names somebody else's wallet, whose claim would then pay for an account of that token and return the opener's rent.
 - If the wallet's token account is closed, the same transaction recreates it first, when the wallet is owed a share or
   when that lets it be paid one of the other party's that is past its deadline.
 - If the vault is frozen, it can pay nothing, but still recreates the closed account of a wallet that is owed a share, so
@@ -201,6 +203,8 @@ pnpm stint claim --keypair <keypair> [--wallet <address>] [--session <address>] 
   claim does past the deadline of an account that cannot receive. Nor does it in the last 5 minutes before that deadline:
   a transaction stays valid for over a minute, so a claim sent before it can land after it. It says so, and whether
   `--replace-frozen` can help.
+- For a wallet that is neither party nor the rent payer, it sends no claim that would pay a share to the other party. Somebody
+  who helps may have forgotten `--wallet`: the command names the one that collects the share for its owner.
 - It reads the chain's clock again for each session, since the claims before it take time.
 - If nothing can be paid, it says why (which account is frozen or closed, and until when the share waits for it), and
   sends nothing for that session. Past a deadline, what blocks a share can be the account of the other party, which may be
@@ -239,6 +243,8 @@ no price and no minimum amount:
   the next pass looks at the session again;
 - the program still decides who is paid: a share waits until its deadline here too;
 - it never recreates an account, since a buyer could close it again and keep the deposit.
+
+A pass that fails as a whole, as when a node refuses the listing, runs again an hour later.
 
 Where one account must be recreated by hand, the operator runs `stint claim` with its own keypair and `--wallet` set to
 the party whose account is closed: the command recreates that account, then claims. Run without `--wallet`, it says which

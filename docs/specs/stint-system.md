@@ -1015,7 +1015,8 @@ again. The program still decides who is paid, so a share waits until its deadlin
 sweeper recreates no account (section 5.3). This pass serves the facilitator, not the parties: they may
 be paid by it, but nothing promises when, and a party that wants its money claims it.
 
-The fee payer is the only signer of these claims.
+The fee payer is the only signer of these claims. A pass that fails as a whole, as when a node refuses the listing, runs
+again an hour later.
 
 It lists sessions through an endpoint that may differ from the facilitator's main one (`scanRpcUrl`), because
 a provider's free tier can refuse the listing of a program's accounts.
@@ -1528,6 +1529,9 @@ pays, the money goes to the accounts fixed at open (section 4.3). The facilitato
 - **Which sessions:** every ended session in which `--wallet`, by default the keypair's own address, is the refund
   owner, the receiver or the rent payer, or the one `--session` names. Finding them takes a listing of the program's
   accounts, which a provider's free tier may refuse; `--session` needs none.
+- **Only sessions in devnet USDC.** The program takes any token, so anyone can open and close a session in a worthless one that
+  names somebody else's wallet. A claim would have that wallet pay for an account of the token, and return the opener's
+  rent. The listing leaves these sessions out, and the command refuses one that `--session` names.
 - **Each is claimed in a transaction of its own.** One that fails is reported, and the others still go.
 - **A closed account is recreated first,** in the same transaction, when the wallet is owed a share, or when that lets it
   be paid a share of the other party's that is past its deadline (section 6.4).
@@ -1536,6 +1540,9 @@ pays, the money goes to the accounts fixed at open (section 4.3). The facilitato
 - **It never gives away the wallet's own share, nor that of the keypair that pays.** Past the deadline of an account that is not usable, a claim would pay
   the other party. The command does not send it, nor in the last 5 minutes before that deadline, since a claim can land
   after it: it says so, and whether the account can be replaced. The chain's clock is read again for each session.
+- **Nor does it give away a share for a wallet that has no part in the session,** one that is neither party nor the rent payer:
+  somebody who helps may have forgotten `--wallet`. It sends nothing, and names the `--wallet` that collects the share for its
+  owner.
 - **Who pays:** the keypair pays the fee, 5,000 lamports, and the deposit of an account it recreates, which the account's
   owner gets back by closing it (S12). An agent that holds no SOL needs some for this, or somebody who does.
 - **When nothing can be paid,** it sends nothing, and says for each share whose it is, which account is closed or frozen,

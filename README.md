@@ -311,15 +311,18 @@ devnet only:
 - An account that is created again has no delegate, so it no longer funds agents' allowances. To restore them, revoke each
   one, the last with `--close-authority`, then grant them again (see [Allowance funding](#allowance-funding)).
 - The command finds the sessions by listing the program's accounts, which some providers' free tiers refuse:
-  `--session <address>` names one instead.
+  `--session <address>` names one instead. It claims devnet USDC only: anyone can open a session in another token that
+  names your wallet.
 - A frozen account is thawed by the token's issuer, and only by it. If yours is frozen and empty, `--replace-frozen`
   closes it, creates it again and claims, in one transaction. Do not close it yourself first: while the account is
   closed, its share falls under the 30-day deadline, and past it the other party could claim the share before you do.
 - If the session's own vault is frozen, nothing can be paid until the token's issuer thaws it, but the deadlines still
   run. The command then only creates your closed account again: with an account that can receive, your share has no
   deadline.
-- Past the deadline of an account that cannot receive, anyone's claim pays the other party. The command does not send
+- Do not wait for the deadline. Past the deadline of an account that cannot receive, anyone's claim pays the other party,
+  and the facilitator sends one within about a day whenever that closes the session's accounts. The command does not send
   that one for you: it says what can still be done.
+- To collect a share for somebody else, name its owner with `--wallet`.
 
 ## Examples: a seller deployment, and a session in Claude Desktop
 
