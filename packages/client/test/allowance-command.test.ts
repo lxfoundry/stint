@@ -1,7 +1,5 @@
 import {
-  createKeyPairSignerFromPrivateKeyBytes,
   generateKeyPairSigner,
-  getAddressEncoder,
   getBase58Decoder,
   getSolanaErrorFromJsonRpcError,
   type Address,
@@ -19,18 +17,16 @@ import {
 } from "@lxfoundry/stint-subscriptions-client";
 import { CloseKind, EVENT_IX_TAG, STINT_PROGRAM_ADDRESS, getClosedEventEncoder, parseCloseInstruction } from "@lxfoundry/stint-program-client";
 import { USDC_DEVNET } from "@lxfoundry/stint-x402";
-import { DEVNET_GENESIS_HASH, runAllowanceCommand } from "../src/allowance-command.js";
+import { runAllowanceCommand } from "../src/allowance-command.js";
+import { DEVNET_GENESIS_HASH } from "../src/command.js";
 import { accountsRpc } from "./accounts-rpc.js";
+import { keyFile } from "./keyfile.js";
 import { sessionAccount } from "./sessions.js";
 
 /** An expiry the command accepts whenever the test runs: it refuses one in the past. */
 const inAYear = (): string => new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
 
-async function ownerFile(): Promise<{ readonly json: string; readonly address: string }> {
-  const seed = crypto.getRandomValues(new Uint8Array(32));
-  const signer = await createKeyPairSignerFromPrivateKeyBytes(seed);
-  return { json: JSON.stringify([...seed, ...getAddressEncoder().encode(signer.address)]), address: signer.address };
-}
+const ownerFile = keyFile;
 
 function harness(genesis = DEVNET_GENESIS_HASH, accounts: ReadonlyMap<Address, { readonly owner: Address; readonly data: Uint8Array }> = new Map()) {
   const sent: Instruction[][] = [];
@@ -241,7 +237,7 @@ describe("stint allowance (spec §10.1)", () => {
         owed: 8_000n,
         refunded: 0n,
         redirected: 0n,
-        closedBy: owner.address as Address,
+        closedBy: owner.address,
         paidUntil: 1_800_000_030n,
         at,
         receiverWaiting: 8_000n,
@@ -262,7 +258,7 @@ describe("stint allowance (spec §10.1)", () => {
       });
       expect(code).toBe(0);
       expect(h.printed).toContain(
-        `22000 base units could not be refunded, because a token account is closed or frozen: they wait for a claim, and the seller may be able to claim them ${from}`,
+        `22000 base units could not be refunded, because a token account is closed or frozen. Run \`stint claim\`: it says which, and pays them or keeps them yours if it can. The seller may be able to claim them ${from}`,
       );
       expect(h.printed).toContain("8000 base units wait for the seller, because a token account is closed or frozen");
     });
@@ -312,7 +308,7 @@ describe("stint allowance (spec §10.1)", () => {
       const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", gone], h.deps(owner.json));
       expect(code).toBe(0);
       expect(h.sent).toHaveLength(0);
-      expect(h.printed).toContain(`already closed: session ${gone}`);
+      expect(h.printed).toContain(`already closed: session ${gone}. If a refund is missing, \`stint claim --list\` shows whether it waits`);
     });
 
     it("reports a session that is gone after a failed send as closed, without saying who closed it", async () => {
