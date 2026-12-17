@@ -92,7 +92,7 @@ export async function runAgent(options: AgentOptions): Promise<AgentResult> {
   } finally {
     const closed = await options.tools.closeAll();
     for (const sessionId of closed.closed) log(`closed session ${sessionId}`);
-    for (const { sessionId, note } of closed.waiting ?? []) log(`session ${sessionId}: ${note}`);
+    for (const { sessionId, note } of [...(closed.waiting ?? []), ...(closed.amountsUnknown ?? [])]) log(`session ${sessionId}: ${note}`);
     for (const { sessionId, error } of closed.failed) log(`could not close session ${sessionId}: ${error}`);
   }
 }

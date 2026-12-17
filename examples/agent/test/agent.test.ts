@@ -185,20 +185,21 @@ describe("runAgent", () => {
     expect(calls).toEqual(["closeAll"]);
   });
 
-  it("says what the sessions it closed on its way out left waiting", async () => {
+  it("says what the sessions it closed on its way out left waiting, and whose amounts could not be read", async () => {
     const { client } = mockedClient([message([{ type: "text", text: "Done." }], "end_turn")]);
     const lines: string[] = [];
+    const amountsUnknown = [{ sessionId: "S2", note: "its amounts could not be read" }];
     const waiting = [{ sessionId: "S1", refund: "22000", receiver: "0", note: "22000 base units could not be refunded" }];
 
     await runAgent({
       client,
-      tools: fakeTools([], undefined, { closed: ["S1"], failed: [], waiting }),
+      tools: fakeTools([], undefined, { closed: ["S1", "S2"], failed: [], waiting, amountsUnknown }),
       gateUrl: "http://gate",
       account: "WATCHED",
       log: (line) => lines.push(line),
     });
 
-    expect(lines).toEqual(expect.arrayContaining(["closed session S1", "session S1: 22000 base units could not be refunded"]));
+    expect(lines).toEqual(expect.arrayContaining(["closed session S1", "session S1: 22000 base units could not be refunded", "session S2: its amounts could not be read"]));
   });
 
   it("closes every session even when the API fails", async () => {

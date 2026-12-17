@@ -1483,8 +1483,8 @@ server.
 - Tool descriptions instruct agents to close sessions as soon as their task is done.
 - Policy refusals are returned as readable tool errors.
 - The runtime that holds the tools can close every session still open at once (`closeAll`), for a
-  process that is shutting down. No session can be opened after it. It returns what its closes left waiting, with the same
-  notes, and `stint-mcp` writes them to stderr: no agent is left to pass them on.
+  process that is shutting down. No session can be opened after it. It returns what its closes left waiting and the closes whose
+  amounts could not be read, with the same notes, and `stint-mcp` writes them to stderr: no agent is left to pass them on.
 
 ### 9.6 MCP server
 

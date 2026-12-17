@@ -99,8 +99,10 @@ export interface AllowanceOutput {
 export interface CloseAllOutput {
   readonly closed: string[];
   readonly failed: { readonly sessionId: string; readonly error: string }[];
-  /** What the closes could not pay, for the runtime to say on its way out: no agent is left to. Absent when nothing waits. */
+  /** What is known to wait in the closed sessions, for the runtime to say on its way out: no agent is left to. Absent when none is. */
   readonly waiting?: (WaitingOutput & { readonly sessionId: string })[];
+  /** The closed sessions whose amounts could not be read, so that a refund may wait in them, with a note to say too. Absent when there is none. */
+  readonly amountsUnknown?: { readonly sessionId: string; readonly note: string }[];
 }
 
 export interface SessionTools {
@@ -119,7 +121,7 @@ export interface SessionTools {
    * Closes every session still open, for a runtime that is shutting down; none can be opened afterwards. A failure is reported, never thrown.
    * A session the gate has ended (its connection closed with 4402 or 4410) is left alone: it is neither closed nor failed.
    * One it dropped with 4503 (an outage began) is still closed: the gate may not have finished closing it. If that close
-   * finds the session already closed (404), it is left alone like the others.
+   * finds the session already closed (404), it is neither closed nor failed, but what the gate's close left waiting is reported.
    */
   closeAll(): Promise<CloseAllOutput>;
 }
@@ -159,7 +161,7 @@ function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOut
 
 /** What a close's answer says when it has no amounts. */
 const AMOUNTS_UNKNOWN =
-  "The session is closed, but its amounts could not be read. If no refund reaches the account the deposit came from, a token account is closed or frozen and the refund waits: the owner of that account can claim it.";
+  "The session is closed, but its amounts could not be read. If a refund was due and does not reach the account the deposit came from, it may be waiting because a token account is closed or frozen: the owner of that account can then claim it.";
 
 /** The close codes a gate sends only once the session is over on chain (spec §7.4), and what a tool says about each. */
 const ENDED_BY_GATE: ReadonlyMap<number, string> = new Map([
@@ -268,8 +270,10 @@ export function createSessionTools(client: StintClient): SessionTools {
     async closeAll() {
       const outcome: { closed: string[]; failed: { sessionId: string; error: string }[] } = { closed: [], failed: [] };
       const waiting: (WaitingOutput & { sessionId: string })[] = [];
-      const note = (sessionId: string, receipt: CloseReceipt | undefined) => {
-        if (receipt?.waiting) waiting.push({ sessionId, ...describeWaiting(receipt.waiting) });
+      const amountsUnknown: { sessionId: string; note: string }[] = [];
+      const note = (sessionId: string, close: Partial<CloseReceipt> | undefined) => {
+        if (close?.waiting) waiting.push({ sessionId, ...describeWaiting(close.waiting) });
+        else if (close?.paid === undefined) amountsUnknown.push({ sessionId, note: AMOUNTS_UNKNOWN });
       };
       // No open starts from here on; one still in flight registers its session when it ends: wait for it, or its deposit is orphaned.
       closing = true;
@@ -290,12 +294,15 @@ export function createSessionTools(client: StintClient): SessionTools {
             note(sessionId, receipt);
           } catch (error) {
             // The gate's outage close had confirmed: the session is gone, as for one ended with 4402 or 4410. Not a failure.
-            if (droppedForOutage(state) && error instanceof StintError && error.status === 404) return;
+            if (droppedForOutage(state) && error instanceof StintError && error.status === 404) {
+              // Its body has the amounts of the close the chain shows, if the client could read them.
+              return note(sessionId, error.body as Partial<CloseReceipt> | undefined);
+            }
             outcome.failed.push({ sessionId, error: error instanceof Error ? error.message : String(error) });
           }
         }),
       );
-      return { ...outcome, ...(waiting.length === 0 ? {} : { waiting }) };
+      return { ...outcome, ...(waiting.length === 0 ? {} : { waiting }), ...(amountsUnknown.length === 0 ? {} : { amountsUnknown }) };
     },
     tools: {
       stint_open_session: {
