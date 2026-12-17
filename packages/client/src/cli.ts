@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs";
 import { runAllowanceCommand } from "./allowance-command.js";
+import { runClaimCommand } from "./claim-command.js";
 import { createNodeRpc, hideNodeUrl, isNodeUrl } from "./node.js";
 import { sendInstructions } from "./send.js";
 
 const [command, ...rest] = process.argv.slice(2);
-if (command !== "allowance") {
-  console.error("Usage: stint allowance grant | revoke | status | close …");
+const run = command === "allowance" ? runAllowanceCommand : command === "claim" ? runClaimCommand : undefined;
+if (!run) {
+  console.error("Usage: stint allowance grant | revoke | status | close …\n       stint claim …");
   process.exit(2);
 }
 // From the environment, not the command line: an RPC URL may carry an API key, and pnpm echoes the command line.
@@ -17,7 +19,7 @@ if (!isNodeUrl(rpcUrl)) {
 }
 // Its errors carry no part of the URL that may be a key, so neither does anything the command prints.
 const rpc = createNodeRpc(rpcUrl);
-process.exitCode = await runAllowanceCommand(rest, {
+process.exitCode = await run(rest, {
   rpc,
   readKeyFile: (path) => readFileSync(path, "utf8"),
   send: (payer, instructions) => sendInstructions(rpc, payer, instructions),

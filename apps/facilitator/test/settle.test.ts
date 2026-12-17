@@ -143,6 +143,12 @@ describe("submitSettlement (spec §5.5)", () => {
     expect(await submitSettlement(ctx(rpc), signed("close"))).toMatchObject({ success: true, amount: "500" });
   });
 
+  it("answers a claim once it is confirmed, without reading the transaction", async () => {
+    const { rpc, reads } = fakeRpc({ statuses: [confirmed], transactions: [() => null] });
+    expect(await submitSettlement(ctx(rpc), signed("claim", "0"))).toMatchObject({ success: true, transaction: SIGNATURE });
+    expect(reads.transactions).toBe(0);
+  });
+
   it("answers success with the signature, and no amount, when a confirmed close cannot be read at all", async () => {
     const failing = [
       () => null,

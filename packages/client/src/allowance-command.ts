@@ -2,11 +2,9 @@ import { parseArgs } from "node:util";
 import {
   isAddress,
   type Address,
-  type Instruction,
   type KeyPairSigner,
   type Rpc,
   type SolanaRpcApi,
-  type TransactionSigner,
 } from "@solana/kit";
 import {
   allowanceAccounts,
@@ -17,19 +15,8 @@ import {
 import type { ClosedEvent } from "@lxfoundry/stint-program-client";
 import { USDC_DEVNET, fetchClosedEvent, findClose, redactUrls, waitingOf } from "@lxfoundry/stint-x402";
 import { readAllowance } from "./allowance.js";
-import { parseKeyFile } from "./keypair.js";
+import { DEVNET_GENESIS_HASH, describeFailure, readKeypair, type CommandDeps } from "./command.js";
 import { OwnerCloseError, findOwnerSessions, isSessionOver, ownerCloseInstruction } from "./owner-close.js";
-
-/** Devnet's genesis hash: the command sends nothing to any other network. */
-export const DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
-
-export interface CommandDeps {
-  readonly rpc: Rpc<SolanaRpcApi>;
-  readKeyFile(path: string): string;
-  /** Sends `instructions` in one transaction whose fee `payer` pays, and returns its signature once `confirmed`. */
-  send(payer: TransactionSigner, instructions: readonly Instruction[]): Promise<string>;
-  print(line: string): void;
-}
 
 const USAGE = [
   "stint allowance grant  --keypair <owner keypair file> --agent <address> --per-period <base units> --period <seconds> --expires <ISO 8601 date> [--nonce <n>]",
@@ -42,42 +29,6 @@ const USAGE = [
 
 /** The longest period the program accepts: a year (its `MAX_DELEGATION_PERIOD_SECS`). */
 const MAX_PERIOD_SECONDS = 31_536_000n;
-
-async function readKeypair(deps: CommandDeps, path: string): Promise<KeyPairSigner> {
-  try {
-    return await parseKeyFile(deps.readKeyFile(path));
-  } catch {
-    // Nothing is taken from the error: a parser's message quotes the start of the text it was given.
-    throw new Error(`--keypair ${path}: the file cannot be read, or does not hold a keypair as a JSON array of 64 bytes`);
-  }
-}
-
-/** The most causes followed: a chain is short, and the bound keeps a cycle from running for ever. */
-const MAX_CAUSES = 8;
-
-/**
- * Why a call failed, a line each: the error's message, then the message of each cause in turn, then the logs of a
- * simulation. Kit reports a refused transaction as "Transaction simulation failed", and keeps the program's error in
- * the cause and the program's logs in the context.
- */
-function describeFailure(error: unknown): string[] {
-  const lines: string[] = [];
-  const logs: string[] = [];
-  let current: unknown = error;
-  for (let depth = 0; depth <= MAX_CAUSES; depth++) {
-    const prefix = depth === 0 ? "" : "caused by: ";
-    if (current instanceof Error) {
-      lines.push(`${prefix}${current.message}`);
-      const found = (current as { context?: { logs?: unknown } }).context?.logs;
-      if (Array.isArray(found)) logs.push(...found.filter((line): line is string => typeof line === "string"));
-      current = current.cause;
-    } else {
-      if (depth === 0 || typeof current === "string") lines.push(`${prefix}${String(current)}`);
-      break;
-    }
-  }
-  return logs.length === 0 ? lines : [...lines, "logs:", ...logs.map((line) => `  ${line}`)];
-}
 
 /**
  * `stint allowance grant | revoke | status | close` (spec §10.1). Devnet only: it checks the node's genesis hash before it sends
@@ -211,7 +162,10 @@ async function closedMeanwhile(rpc: Rpc<SolanaRpcApi>, session: Address): Promis
   }
 }
 
-/** Says what a close left waiting, if anything (spec §4.3). A read that fails says nothing: the close has landed. */
+/**
+ * Says what a close left waiting, if anything (spec §4.3). A read that fails says nothing: the close has landed, and
+ * `stint claim --list` finds the share.
+ */
 async function printWaiting(deps: CommandDeps, close: Promise<ClosedEvent | undefined>): Promise<void> {
   const event = await close.catch(() => undefined);
   const waiting = event && waitingOf(event);
@@ -219,7 +173,7 @@ async function printWaiting(deps: CommandDeps, close: Promise<ClosedEvent | unde
   if (waiting.refund !== "0") {
     // What a session that ended at or after `paid_until` leaves has no deadline.
     const from = event.at < event.paidUntil ? `from ${new Date(waiting.until * 1000).toISOString()} on` : "at any time";
-    deps.print(`${waiting.refund} base units could not be refunded, because a token account is closed or frozen: they wait for a claim, and the seller may be able to claim them ${from}`);
+    deps.print(`${waiting.refund} base units could not be refunded, because a token account is closed or frozen. Run \`stint claim\`: it says which, and pays them or keeps them yours if it can. The seller may be able to claim them ${from}`);
   }
   if (waiting.receiver !== "0") deps.print(`${waiting.receiver} base units wait for the seller, because a token account is closed or frozen`);
 }
@@ -260,7 +214,7 @@ async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Add
     } catch (error) {
       // Another close came first (the gate's, the sweeper's or the agent's): nothing is left to do.
       if (error instanceof OwnerCloseError && error.reason === "closed") {
-        deps.print(`already closed: session ${target}`);
+        deps.print(`already closed: session ${target}. If a refund is missing, \`stint claim --list\` shows whether it waits`);
         continue;
       }
       // The close reported an error and the session is over: this run's own transaction may have landed (a confirmation

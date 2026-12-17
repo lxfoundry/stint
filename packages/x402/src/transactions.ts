@@ -24,6 +24,7 @@ import {
   CloseKind,
   eventAccounts,
   findSessionPda,
+  getClaimInstruction,
   getCloseInstruction,
   getOpenInstruction,
   getTopUpInstruction,
@@ -183,6 +184,30 @@ export async function buildCloseTransaction(input: BuildCloseInput): Promise<str
     input.feePayer,
     { blockhash: blockhash(input.lifetime.blockhash), lastValidBlockHeight: input.lifetime.lastValidBlockHeight },
     [instruction],
+  );
+}
+
+/** A `claim` on `session` (spec §4.3), every account derived from its stored fields. It needs no signer. */
+export async function claimInstruction(
+  session: Address,
+  stored: Pick<Session, "mint" | "receiver" | "refundOwner" | "rentPayer">,
+): Promise<Instruction> {
+  return getClaimInstruction({
+    session,
+    vault: await associatedTokenAddress(session, stored.mint),
+    receiverToken: await associatedTokenAddress(stored.receiver, stored.mint),
+    refundTo: await associatedTokenAddress(stored.refundOwner, stored.mint),
+    rentPayer: stored.rentPayer,
+    ...(await eventAccounts()),
+  });
+}
+
+/** A `claim` alone in a transaction, which only its fee payer signs. */
+export async function buildClaimTransaction(input: Omit<BuildCloseInput, "closer" | "kind">): Promise<string> {
+  return compile(
+    input.feePayer,
+    { blockhash: blockhash(input.lifetime.blockhash), lastValidBlockHeight: input.lifetime.lastValidBlockHeight },
+    [await claimInstruction(input.session, input.stored)],
   );
 }
 

@@ -12,4 +12,4 @@ export {
   type VerifyAnswer,
 } from "./settle.js";
 export { createMemoryStore, createRecordPruner, type RecordPruner, type SettlementRecord, type SettlementStore } from "./records.js";
-export type { SweepReport, SweeperConfig } from "./sweeper.js";
+export type { RecoverReport, SweepReport, SweeperConfig } from "./sweeper.js";

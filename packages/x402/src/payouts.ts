@@ -1,6 +1,7 @@
 import { AccountState, TOKEN_PROGRAM_ADDRESS, decodeToken } from "@solana-program/token";
-import { fetchEncodedAccount, type Address, type MaybeEncodedAccount, type Rpc, type SolanaRpcApi } from "@solana/kit";
-import type { ClosedEvent, TokenState } from "@lxfoundry/stint-program-client";
+import { fetchEncodedAccount, fetchEncodedAccounts, unwrapOption, type Address, type MaybeEncodedAccount, type Rpc, type SolanaRpcApi } from "@solana/kit";
+import { hasEnded, type ClosedEvent, type PayoutInput, type Session, type TokenState } from "@lxfoundry/stint-program-client";
+import { associatedTokenAddress } from "./transactions.js";
 
 /** What a close could not pay, and left in the vault for a `claim` (spec §4.3), as the answers to a close carry it. */
 export interface WaitingPayouts {
@@ -54,4 +55,49 @@ function stateOf(account: MaybeEncodedAccount): TokenState {
 /** The state of one token account, as a payout to it would find it, read at `confirmed`. */
 export async function readTokenState(rpc: Rpc<SolanaRpcApi>, account: Address): Promise<TokenState> {
   return stateOf(await fetchEncodedAccount(rpc, account, { commitment: "confirmed" }));
+}
+
+/** An ended session's payouts: the addresses of the three token accounts, and what `payoutsAt` needs to know of them. */
+export interface PayoutAccounts extends Pick<PayoutInput, "vault" | "receiver" | "refund"> {
+  readonly vaultAddress: Address;
+  readonly receiverToken: Address;
+  readonly refundTo: Address;
+  /** What the receiver's and the refund account hold, 0 for a closed one. */
+  readonly held: { readonly receiver: bigint; readonly refund: bigint };
+  /** Who can close each of them: its close authority if it has one, otherwise its owner. Undefined for a closed one. */
+  readonly closer: { readonly receiver: Address | undefined; readonly refund: Address | undefined };
+}
+
+/** SPL Token closes an account for its close authority alone, if one is set, and otherwise for its owner. */
+function closerOf(account: MaybeEncodedAccount): Address | undefined {
+  const token = tokenAccountIn(account);
+  return token && (unwrapOption(token.closeAuthority) ?? token.owner);
+}
+
+/** Reads the three token accounts of an ended session at `confirmed`, in one request. Throws when the vault is gone. */
+export async function readPayoutAccounts(
+  rpc: Rpc<SolanaRpcApi>,
+  session: Address,
+  stored: Pick<Session, "mint" | "receiver" | "refundOwner" | "endedAt">,
+): Promise<PayoutAccounts> {
+  if (!hasEnded(stored)) throw new Error(`session ${session} has not ended`);
+  const [vaultAddress, receiverToken, refundTo] = await Promise.all([
+    associatedTokenAddress(session, stored.mint),
+    associatedTokenAddress(stored.receiver, stored.mint),
+    associatedTokenAddress(stored.refundOwner, stored.mint),
+  ]);
+  const accounts = await fetchEncodedAccounts(rpc, [vaultAddress, receiverToken, refundTo], { commitment: "confirmed" });
+  const [vault, receiver, refund] = accounts as [MaybeEncodedAccount, MaybeEncodedAccount, MaybeEncodedAccount];
+  const held = tokenAccountIn(vault);
+  if (!held) throw new Error(`session ${session} has no vault`);
+  return {
+    vaultAddress,
+    receiverToken,
+    refundTo,
+    vault: { amount: held.amount, frozen: held.state === AccountState.Frozen },
+    receiver: stateOf(receiver),
+    refund: stateOf(refund),
+    held: { receiver: tokenAccountIn(receiver)?.amount ?? 0n, refund: tokenAccountIn(refund)?.amount ?? 0n },
+    closer: { receiver: closerOf(receiver), refund: closerOf(refund) },
+  };
 }

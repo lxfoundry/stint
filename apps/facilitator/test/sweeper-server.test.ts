@@ -32,18 +32,22 @@ function newSecretKey(): Uint8Array {
 interface Endpoint {
   readonly url: string;
   count(method: string): number;
+  /** The listings of every session of the rent payer, ended ones included: the recovery's. A sweep's has one more filter. */
+  recoveries(): number;
   stop(): Promise<void>;
 }
 
 /** A JSON-RPC node over HTTP: it answers every call from `answer`, and counts the calls by method. */
 async function startEndpoint(answer: (method: string) => unknown): Promise<Endpoint> {
   const calls: string[] = [];
+  let recoveries = 0;
   const server: Server = createServer((request, response) => {
     let body = "";
     request.on("data", (chunk) => (body += chunk));
     request.on("end", () => {
-      const { id, method } = JSON.parse(body) as { id: unknown; method: string };
+      const { id, method, params } = JSON.parse(body) as { id: unknown; method: string; params?: [unknown, { filters?: unknown[] }?] };
       calls.push(method);
+      if (method === "getProgramAccounts" && params?.[1]?.filters?.length === 3) recoveries += 1;
       response.setHeader("content-type", "application/json");
       response.end(JSON.stringify({ jsonrpc: "2.0", id, result: answer(method) }));
     });
@@ -52,6 +56,7 @@ async function startEndpoint(answer: (method: string) => unknown): Promise<Endpo
   return {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     count: (method) => calls.filter((called) => called === method).length,
+    recoveries: () => recoveries,
     stop: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();
@@ -147,6 +152,16 @@ describe("the sweeper inside startFacilitator (spec §6.4, §12.4)", () => {
     const sweeps = endpoint.count("getProgramAccounts");
     await sleep(100);
     expect(endpoint.count("getProgramAccounts")).toBe(sweeps);
+  });
+
+  it("recovers rent at the interval it is configured with", async () => {
+    const often = await node([]);
+    const daily = await node([]);
+    await launch(often.url, { intervalMs: 10, recoverIntervalMs: 20 });
+    await launch(daily.url, { intervalMs: 10 });
+
+    await until(() => often.recoveries() >= 3 && daily.count("getProgramAccounts") >= 5, "three passes");
+    expect(daily.recoveries()).toBe(1);
   });
 
   it("starts no interval without a sweeper configuration, and still sweeps on demand", async () => {

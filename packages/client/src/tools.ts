@@ -154,14 +154,17 @@ function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOut
   const date = Number.isNaN(time.getTime()) ? undefined : time.toISOString();
   const note =
     refund > 0n
-      ? `The session is closed, but ${refund} base units could not be refunded: the account the deposit came from, or the session's vault, is closed or frozen. The owner of that account can claim them once it can receive them, and must create it again if it is closed. The seller may be able to claim them instead${date === undefined ? ", after a time" : ` from ${date} on`}, or at once if the paid time had run out when the session closed.`
+      ? `The session is closed, but ${refund} base units could not be refunded: the account the deposit came from, or the session's vault, is closed or frozen. The owner of that account must run \`stint claim\`, which says which it is, and collects them once it can. The seller may be able to claim them instead${date === undefined ? ", after a time" : ` from ${date} on`}, or at once if the paid time had run out when the session closed.`
       : "The session is closed. The seller could not be paid yet, because a token account is closed or frozen: this needs nothing from you.";
   return { refund: refund.toString(), receiver: receiver.toString(), ...(date === undefined ? {} : { until: date }), note };
 }
 
 /** What a close's answer says when it has no amounts. */
 const AMOUNTS_UNKNOWN =
-  "The session is closed, but its amounts could not be read. If a refund was due and does not reach the account the deposit came from, it may be waiting because a token account is closed or frozen: the owner of that account can then claim it.";
+  "The session is closed, but its amounts could not be read. If a refund was due and does not reach the account the deposit came from, it may be waiting because a token account is closed or frozen: the owner of that account then collects it with `stint claim`.";
+
+/** What a tool adds when it can only say that another party closed the session. */
+const REFUND_MAY_WAIT = "If a refund is missing, `stint claim --list` shows the owner of the account the deposit came from whether it waits";
 
 /** The close codes a gate sends only once the session is over on chain (spec §7.4), and what a tool says about each. */
 const ENDED_BY_GATE: ReadonlyMap<number, string> = new Map([
@@ -450,8 +453,10 @@ export function createSessionTools(client: StintClient): SessionTools {
           const state = get(input.sessionId);
           // A close of the buyer's own in flight is answered with its receipt, even when the gate's 4410 arrives before it.
           const ended = state.closing ? undefined : endedByGate(state);
-          if (ended) throw new ToolError(ended);
-          const receipt = await closeSession(state);
+          if (ended) throw new ToolError(`${ended}. ${REFUND_MAY_WAIT}`);
+          const receipt = await closeSession(state).catch((error: unknown) => {
+            throw error instanceof StintError && error.status === 404 ? new ToolError(`${error.message}. ${REFUND_MAY_WAIT}`) : error;
+          });
           return {
             ...(receipt.paid === undefined ? {} : { paid: receipt.paid.toString() }),
             ...(receipt.refunded === undefined ? {} : { refunded: receipt.refunded.toString() }),
