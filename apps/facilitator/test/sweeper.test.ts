@@ -15,14 +15,17 @@ import {
   type Rpc,
   type SolanaRpcApi,
 } from "@solana/kit";
+import { AccountState, TOKEN_PROGRAM_ADDRESS, getTokenEncoder } from "@solana-program/token";
 import {
   CloseKind,
   SESSION_DISCRIMINATOR,
   STINT_PROGRAM_ADDRESS,
+  StintInstruction,
   getCloseInstructionDataDecoder,
   getSessionEncoder,
+  identifyStintInstruction,
 } from "@lxfoundry/stint-program-client";
-import { inspectTransaction, type InspectedTransaction } from "@lxfoundry/stint-x402";
+import { associatedTokenAddress, inspectTransaction, type InspectedTransaction } from "@lxfoundry/stint-x402";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { KoraClient } from "../src/kora.js";
 import { createSweeper } from "../src/sweeper.js";
@@ -63,8 +66,10 @@ interface Listing {
 
 /** What the fake node holds and what it was asked; the unset parts are the happy path. */
 interface Node {
-  /** The session accounts, by address. A close that lands removes its account, as the program does. */
+  /** The session accounts, by address. A close or a claim that lands removes its account, as the program does. */
   accounts: Map<Address, Uint8Array>;
+  /** The token accounts, by address: an address absent here holds none. */
+  tokens: Map<Address, Uint8Array>;
   /** Sessions whose close the node refuses at submission. */
   refuse: Set<Address>;
   /** Makes every listing fail with this message. */
@@ -75,6 +80,8 @@ interface Node {
   hold?: Promise<void>;
   /** Runs after a listing has been answered. */
   onListed?: () => void;
+  /** Sessions whose account stays when a claim lands: a token reached the vault just before it. */
+  stay: Set<Address>;
   /** Runs when a submission is refused, before the refusal: another party's close can land here. */
   onRefused?: (session: Address) => void;
   /** Makes every read of one account fail with this message. */
@@ -92,13 +99,13 @@ interface Node {
  * scan RPC, which does nothing else.
  */
 function createChain(): { node: Node; rpc: Rpc<SolanaRpcApi>; scanRpc: Rpc<SolanaRpcApi> } {
-  const node: Node = { accounts: new Map(), refuse: new Set(), listings: [], reads: [], submitting: 0, sent: [] };
+  const node: Node = { accounts: new Map(), tokens: new Map(), refuse: new Set(), stay: new Set(), listings: [], reads: [], submitting: 0, sent: [] };
   const call = (answer: () => unknown) => ({ send: async () => answer() });
-  const rpcAccount = (data: Uint8Array) => ({
+  const rpcAccount = (data: Uint8Array, owner: Address = STINT_PROGRAM_ADDRESS) => ({
     data: [getBase64Decoder().decode(data), "base64"],
     executable: false,
     lamports: 1_000_000n,
-    owner: STINT_PROGRAM_ADDRESS,
+    owner,
     space: BigInt(data.length),
   });
   const matches = (data: Uint8Array, filter: Filter): boolean => {
@@ -130,20 +137,28 @@ function createChain(): { node: Node; rpc: Rpc<SolanaRpcApi>; scanRpc: Rpc<Solan
         const data = node.accounts.get(target);
         return { value: data ? rpcAccount(data) : null };
       }),
+    getMultipleAccounts: (targets: Address[]) =>
+      call(() => ({
+        value: targets.map((target) => {
+          const data = node.tokens.get(target);
+          return data ? rpcAccount(data, TOKEN_PROGRAM_ADDRESS) : null;
+        }),
+      })),
     getLatestBlockhash: () => call(() => ({ value: { blockhash: BLOCKHASH, lastValidBlockHeight: 1_234n } })),
     sendTransaction: (wire: string) =>
       call(async () => {
         node.submitting++;
         await node.hold;
         const tx = inspectTransaction(wire)!;
-        // `close`'s accounts: closer, session, vault, receiver token, refund account, rent payer.
-        const session = tx.instructions[0]!.accounts![1]!.address;
+        // `close`'s accounts: closer, session, vault, receiver token, refund account, rent payer; `claim`'s have no closer.
+        const kind = identifyStintInstruction(tx.instructions[0]! as never);
+        const session = tx.instructions[0]!.accounts![kind === StintInstruction.Claim ? 0 : 1]!.address;
         if (node.refuse.has(session)) {
           node.onRefused?.(session);
           throw preflightRefusal();
         }
         node.sent.push({ session, tx });
-        node.accounts.delete(session);
+        if (!node.stay.has(session)) node.accounts.delete(session);
         return "accepted";
       }),
     getSignatureStatuses: () => call(() => ({ value: [{ confirmationStatus: "confirmed", err: null }] })),
@@ -523,5 +538,181 @@ describe("the sweeper (spec §6.4)", () => {
     const sweeps = fake.node.listings.length;
     await sleep(50);
     expect(fake.node.listings).toHaveLength(sweeps);
+  });
+
+  describe("recovering the rent of ended sessions", () => {
+    /** The session ended 8 s in: 8,000 due to the receiver, 22,000 to the buyer. */
+    const ENDED_AT = STARTED_AT + 8n;
+    const DAY_MS = 86_400_000;
+    const endedMs = Number(ENDED_AT) * 1_000;
+    type Held = { readonly amount?: bigint; readonly frozen?: boolean };
+
+    const tokenData = (owner: Address, { amount = 0n, frozen = false }: Held): Uint8Array =>
+      Uint8Array.from(
+        getTokenEncoder().encode({
+          mint: MINT,
+          owner,
+          amount,
+          delegate: null,
+          state: frozen ? AccountState.Frozen : AccountState.Initialized,
+          isNative: null,
+          delegatedAmount: 0n,
+          closeAuthority: null,
+        }),
+      );
+    const setToken = async (owner: Address, held: Held = {}) =>
+      void fake.node.tokens.set(await associatedTokenAddress(owner, MINT), tokenData(owner, held));
+
+    /** An ended session whose receiver was paid and whose refund of 22,000 waits. The receiver's account is usable, the refund account closed. */
+    const addEnded = async (options: { rentPayer?: Address; vault?: Held } = {}): Promise<Address> => {
+      const session = (await generateKeyPairSigner()).address;
+      fake.node.accounts.set(session, sessionData({ rentPayer: options.rentPayer, endedAt: ENDED_AT }));
+      await setToken(session, { amount: 22_000n, ...options.vault });
+      await setToken(seller);
+      return session;
+    };
+
+    it("claims, signed by Kora's fee payer alone, once the refund account exists again", async () => {
+      const session = await addEnded();
+      await setToken(buyer);
+
+      expect(await sweeper(() => endedMs + 1_000).recoverOnce()).toEqual({ finished: [session], failed: [], waiting: 0 });
+
+      expect(fake.node.sent).toHaveLength(1);
+      const { tx } = fake.node.sent[0]!;
+      expect(tx.instructions.map((instruction) => identifyStintInstruction(instruction as never))).toEqual([StintInstruction.Claim]);
+      expect(tx.feePayer).toBe(feePayer.address);
+      expect(tx.signers).toEqual([feePayer.address]);
+      expect(logs).toEqual([{ event: "recover", finished: [session], failed: [], waiting: 0 }]);
+    });
+
+    it("waits for the deadline of a closed account, 30 days after the end, then claims", async () => {
+      const session = await addEnded();
+      const deadlineMs = endedMs + 30 * DAY_MS;
+
+      expect(await sweeper(() => deadlineMs - 1_000).recoverOnce()).toEqual({ finished: [], failed: [], waiting: 1 });
+      expect(fake.node.sent).toEqual([]);
+
+      expect(await sweeper(() => deadlineMs).recoverOnce()).toEqual({ finished: [session], failed: [], waiting: 0 });
+    });
+
+    it("waits for the deadline of a frozen account, a year after the end, then claims", async () => {
+      const session = await addEnded();
+      await setToken(buyer, { frozen: true });
+      const deadlineMs = endedMs + 365 * DAY_MS;
+
+      expect(await sweeper(() => deadlineMs - 1_000).recoverOnce()).toEqual({ finished: [], failed: [], waiting: 1 });
+      expect(await sweeper(() => deadlineMs).recoverOnce()).toEqual({ finished: [session], failed: [], waiting: 0 });
+    });
+
+    it("sends nothing for a claim that would pay one share and leave the other: the rent would not come back", async () => {
+      const session = (await generateKeyPairSigner()).address;
+      // Both shares wait. The receiver can be paid now; the refund account is closed.
+      fake.node.accounts.set(session, sessionData({ endedAt: ENDED_AT, receiverWaiting: 8_000n }));
+      await setToken(session, { amount: 30_000n });
+      await setToken(seller);
+
+      expect(await sweeper(() => endedMs + DAY_MS).recoverOnce()).toEqual({ finished: [], failed: [], waiting: 1 });
+      expect(fake.node.sent).toEqual([]);
+    });
+
+    it("sends nothing while the vault is frozen, whatever the deadline", async () => {
+      await addEnded({ vault: { frozen: true } });
+      await setToken(buyer);
+
+      expect(await sweeper(() => endedMs + 400 * DAY_MS).recoverOnce()).toEqual({ finished: [], failed: [], waiting: 1 });
+      expect(fake.node.sent).toEqual([]);
+    });
+
+    it("looks only at ended sessions that name its rent payer, whatever the listing holds", async () => {
+      await addSession(); // running, and expired by then
+      await addEnded({ rentPayer: stranger.address });
+      fake.node.ignoreFilters = true;
+
+      expect(await sweeper(() => endedMs + 400 * DAY_MS).recoverOnce()).toEqual({ finished: [], failed: [], waiting: 0 });
+      expect(fake.node.sent).toEqual([]);
+    });
+
+    it("goes on past a claim that fails, and reports it", async () => {
+      const first = await addEnded();
+      const second = await addEnded();
+      await setToken(buyer);
+      fake.node.refuse.add(first);
+
+      expect(await sweeper(() => endedMs + 1_000).recoverOnce()).toEqual({
+        finished: [second],
+        failed: [{ session: first, error: expect.stringContaining("simulation_failed") }],
+        waiting: 0,
+      });
+    });
+
+    it("says that a session still waits when its claim landed and its account stayed: a token reached the vault just before", async () => {
+      const session = await addEnded();
+      await setToken(buyer);
+      fake.node.stay.add(session);
+
+      expect(await sweeper(() => endedMs + 1_000).recoverOnce()).toEqual({ finished: [], failed: [], waiting: 1 });
+      expect(fake.node.sent).toHaveLength(1);
+    });
+
+    it("reports no failure for a claim that lost a race to another one", async () => {
+      const session = await addEnded();
+      await setToken(buyer);
+      fake.node.refuse.add(session);
+      fake.node.onRefused = () => fake.node.accounts.delete(session);
+
+      expect(await sweeper(() => endedMs + 1_000).recoverOnce()).toEqual({ finished: [], failed: [], waiting: 0 });
+    });
+
+    it("waits, when it stops, for the claim in flight, and leaves the rest of the list to a later pass", async () => {
+      await addEnded();
+      await addEnded();
+      await setToken(buyer);
+      let release!: () => void;
+      fake.node.hold = new Promise<void>((resolve) => (release = resolve));
+      const sweep = sweeper(() => endedMs + 1_000);
+      try {
+        sweep.start(10, 60_000);
+        await until(() => fake.node.submitting === 1, "a claim in flight");
+
+        let stopped = false;
+        const stopping = sweep.stop().then(() => (stopped = true));
+        await sleep(50);
+        expect(stopped).toBe(false);
+
+        release();
+        await stopping;
+      } finally {
+        release();
+      }
+      expect(fake.node.sent).toHaveLength(1);
+      expect((await sweep.recoverOnce()).finished).toHaveLength(1);
+    });
+
+    it("runs on the first tick, then once recoverIntervalMs has passed, while the sweeps go on at their own interval", async () => {
+      const recovered = () => fake.node.listings.filter(({ config }) => config.filters.length === 3).length;
+      const sweeps = () => fake.node.listings.filter(({ config }) => config.filters.length === 4).length;
+      const sweep = sweeper(() => JUST_BEFORE_MS);
+
+      sweep.start(10, 60_000);
+      await until(() => sweeps() >= 5, "five sweeps");
+      await sweep.stop();
+      expect(recovered()).toBe(1);
+
+      sweep.start(10, 30);
+      await until(() => recovered() >= 3, "two more passes");
+      await sweep.stop();
+    });
+
+    it("logs a pass that fails, without the URL's secret, and runs again at the next interval", async () => {
+      fake.node.listingError = "HTTP error (429) from https://rpc.example/v2/secret-key: rate limited";
+      const sweep = sweeper();
+
+      sweep.start(10, 20);
+      await until(() => logs.filter(({ event }) => event === "recover_error").length >= 2, "two failed passes");
+      await sweep.stop();
+
+      expect(JSON.stringify(logs)).not.toContain("secret-key");
+    });
   });
 });

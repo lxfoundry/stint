@@ -210,7 +210,7 @@ export function createSettlement(ctx: FacilitatorContext, store: SettlementStore
 
 /** A verified transaction, signed by every party, ready to submit. */
 export interface SignedSettlement {
-  readonly type: "open" | "topUp" | "close";
+  readonly type: "open" | "topUp" | "close" | "claim";
   /** The fully signed transaction, base64. */
   readonly wire: string;
   /** Its ID: the fee payer's signature. */
@@ -218,7 +218,7 @@ export interface SignedSettlement {
   readonly blockhash: string;
   /** The session authority. */
   readonly payer: Address;
-  /** The amount an open or a top-up deposits; a close reports what its `Closed` event says it paid. */
+  /** The amount an open or a top-up deposits; a close reports what its `Closed` event says it paid, and a claim nothing. */
   readonly amount: string;
 }
 

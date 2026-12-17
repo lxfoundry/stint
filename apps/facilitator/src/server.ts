@@ -7,7 +7,7 @@ import { createCloseInfoSource, createSponsoredCloser } from "./close.js";
 import { createKoraClient } from "./kora.js";
 import { DEFAULT_PRUNE_INTERVAL_MS, createMemoryStore, createRecordPruner, type SettlementStore } from "./records.js";
 import { createSettlement } from "./settle.js";
-import { DEFAULT_SWEEP_INTERVAL_MS, createSweeper, type SweepReport, type SweeperConfig } from "./sweeper.js";
+import { DEFAULT_SWEEP_INTERVAL_MS, createSweeper, type RecoverReport, type SweepReport, type SweeperConfig } from "./sweeper.js";
 import type { FacilitatorContext } from "./verify.js";
 
 export interface FacilitatorConfig {
@@ -42,6 +42,8 @@ export interface RunningFacilitator {
   readonly rentPayer: Address;
   /** Runs one sweep of expired sessions now (spec §12.4); a sweep already in flight is joined. */
   sweepOnce(): Promise<SweepReport>;
+  /** Looks once at the ended sessions that still hold its rent (spec §6.4), and claims on those it can finish. */
+  recoverOnce(): Promise<RecoverReport>;
   /** Ends the sweeper's interval and waits for a sweep in flight, then stops the server. */
   stop(): Promise<void>;
 }
@@ -146,7 +148,7 @@ export async function startFacilitator(config: FacilitatorConfig): Promise<Runni
   });
   url = `http://${host}:${(server.address() as AddressInfo).port}`;
   // Started only once the server listens, so that a start that fails leaves no timer behind.
-  if (config.sweeper) sweeper.start(config.sweeper.intervalMs ?? DEFAULT_SWEEP_INTERVAL_MS);
+  if (config.sweeper) sweeper.start(config.sweeper.intervalMs ?? DEFAULT_SWEEP_INTERVAL_MS, config.sweeper.recoverIntervalMs);
   pruning = setInterval(
     () => void pruner.pruneOnce().catch((error: unknown) => log({ event: "error", error: error instanceof Error ? error.message : String(error) })),
     config.recordPruneIntervalMs ?? DEFAULT_PRUNE_INTERVAL_MS,
@@ -159,6 +161,7 @@ export async function startFacilitator(config: FacilitatorConfig): Promise<Runni
     feePayer,
     rentPayer: rentPayer.address,
     sweepOnce: () => sweeper.sweepOnce(),
+    recoverOnce: () => sweeper.recoverOnce(),
     stop: async () => {
       clearInterval(pruning);
       // The sweeper first: a close it has sent is waited for before the server goes.

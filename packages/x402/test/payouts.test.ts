@@ -1,8 +1,8 @@
 import { AccountState, TOKEN_PROGRAM_ADDRESS, getTokenEncoder } from "@solana-program/token";
 import { generateKeyPairSigner, getBase64Decoder, type Address, type Rpc, type SolanaRpcApi } from "@solana/kit";
 import { CloseKind, type ClosedEvent } from "@lxfoundry/stint-program-client";
-import { describe, expect, it } from "vitest";
-import { USDC_DEVNET, closeAmountsOf, readTokenState } from "../src/index.js";
+import { beforeAll, describe, expect, it } from "vitest";
+import { USDC_DEVNET, associatedTokenAddress, closeAmountsOf, readPayoutAccounts, readTokenState } from "../src/index.js";
 
 const MINT = USDC_DEVNET.mint;
 const SYSTEM_PROGRAM = "11111111111111111111111111111111" as Address;
@@ -43,8 +43,8 @@ describe("the amounts of a close (spec §5.5)", () => {
 
 type Held = { readonly owner: Address; readonly data: Uint8Array };
 
-function token(owner: Address, amount: bigint, state = AccountState.Initialized): Held {
-  const data = getTokenEncoder().encode({ mint: MINT, owner, amount, delegate: null, state, isNative: null, delegatedAmount: 0n, closeAuthority: null });
+function token(owner: Address, amount: bigint, state = AccountState.Initialized, closeAuthority: Address | null = null): Held {
+  const data = getTokenEncoder().encode({ mint: MINT, owner, amount, delegate: null, state, isNative: null, delegatedAmount: 0n, closeAuthority });
   return { owner: TOKEN_PROGRAM_ADDRESS, data: Uint8Array.from(data) };
 }
 
@@ -63,17 +63,31 @@ function rpcHolding(accounts: ReadonlyMap<Address, Held>): Rpc<SolanaRpcApi> {
   };
   return {
     getAccountInfo: (target: Address) => ({ send: async () => ({ value: read(target) ?? null }) }),
+    getMultipleAccounts: (targets: Address[]) => ({ send: async () => ({ value: targets.map((target) => read(target) ?? null) }) }),
   } as unknown as Rpc<SolanaRpcApi>;
 }
 
 describe("the state of a payout's accounts (spec §4.3)", () => {
+  let session: Address;
+  let stored: { readonly mint: Address; readonly receiver: Address; readonly refundOwner: Address; readonly endedAt: bigint };
+  let vault: Address;
+  let receiverToken: Address;
+  let refundTo: Address;
+
+  beforeAll(async () => {
+    session = await newAddress();
+    stored = { mint: MINT, receiver: await newAddress(), refundOwner: await newAddress(), endedAt: 1_800_000_008n };
+    vault = await associatedTokenAddress(session, MINT);
+    receiverToken = await associatedTokenAddress(stored.receiver, MINT);
+    refundTo = await associatedTokenAddress(stored.refundOwner, MINT);
+  });
+
   it("reads a token account as usable or frozen, and an absent or System-owned one as closed (S12)", async () => {
-    const owner = await newAddress();
     const [usable, frozen, system, absent] = [await newAddress(), await newAddress(), await newAddress(), await newAddress()];
     const rpc = rpcHolding(
       new Map([
-        [usable, token(owner, 0n)],
-        [frozen, token(owner, 0n, AccountState.Frozen)],
+        [usable, token(stored.receiver, 0n)],
+        [frozen, token(stored.receiver, 0n, AccountState.Frozen)],
         [system, { owner: SYSTEM_PROGRAM, data: new Uint8Array(0) }],
       ]),
     );
@@ -81,5 +95,31 @@ describe("the state of a payout's accounts (spec §4.3)", () => {
     expect(await readTokenState(rpc, frozen)).toBe("frozen");
     expect(await readTokenState(rpc, system)).toBe("closed");
     expect(await readTokenState(rpc, absent)).toBe("closed");
+  });
+
+  it("reads the vault and both parties' accounts of an ended session", async () => {
+    const rpc = rpcHolding(new Map([[vault, token(session, 30_000n, AccountState.Frozen)], [receiverToken, token(stored.receiver, 12n, AccountState.Frozen)]]));
+    expect(await readPayoutAccounts(rpc, session, stored)).toEqual({
+      vaultAddress: vault,
+      receiverToken,
+      refundTo,
+      vault: { amount: 30_000n, frozen: true },
+      receiver: "frozen",
+      refund: "closed",
+      held: { receiver: 12n, refund: 0n },
+      closer: { receiver: stored.receiver, refund: undefined },
+    });
+  });
+
+  it("names the close authority, when an account has one, as the only party that can close it", async () => {
+    const authority = await newAddress();
+    const rpc = rpcHolding(new Map([[vault, token(session, 30_000n)], [refundTo, token(stored.refundOwner, 0n, AccountState.Frozen, authority)]]));
+    expect((await readPayoutAccounts(rpc, session, stored)).closer).toEqual({ receiver: undefined, refund: authority });
+  });
+
+  it("refuses a session that is still running, and one whose vault is gone", async () => {
+    const rpc = rpcHolding(new Map());
+    await expect(readPayoutAccounts(rpc, session, { ...stored, endedAt: 0n })).rejects.toThrow(/has not ended/);
+    await expect(readPayoutAccounts(rpc, session, stored)).rejects.toThrow(/has no vault/);
   });
 });
