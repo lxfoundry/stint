@@ -1,4 +1,4 @@
-import { AccountState, TokenInstruction, identifyTokenInstruction } from "@solana-program/token";
+import { AccountState, TokenInstruction, identifyTokenInstruction, parseCloseAccountInstruction } from "@solana-program/token";
 import { generateKeyPairSigner, type Address, type Instruction, type KeyPairSigner } from "@solana/kit";
 import { STINT_PROGRAM_ADDRESS, StintInstruction, identifyStintInstruction, parseClaimInstruction } from "@lxfoundry/stint-program-client";
 import { USDC_DEVNET, associatedTokenAddress } from "@lxfoundry/stint-x402";
@@ -39,12 +39,22 @@ describe("finding the sessions that wait", () => {
     expect((await findWaitingSessions(rpc, wallet)).sort()).toEqual([refund, receiver, rent, all].sort());
     expect(await findWaitingSessions(rpc, await newAddress())).toEqual([]);
   });
+
+  it("leaves out the sessions in another token: anyone can open one that names the wallet, and have it pay for a worthless account", async () => {
+    const [wallet, mint, usdc, other] = [await newAddress(), await newAddress(), await newAddress(), await newAddress()];
+    const ended = { authority: await newAddress(), refundOwner: wallet, endedAt: ENDED_AT };
+    const rpc = accountsRpc(new Map([[usdc, await sessionAccount(ended)], [other, await sessionAccount({ ...ended, mint })]]));
+
+    expect(await findWaitingSessions(rpc, wallet)).toEqual([usdc]);
+    expect(await findWaitingSessions(rpc, wallet, mint)).toEqual([other]);
+  });
 });
 
 describe("planning a claim", () => {
   let buyer: KeyPairSigner;
   let seller: KeyPairSigner;
   let session: Address;
+  let rentPayer: Address;
   let accounts: Map<Address, { readonly owner: Address; readonly data: Uint8Array }>;
   const ata = (owner: Address) => associatedTokenAddress(owner, USDC_DEVNET.mint);
   const setToken = async (owner: Address, amount = 0n, state = AccountState.Initialized) => void accounts.set(await ata(owner), tokenAccount(owner, amount, state));
@@ -63,7 +73,9 @@ describe("planning a claim", () => {
   beforeEach(async () => {
     [buyer, seller, session] = [await generateKeyPairSigner(), await generateKeyPairSigner(), await newAddress()];
     accounts = new Map();
-    accounts.set(session, await sessionAccount({ authority: buyer.address, refundOwner: buyer.address, receiver: seller.address, endedAt: ENDED_AT }));
+    const stored = await sessionAccount({ authority: buyer.address, refundOwner: buyer.address, receiver: seller.address, endedAt: ENDED_AT });
+    rentPayer = stored.rentPayer;
+    accounts.set(session, stored);
     await setToken(session, 20_000n);
     await setToken(seller.address);
   });
@@ -85,7 +97,9 @@ describe("planning a claim", () => {
       { party: "buyer", owner: buyer.address, account: await ata(buyer.address), state: "closed", amount: 20_000n, deadline: ENDED_AT + 30n * DAY },
     ]);
     const { accounts: named } = parseClaimInstruction(planned.instructions[1] as never);
+    expect(planned.mint).toBe(USDC_DEVNET.mint);
     expect(named.session.address).toBe(session);
+    expect(named.rentPayer.address).toBe(rentPayer);
     expect(named.refundTo.address).toBe(await ata(buyer.address));
     expect(named.receiverToken.address).toBe(await ata(seller.address));
   });
@@ -118,6 +132,14 @@ describe("planning a claim", () => {
     const late = (await plan({ payer: stranger, wallet: seller.address, now: ENDED_AT + 365n * DAY }))!;
     expect(kinds(late.instructions)).toEqual(["Create", "Claim"]);
     expect(late.payouts).toMatchObject({ redirected: 20_000n, finished: true });
+  });
+
+  it("recreates the buyer's closed account too when that lets it take the seller's share past its deadline", async () => {
+    accounts.set(session, await sessionAccount({ authority: buyer.address, refundOwner: buyer.address, receiver: seller.address, endedAt: ENDED_AT, receiverWaiting: 20_000n }));
+    await setToken(seller.address, 0n, AccountState.Frozen);
+    const late = (await plan({ now: ENDED_AT + 365n * DAY }))!;
+    expect(kinds(late.instructions)).toEqual(["Create", "Claim"]);
+    expect(late.payouts).toMatchObject({ returned: 20_000n, finished: true });
   });
 
   it("names the account of a party that is owed nothing too: past the deadline, it can be what blocks the other's share", async () => {
@@ -156,6 +178,7 @@ describe("planning a claim", () => {
     await setToken(session, 30_000n);
     await setToken(buyer.address, 7n, AccountState.Frozen);
     const margin = ENDED_AT + 365n * DAY - DEADLINE_MARGIN_SECONDS;
+    expect(DEADLINE_MARGIN_SECONDS).toBeGreaterThanOrEqual(150n); // a transaction stays valid for over a minute
 
     const early = (await plan({ now: margin - 1n }))!;
     expect(early).toMatchObject({ forfeits: undefined, payouts: { amount: 10_000n, redirected: 0n } });
@@ -191,6 +214,21 @@ describe("planning a claim", () => {
     expect(kinds((await plan({ ...late, now: ENDED_AT + DAY }))!.instructions)).toEqual(["Create"]);
   });
 
+  it("gives no share to the other party for a wallet that has no part in the session: it may have meant to name its owner", async () => {
+    const stranger = await generateKeyPairSigner();
+    const late = { payer: stranger, now: ENDED_AT + 30n * DAY };
+    expect(await plan(late)).toMatchObject({ forfeits: "buyer", instructions: [], payouts: { redirected: 20_000n } });
+    expect(await plan({ ...late, wallet: buyer.address })).toMatchObject({ forfeits: undefined, payouts: { refunded: 20_000n, redirected: 0n } });
+
+    // The rent payer has its rent to recover, and the seller is the one paid.
+    expect(kinds((await plan({ ...late, wallet: rentPayer }))!.instructions)).toEqual(["Claim"]);
+    expect(kinds((await plan({ ...late, wallet: seller.address }))!.instructions)).toEqual(["Claim"]);
+
+    // Anyone may pay each party its own.
+    await setToken(buyer.address);
+    expect(kinds((await plan(late))!.instructions)).toEqual(["Claim"]);
+  });
+
   it("gives the remainder of a session that ran to its end no deadline but its end", async () => {
     accounts.set(session, await sessionAccount({ authority: buyer.address, refundOwner: buyer.address, receiver: seller.address, endedAt: 30n }));
     await setToken(session, 500n);
@@ -210,6 +248,7 @@ describe("planning a claim", () => {
     await setToken(buyer.address, 0n, AccountState.Frozen);
     const planned = (await plan({ replaceFrozen: true }))!;
     expect(kinds(planned.instructions)).toEqual(["CloseAccount", "Create", "Claim"]);
+    expect(parseCloseAccountInstruction(planned.instructions[0] as never).accounts.destination.address).toBe(buyer.address);
     expect(planned.payouts).toMatchObject({ refunded: 20_000n, finished: true });
   });
 

@@ -1,13 +1,13 @@
 import { parseArgs } from "node:util";
 import { fetchSysvarClock } from "@solana/sysvars";
 import { createNoopSigner, isAddress, type Address } from "@solana/kit";
-import { redactUrls } from "@lxfoundry/stint-x402";
+import { USDC_DEVNET, redactUrls } from "@lxfoundry/stint-x402";
 import { findWaitingSessions, planClaim, type ClaimPlan, type Party, type WaitingShare } from "./claim.js";
 import { DEVNET_GENESIS_HASH, describeFailure, readKeypair, type CommandDeps } from "./command.js";
 
 const USAGE = [
   "stint claim --keypair <keypair file> [--wallet <address>] [--session <address>] [--list] [--replace-frozen]",
-  "Pays what a closed session still owes, because a token account was closed or frozen. The keypair pays the fee, and the deposit of an account created again.",
+  "Pays the devnet USDC that a closed session still owes, because a token account was closed or frozen. The keypair pays the fee, and the deposit of an account created again.",
   "--wallet: the buyer, the seller or the rent payer to claim for; by default the keypair's own address.",
   "--list: prints what waits, and sends nothing. With --wallet, it needs no --keypair.",
   "--replace-frozen: closes the keypair's own frozen account, which must be empty, and creates it again, in the claim's transaction.",
@@ -59,7 +59,7 @@ function describePaid({ payouts }: ClaimPlan): string {
 /**
  * `stint claim` (spec §9.8): collects what waits in the ended sessions of a wallet. Devnet only, as `stint allowance`:
  * it checks the node's genesis hash before it sends anything. It never sends a claim that could pay the share of the
- * wallet, or of the keypair, to the other party. Each session is a transaction of its own; one that fails is
+ * wallet, or of the keypair, to the other party, nor anyone's for a wallet that has no part in the session. Each session is a transaction of its own; one that fails is
  * reported, and the others still go. Returns the exit code: 1 when a claim failed, 0 otherwise.
  */
 export async function runClaimCommand(argv: readonly string[], deps: CommandDeps): Promise<number> {
@@ -129,12 +129,17 @@ export async function runClaimCommand(argv: readonly string[], deps: CommandDeps
           deps.print(`nothing waits in session ${session}: it is still running, everything has been paid, or no session was ever at this address`);
           continue;
         }
+        // Only --session can name one. Its amounts mean nothing to the wallet, and its claim would have it pay for an account of that token.
+        if (plan.mint !== USDC_DEVNET.mint) throw new Error(`the session is in another token, ${plan.mint}: this command claims devnet USDC only`);
         if (values.list || plan.instructions.length === 0) {
           deps.print(`waiting: session ${session}`);
           for (const share of plan.shares) deps.print(describeShare(share, plan, now, share.owner === wallet || share.owner === payer.address));
           if (plan.forfeits !== undefined) {
             const what = plan.vaultFrozen ? "creating the account again" : "a claim sent now";
-            deps.print(`  ${what} could pay the ${plan.forfeits}'s share to the ${otherParty(plan.forfeits)}: this command does not send it`);
+            const { owner } = plan.accounts[plan.forfeits];
+            // Somebody who has no part in the session may have meant to collect the share for its owner.
+            const instead = owner === wallet || owner === payer.address ? "" : `. To claim for the ${plan.forfeits}, give --wallet ${owner}`;
+            deps.print(`  ${what} could pay the ${plan.forfeits}'s share to the ${otherParty(plan.forfeits)}: this command does not send it${instead}`);
           }
           printNotReplaced(plan);
           continue;

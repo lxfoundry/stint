@@ -25,10 +25,11 @@ import {
   type Payouts,
   type TokenState,
 } from "@lxfoundry/stint-program-client";
-import { claimInstruction, readPayoutAccounts } from "@lxfoundry/stint-x402";
+import { USDC_DEVNET, claimInstruction, readPayoutAccounts } from "@lxfoundry/stint-x402";
 import { SESSION_REFUND_OWNER_OFFSET, isClosedAddress, isSession } from "./owner-close.js";
 
-/** Where a session account stores `receiver` and `rent_payer` (`programs/stint/src/state.rs`). */
+/** Where a session account stores `mint`, `receiver` and `rent_payer` (`programs/stint/src/state.rs`). */
+export const SESSION_MINT_OFFSET = 50n;
 export const SESSION_RECEIVER_OFFSET = 82n;
 export const SESSION_RENT_PAYER_OFFSET = 178n;
 
@@ -36,8 +37,12 @@ export const SESSION_RENT_PAYER_OFFSET = 178n;
  * The sessions that have ended while a share still waits, and in which `wallet` is the refund owner, the receiver or the
  * rent payer (spec §4.3). Read at `confirmed`, from the program's accounts, which some providers' free tiers refuse to
  * list.
+ *
+ * Only those in `mint`, devnet USDC by default. The program takes any token, so anyone can open and close a session in a
+ * worthless one that names this wallet: a claim would make the wallet pay for an account of that token, and return the
+ * opener's rent.
  */
-export async function findWaitingSessions(rpc: Rpc<SolanaRpcApi>, wallet: Address): Promise<Address[]> {
+export async function findWaitingSessions(rpc: Rpc<SolanaRpcApi>, wallet: Address, mint: Address = USDC_DEVNET.mint): Promise<Address[]> {
   const base58 = (value: string) => value as Base58EncodedBytes;
   const decoder = getSessionDecoder();
   const base64 = getBase64Encoder();
@@ -51,6 +56,8 @@ export async function findWaitingSessions(rpc: Rpc<SolanaRpcApi>, wallet: Addres
           { dataSize: BigInt(getSessionSize()) },
           { memcmp: { offset: 0n, bytes: base58(getBase58Decoder().decode(SESSION_DISCRIMINATOR)), encoding: "base58" } },
           { memcmp: { offset, bytes: base58(wallet), encoding: "base58" } },
+          // The fourth filter is the last one a node accepts: whether the session has ended is read from the answer.
+          { memcmp: { offset: SESSION_MINT_OFFSET, bytes: base58(mint), encoding: "base58" } },
         ],
       })
       .send();
@@ -90,6 +97,8 @@ export interface WaitingShare extends PartyAccount {
 /** What can be done now for an ended session: `instructions` is empty when there is nothing to send. */
 export interface ClaimPlan {
   readonly session: Address;
+  /** The session's token, which the amounts are in. Anyone can open a session in a worthless one: check it before sending. */
+  readonly mint: Address;
   readonly shares: readonly WaitingShare[];
   /** Both parties' accounts, also of one that is owed nothing: past a deadline, the other party's can be what blocks a share. */
   readonly accounts: Readonly<Record<Party, PartyAccount>>;
@@ -102,8 +111,9 @@ export interface ClaimPlan {
    */
   readonly instructions: readonly Instruction[];
   /**
-   * Whose share could go to the other party if what can be done now were sent, when that party is the wallet or the payer: its
-   * deadline has passed, or is less than `DEADLINE_MARGIN_SECONDS` away. `instructions` is then empty.
+   * Whose share could go to the other party if what can be done now were sent, when that party is the wallet or the payer, or
+   * when the wallet has no part in the session: its deadline has passed, or is less than `DEADLINE_MARGIN_SECONDS` away.
+   * `instructions` is then empty.
    */
   readonly forfeits: Party | undefined;
   /** Why the wallet's frozen account is not replaced. */
@@ -129,7 +139,8 @@ export interface ClaimOptions {
  *
  * A claim pays whoever the program says, so one that lands past a deadline can pay a share to the other party. The plan never
  * risks the wallet's own share, nor the payer's, who may name the other party as the wallet: it has no instructions from
- * `DEADLINE_MARGIN_SECONDS` before the deadline on, and says so (`forfeits`).
+ * `DEADLINE_MARGIN_SECONDS` before the deadline on, and says so (`forfeits`). Nor does it risk anyone's for a wallet that is
+ * neither party nor the rent payer: whoever helps to collect a share names its owner as the wallet.
  *
  * The instructions belong in one transaction. With the wallet's account closed or replaced in a transaction of its own, a
  * claim that lands before the next one finds it closed, and past the deadline pays its share to the other party.
@@ -194,10 +205,12 @@ export async function planClaim(rpc: Rpc<SolanaRpcApi>, options: ClaimOptions): 
   // Judged as late as the claim could land: once the other party can be paid a share, it always can, so this covers `now` too.
   // And as if the vault were thawed: an account created while it is frozen can be paid by anyone's claim after the thaw.
   const latest = payoutsWith(becomes, now + DEADLINE_MARGIN_SECONDS, { ...accounts.vault, frozen: false });
-  const lost = shares.find(({ party, owner }) => (owner === wallet || owner === payer.address) && (party === "buyer" ? latest.redirected : latest.returned) > 0n);
+  const outsider = side === undefined && wallet !== stored.rentPayer;
+  const lost = shares.find(({ party, owner }) => (outsider || owner === wallet || owner === payer.address) && (party === "buyer" ? latest.redirected : latest.returned) > 0n);
   const forfeits = possible.length > 0 ? lost?.party : undefined;
   return {
     session,
+    mint: stored.mint,
     shares,
     accounts: parties,
     vaultFrozen: accounts.vault.frozen,

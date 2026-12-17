@@ -216,6 +216,83 @@ describe("stint claim (spec §9.8)", () => {
       `nothing waits any more in session ${session}: the claim reported an error, but it landed, or another one did`,
       "Check that the share arrived: past its deadline, another claim can have paid it to the other party",
     ]);
+    expect(output()).toContain("has no delegate"); // the claim that landed created the account again
+  });
+
+  it("fails with the claim's own error, and says nothing else, when the share still waits", async () => {
+    const session = await addWaiting();
+    const send = async () => {
+      throw new Error("insufficient funds for rent");
+    };
+
+    expect(await run(["--keypair", "/k/buyer.json"], { send })).toBe(1);
+    expect(printed).toEqual([`session ${session}:`, expect.stringContaining("insufficient funds for rent")]);
+  });
+
+  it("does not take a session that it cannot read after a failed claim for one that is paid", async () => {
+    const session = await addWaiting();
+    const base = accountsRpc(accounts);
+    let down = false;
+    const rpc = {
+      ...base,
+      getAccountInfo: (...args: Parameters<typeof base.getAccountInfo>) =>
+        down ? { send: async () => Promise.reject(new Error("the node is down")) } : base.getAccountInfo(...args),
+    } as unknown as Rpc<SolanaRpcApi>;
+    const send = async () => {
+      down = true;
+      throw new Error("the claim was refused");
+    };
+
+    expect(await run(["--keypair", "/k/buyer.json"], { rpc, send })).toBe(1);
+    expect(printed).toEqual([`session ${session}:`, expect.stringContaining("the claim was refused")]);
+  });
+
+  it("fails when the account could not be created again while the vault was frozen, though the other share has been paid since", async () => {
+    const session = await newAddress();
+    const buyer = await newAddress();
+    accounts.set(session, await sessionAccount({ authority: await newAddress(), refundOwner: buyer, receiver: key.address, startedAt: ENDED_AT - 10n, endedAt: ENDED_AT, receiverWaiting: 10_000n }));
+    await setToken(session, 30_000n, AccountState.Frozen);
+    await setToken(buyer); // the seller's own account, the wallet's, is closed
+    const send = async () => {
+      await setToken(session, 10_000n); // thawed, and somebody else's claim has paid the buyer
+      throw new Error("insufficient funds for rent");
+    };
+
+    expect(await run(["--keypair", "/k/seller.json"], { send })).toBe(1);
+    expect(output()).toContain("insufficient funds for rent");
+    expect(output()).not.toContain("it landed");
+  });
+
+  it("claims only USDC: it finds no session in another token, and refuses one that --session names", async () => {
+    const session = await newAddress();
+    const mint = await newAddress();
+    accounts.set(session, await sessionAccount({ authority: await newAddress(), refundOwner: key.address, mint, startedAt: ENDED_AT - 10n, endedAt: ENDED_AT }));
+    accounts.set(await associatedTokenAddress(session, mint), tokenAccount(session, 20_000n));
+
+    expect(await run(["--keypair", "/k/buyer.json"])).toBe(0);
+    expect(printed).toEqual([`nothing waits for ${key.address}`]);
+
+    for (const more of [[], ["--list"]]) {
+      printed = [];
+      expect(await run(["--keypair", "/k/buyer.json", "--session", session, ...more])).toBe(1);
+      expect(output()).toContain(`the session is in another token, ${mint}: this command claims devnet USDC only`);
+      expect(output()).not.toContain("base units");
+    }
+    expect(sent).toEqual([]);
+  });
+
+  it("names the --wallet to give when a wallet with no part in the session would give the share to the other party", async () => {
+    const session = await addWaiting();
+    const owner = key.address;
+    key = await keyFile(); // somebody who helps, and forgets --wallet
+    setClock(ENDED_AT + 31n * DAY);
+
+    expect(await run(["--keypair", "/k/friend.json", "--session", session])).toBe(0);
+    expect(sent).toEqual([]);
+    expect(output()).toContain(`a claim sent now could pay the buyer's share to the seller: this command does not send it. To claim for the buyer, give --wallet ${owner}`);
+
+    expect(await run(["--keypair", "/k/friend.json", "--session", session, "--wallet", owner])).toBe(0);
+    expect(output()).toContain("20000 base units to the buyer");
   });
 
   it("says which share no longer waits after a claim that reported an error, when the other one still does", async () => {

@@ -3,12 +3,13 @@ import { generateKeyPairSigner, type Address } from "@solana/kit";
 import { STINT_PROGRAM_ADDRESS, getSessionEncoder } from "@lxfoundry/stint-program-client";
 import { USDC_DEVNET } from "@lxfoundry/stint-x402";
 
-/** A session account as the program stores it (spec §4.1): 30 s at 1,000 per second, in devnet USDC, with fresh keys for the rest. */
+/** A session account as the program stores it (spec §4.1): 30 s at 1,000 per second, in devnet USDC by default, with fresh keys for the rest. */
 export async function sessionAccount(fields: {
   readonly authority: Address;
   readonly refundOwner: Address;
   readonly receiver?: Address;
   readonly rentPayer?: Address;
+  readonly mint?: Address;
   /** Unix seconds. Default: 0, so paid until 30. */
   readonly startedAt?: bigint;
   /** Unix seconds: a close has ended the session, and something waits. Default: it is running. */
@@ -23,7 +24,7 @@ export async function sessionAccount(fields: {
       bump: 255,
       authority: fields.authority,
       seed: 1n,
-      mint: USDC_DEVNET.mint,
+      mint: fields.mint ?? USDC_DEVNET.mint,
       receiver,
       receiverAuthorizer: (await generateKeyPairSigner()).address,
       refundOwner: fields.refundOwner,
