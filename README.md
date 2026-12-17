@@ -132,9 +132,10 @@ built.
 
 A close always ends the session, and the charge stops there. If a party's USDC account is closed or frozen at that
 moment, the other party is paid at once, and the first one's share waits in the program: the answer to the close says how
-much, and until when. The program's `claim`, which anyone may send, pays it once the account can receive it. After 30
-days for a closed account, or a year for a frozen one, a claim can pay the share to the other party, so that a share
-nobody comes back for does not lock the session's accounts for ever.
+much, and until when. Its owner collects it once the account can receive it, with `pnpm stint claim` ([Claiming what
+waits](#claiming-what-waits)). After 30 days for a closed account, or a year for a frozen one, the other party can claim
+the share too, so that a share nobody comes back for does not lock the session's accounts for ever. The facilitator
+recovers its rent the same way: once a day, it claims on the ended sessions whose accounts that closes.
 
 ### Before a production release
 
@@ -144,7 +145,6 @@ the [Production release](https://github.com/lxfoundry/stint/milestone/1) milesto
 
 | Area | What is missing | Scenario | Issue |
 |---|---|---|---|
-| Account edge cases | A command that claims what a close left waiting, and the facilitator's recovery of its rent | — | [#34](https://github.com/lxfoundry/stint/issues/34) |
 | Scale and restarts | Run a seller's gate as several instances | 11 | [#35](https://github.com/lxfoundry/stint/issues/35) |
 | Scale and restarts | Restore a gate's sessions and timers after a restart | 23 | [#36](https://github.com/lxfoundry/stint/issues/36) |
 | Scale and restarts | A client state store, and recovery of leftover sessions at start-up | 29 | [#37](https://github.com/lxfoundry/stint/issues/37) |
@@ -180,6 +180,7 @@ The toolchain is pinned in `CLAUDE.md` (section "Toolchain") and checked by
     pnpm e2e:devnet funds                     # the address to fund for it, and what that address holds
     pnpm e2e:devnet clean                     # the clean-up alone
     pnpm stint allowance grant|status|revoke|close  # an owner's allowance for an agent (see Allowance funding)
+    pnpm stint claim                          # what a closed session still owes (see Claiming what waits)
 
 The end-to-end report is written to `e2e/report/report.md`; after a run with `--only`, it lists only the
 scenarios named.
@@ -292,6 +293,33 @@ What an owner needs to know:
 [An agent funded by an allowance](docs/live-demo-allowance.md) runs it step by step against the hosted seller. The agent
 runs in Claude Desktop, with the allowance extension, or in Claude Code; the owner grants from a terminal with the
 repository in both cases.
+
+## Claiming what waits
+
+A session's close pays the seller's USDC account and the account the deposit came from. If one of them is closed or
+frozen, its owner's share waits in the program. The owner, or anyone for it, collects the share from the repository root
+(inside WSL on Windows). The node and the keypair's path are given as for `stint allowance`, and the command works on
+devnet only:
+
+    export STINT_RPC_URL=https://api.devnet.solana.com
+    pnpm stint claim --list --wallet <address>                           # what waits, why, and until when; needs no key
+    pnpm stint claim --keypair "$HOME/.config/stint/owner.json"          # collects it
+    pnpm stint claim --keypair "$HOME/.config/stint/payer.json" --wallet <address>   # pays for another wallet's claim
+
+- The keypair pays the fee. If the wallet's account is closed, the same transaction creates it again, and the keypair
+  pays its rent deposit too. Whoever pays, the share goes to the wallet it is owed to.
+- An account that is created again has no delegate, so it no longer funds agents' allowances. To restore them, revoke each
+  one, the last with `--close-authority`, then grant them again (see [Allowance funding](#allowance-funding)).
+- The command finds the sessions by listing the program's accounts, which some providers' free tiers refuse:
+  `--session <address>` names one instead.
+- A frozen account is thawed by the token's issuer, and only by it. If yours is frozen and empty, `--replace-frozen`
+  closes it, creates it again and claims, in one transaction. Do not close it yourself first: while the account is
+  closed, its share falls under the 30-day deadline, and past it the other party could claim the share before you do.
+- If the session's own vault is frozen, nothing can be paid until the token's issuer thaws it, but the deadlines still
+  run. The command then only creates your closed account again: with an account that can receive, your share has no
+  deadline.
+- Past the deadline of an account that cannot receive, anyone's claim pays the other party. The command does not send
+  that one for you: it says what can still be done.
 
 ## Examples: a seller deployment, and a session in Claude Desktop
 

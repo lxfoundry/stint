@@ -65,8 +65,8 @@ instruction gets its tests in the stage that adds it:
 | 9 | `close`: always ends the session, and leaves in the vault what cannot be paid; `claim`: pays what waits, to the other party after a deadline; `top_up`: refused on an ended session |
 | [owner-close.md](owner-close.md) | `close` (`Standard`): the refund owner as a closer before `paid_until` |
 
-The spec gives `claim` no off-chain caller. Stage 4 adds the instruction and its program-client
-function, and no automatic caller.
+Stage 4 adds `claim` and its program-client function, and no off-chain caller. Its callers come in
+stage 9, for ended sessions: `stint claim`, and the facilitator's recovery of its rent.
 
 ## Conventions for every plan
 

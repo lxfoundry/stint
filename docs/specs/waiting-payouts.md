@@ -1,9 +1,7 @@
 # Waiting payouts: a close that always ends the session
 
-**Status: agreed, and built in part.** The program, the facilitator, the gate and the client do what it says. Two things
-are not built yet: the `stint claim` command (section 5), with what points to it, and the facilitator's recovery of its
-rent (section 5.1).
-[stint-system.md](stint-system.md) is the reference; facts cited as (S1) to (S16) are those of its section 2.
+**Status: built.** [stint-system.md](stint-system.md) is the reference for what it does; this document keeps the reasons
+and the alternatives. Facts cited as (S1) to (S16) are those of that specification's section 2.
 
 It answers three issues with one change to the program: a frozen account
 ([#34](https://github.com/lxfoundry/stint/issues/34)), the time that keeps running while a close is blocked
