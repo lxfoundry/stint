@@ -1,7 +1,8 @@
 # Waiting payouts: a close that always ends the session
 
 **Status: agreed, and built in part.** The program, the facilitator, the gate and the client do what it says. Two things
-are not built yet: the `stint claim` command (section 5), and the facilitator's recovery of its rent (section 5.1).
+are not built yet: the `stint claim` command (section 5), with what points to it, and the facilitator's recovery of its
+rent (section 5.1).
 [stint-system.md](stint-system.md) is the reference; facts cited as (S1) to (S16) are those of its section 2.
 
 It answers three issues with one change to the program: a frozen account
@@ -138,7 +139,8 @@ address of a session whose payouts still wait, since the account exists.
 
 **Events.** `Closed` gains `receiver_waiting` and `refund_waiting`, both 0 in the usual case, and `waits_until`, which is
 `at + closed_claim_seconds`: the earliest moment at which a share can go to the other party, whatever the account's state
-becomes. It is emitted once per session, by the close that ends it. `Claimed` gains `refunded` (the buyer's share, paid to
+becomes. The buyer's share of a session that ended at or after `paid_until` is the exception: it has no deadline
+(section 3.2). It is emitted once per session, by the close that ends it. `Claimed` gains `refunded` (the buyer's share, paid to
 the buyer), `redirected` (the buyer's share, paid to the receiver), `returned` (the receiver's share, paid to the buyer)
 and `finished` (the accounts are closed).
 

@@ -65,7 +65,10 @@ export type ClosedEvent = {
   receiverWaiting: bigint;
   /** The buyer's share that waits in the vault, for the same reason. */
   refundWaiting: bigint;
-  /** `at` plus the shortest deadline: until then, a share that waits can only be paid to its owner. */
+  /**
+   * `at` plus the shortest deadline: until then, a share that waits can only be paid to its owner. The exception is the
+   * buyer's share of a session that ended at or after `paid_until`, which has no deadline.
+   */
   waitsUntil: bigint;
 };
 
@@ -87,7 +90,10 @@ export type ClosedEventArgs = {
   receiverWaiting: number | bigint;
   /** The buyer's share that waits in the vault, for the same reason. */
   refundWaiting: number | bigint;
-  /** `at` plus the shortest deadline: until then, a share that waits can only be paid to its owner. */
+  /**
+   * `at` plus the shortest deadline: until then, a share that waits can only be paid to its owner. The exception is the
+   * buyer's share of a session that ended at or after `paid_until`, which has no deadline.
+   */
   waitsUntil: number | bigint;
 };
 

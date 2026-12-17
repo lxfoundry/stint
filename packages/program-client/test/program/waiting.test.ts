@@ -408,6 +408,23 @@ describe("payouts that wait", () => {
     });
   });
 
+  it("pays both shares to the one account of a wallet that is buyer and seller at once, or keeps both for it", async () => {
+    const { session, vault, sent } = await fixture.open({ authority: buyer, deposit: 30_000n, receiver: buyer.signer.address });
+    expect(sent.ok, sent.logs.join("\n")).toBe(true);
+    await send(buyer.token, buyer, (await fixture.wallet(0n)).token, fixture.tokenAmount(buyer.token)!);
+    await put(buyer.token, "closed");
+    expect(await close(session, 8n)).toMatchObject({ owed: 8_000n, receiverWaiting: 8_000n, refunded: 0n, refundWaiting: 22_000n });
+
+    // Past the deadline there is no other party whose account could take a share.
+    fixture.setNow(startedAt + 8n + CLOSED_CLAIM);
+    expect((await fixture.claim({ session })).ok).toBe(false);
+
+    await restore(buyer, "closed");
+    expect(await claim(session)).toMatchObject({ amount: 8_000n, refunded: 22_000n, redirected: 0n, returned: 0n, finished: true });
+    expect(fixture.tokenAmount(buyer.token)).toBe(30_000n);
+    expectFinished(session, vault);
+  });
+
   it("keeps its address while a share waits: an open with the same seed fails and changes nothing", async () => {
     const first = await fixture.open({ authority: buyer, deposit: 30_000n, seed: 7n });
     await fixture.freeze(fixture.seller.token);
