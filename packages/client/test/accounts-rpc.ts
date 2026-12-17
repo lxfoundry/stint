@@ -28,7 +28,8 @@ function passes(account: Account, filter: Filter): boolean {
 }
 
 /**
- * A node that answers `getAccountInfo` from `accounts`, as `fetchEncodedAccount` reads them, `getProgramAccounts` with its
+ * A node that answers `getAccountInfo` and `getMultipleAccounts` from `accounts`, as `fetchEncodedAccount` and
+ * `fetchEncodedAccounts` read them, `getProgramAccounts` with its
  * `dataSize` and base58 `memcmp` filters, and `getGenesisHash`.
  */
 export function accountsRpc(accounts: ReadonlyMap<Address, Account>, options: { readonly genesis?: string } = {}): Rpc<SolanaRpcApi> {
@@ -38,6 +39,14 @@ export function accountsRpc(accounts: ReadonlyMap<Address, Account>, options: { 
       return { value: account ? encoded(account) : null };
     },
   });
+  const getMultipleAccounts = (targets: readonly Address[]) => ({
+    send: async () => ({
+      value: targets.map((target) => {
+        const account = accounts.get(target);
+        return account ? encoded(account) : null;
+      }),
+    }),
+  });
   const getProgramAccounts = (program: Address, config: { readonly filters?: readonly Filter[] } = {}) => ({
     send: async () =>
       [...accounts]
@@ -45,5 +54,5 @@ export function accountsRpc(accounts: ReadonlyMap<Address, Account>, options: { 
         .map(([pubkey, account]) => ({ pubkey, account: encoded(account) })),
   });
   const getGenesisHash = () => ({ send: async () => options.genesis ?? DEVNET });
-  return { getAccountInfo, getProgramAccounts, getGenesisHash } as unknown as Rpc<SolanaRpcApi>;
+  return { getAccountInfo, getMultipleAccounts, getProgramAccounts, getGenesisHash } as unknown as Rpc<SolanaRpcApi>;
 }

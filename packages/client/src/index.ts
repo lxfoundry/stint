@@ -33,5 +33,6 @@ export {
   type TopUpOutput,
   type WaitingOutput,
 } from "./tools.js";
+export { findWaitingSessions, planClaim, type ClaimOptions, type ClaimPlan, type PartyAccount, type WaitingShare } from "./claim.js";
 export { OwnerCloseError, findOwnerSessions, ownerCloseInstruction } from "./owner-close.js";
 export { sendInstructions } from "./send.js";

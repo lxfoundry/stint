@@ -61,12 +61,12 @@ type ExistingAccount = Extract<MaybeEncodedAccount, { readonly exists: true }>;
  * Whether `account` is what a close leaves at a session's address: no account, or, once lamports are sent there (S12), an
  * account of the System Program with no data.
  */
-function isClosedAddress(account: MaybeEncodedAccount): boolean {
+export function isClosedAddress(account: MaybeEncodedAccount): boolean {
   return !account.exists || (account.programAddress === SYSTEM_PROGRAM_ADDRESS && account.data.length === 0);
 }
 
 /** Whether `account` holds a session, running or ended: an account of the program with a session's bytes. */
-function isSession(account: ExistingAccount): boolean {
+export function isSession(account: ExistingAccount): boolean {
   return account.programAddress === STINT_PROGRAM_ADDRESS && isSessionData(account.data);
 }
 
