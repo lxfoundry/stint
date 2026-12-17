@@ -26,9 +26,9 @@ import {
   identifyStintInstruction,
 } from "@lxfoundry/stint-program-client";
 import { associatedTokenAddress, inspectTransaction, type InspectedTransaction } from "@lxfoundry/stint-x402";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { KoraClient } from "../src/kora.js";
-import { createSweeper } from "../src/sweeper.js";
+import { RECOVER_RETRY_MS, createSweeper } from "../src/sweeper.js";
 import type { FacilitatorContext } from "../src/verify.js";
 
 /** A refusal by the node at preflight, as `@solana/kit` reports it: the program's error is its cause. */
@@ -713,6 +713,43 @@ describe("the sweeper (spec §6.4)", () => {
       await sweep.stop();
 
       expect(JSON.stringify(logs)).not.toContain("secret-key");
+    });
+
+    it("tries a pass that failed again after RECOVER_RETRY_MS, not a day later", async () => {
+      let shift = 0;
+      const real = performance.now.bind(performance);
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => real() + shift);
+      const recovered = () => fake.node.listings.filter(({ config }) => config.filters.length === 3).length;
+      const sweeps = () => fake.node.listings.length - recovered();
+      fake.node.listingError = "HTTP error (429): rate limited";
+      const sweep = sweeper();
+      try {
+        sweep.start(10); // a day between passes
+        await until(() => sweeps() >= 5, "five sweeps");
+        expect(recovered()).toBe(1);
+
+        fake.node.listingError = undefined;
+        shift = RECOVER_RETRY_MS;
+        await until(() => recovered() === 2, "the second pass");
+
+        // That one succeeded: the next is a day away.
+        const before = sweeps();
+        shift = 3 * RECOVER_RETRY_MS;
+        await until(() => sweeps() >= before + 5, "five more sweeps");
+        expect(recovered()).toBe(2);
+      } finally {
+        await sweep.stop();
+        clock.mockRestore();
+      }
+    });
+
+    it("reports a session it cannot read without the URL's secret", async () => {
+      const session = await addEnded();
+      fake.node.readError = "HTTP error (500) from https://rpc.example/v2/secret-key";
+
+      const { failed } = await sweeper(() => endedMs + 1_000).recoverOnce();
+      expect(failed).toEqual([{ session, error: expect.stringContaining("HTTP error (500)") }]);
+      expect(JSON.stringify([failed, logs])).not.toContain("secret-key");
     });
   });
 });

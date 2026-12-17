@@ -69,7 +69,7 @@ export interface Sweeper {
   recoverOnce(): Promise<RecoverReport>;
   /**
    * Sweeps every `intervalMs` from now on, the first sweep one interval from now, and recovers rent on the first tick and
-   * then on the first one `recoverIntervalMs` after each pass. The timer does not keep the process alive, and no tick
+   * then on the first one `recoverIntervalMs` after each pass, or `RECOVER_RETRY_MS` after one that failed. The timer does not keep the process alive, and no tick
    * throws: a failed pass is logged.
    */
   start(intervalMs: number, recoverIntervalMs?: number): void;
@@ -82,6 +82,8 @@ export interface Sweeper {
 
 export const DEFAULT_SWEEP_INTERVAL_MS = 30_000;
 export const DEFAULT_RECOVER_INTERVAL_MS = 24 * 60 * 60_000;
+/** How long after a pass that failed as a whole, such as one whose listing was refused, the next one runs, if that is sooner than the interval. */
+export const RECOVER_RETRY_MS = 60 * 60_000;
 
 /**
  * Where a session account stores `rent_payer`: discriminator 8, version 1, bump 1, authority 32, seed 8, mint 32,
@@ -309,9 +311,15 @@ export function createSweeper(deps: SweeperDeps): Sweeper {
       sweepOnce().catch((error: unknown) => record({ event: "sweep_error", error: redactUrls(message(error)) }));
       // On its own, not after the sweep: a long list of sessions to claim on must not delay the closes.
       if (performance.now() < recoverAt || recovering) return;
-      recoverOnce()
-        .catch((error: unknown) => record({ event: "recover_error", error: redactUrls(message(error)) }))
-        .finally(() => (recoverAt = performance.now() + recoverIntervalMs));
+      void recoverOnce()
+        .then(
+          () => recoverIntervalMs,
+          (error: unknown) => {
+            record({ event: "recover_error", error: redactUrls(message(error)) });
+            return Math.min(recoverIntervalMs, RECOVER_RETRY_MS);
+          },
+        )
+        .then((wait) => (recoverAt = performance.now() + wait));
     }, intervalMs);
     timer.unref();
   }
