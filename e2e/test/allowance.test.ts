@@ -1,4 +1,4 @@
-import { fetchToken } from "@solana-program/token";
+import { fetchToken, getCloseAccountInstruction, getCreateAssociatedTokenIdempotentInstruction } from "@solana-program/token";
 import { generateKeyPairSigner, isNone, isSome, type Address, type Rpc, type SolanaRpcApi } from "@solana/kit";
 import { fetchSysvarClock } from "@solana/sysvars";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -7,6 +7,7 @@ import {
   fetchMaybeRecurringDelegation,
   fetchMaybeSubscriptionAuthority,
   grantInstructions,
+  revokeInstructions,
 } from "@lxfoundry/stint-subscriptions-client";
 import type { RetryOptions } from "@lxfoundry/stint-x402";
 import { revokeHeldAllowances } from "../src/devnet/allowances.js";
@@ -125,6 +126,47 @@ describe("allowances on the local network (spec §10.1, §12.3)", () => {
     const revoked = (await fetchToken(rpc, grant.owner.usdcAccount, { commitment: "confirmed" })).data;
     expect(isNone(revoked.delegate)).toBe(true);
     expect(revoked.delegatedAmount).toBe(0n);
+  });
+
+  it("loses the owner's allowances with its USDC account, and restores them once each is revoked, the last with the authority", async () => {
+    const rpc = chain.network.rpc;
+    const owner = (await newBuyer(rpc, chain.keys.mintAuthority.signer, 0n)).signer;
+    fundSol(chain.network, owner.address, 1);
+    await waitForNewSlot(rpc);
+    const agents = [(await generateKeyPairSigner()).address, (await generateKeyPairSigner()).address] as const;
+    const pair = (agent: Address) => ({ owner: owner.address, agent });
+    const { ownerToken, subscriptionAuthority } = await allowanceAccounts({ ...pair(agents[0]), mint: USDC_DEVNET_MINT, nonce: 0n });
+    // As `stint allowance grant` builds it.
+    const grant = async (agent: Address) => {
+      const authority = await fetchMaybeSubscriptionAuthority(rpc, subscriptionAuthority, { commitment: "confirmed" });
+      const { unixTimestamp } = await fetchSysvarClock(rpc, { commitment: "confirmed" });
+      const terms = { owner, agent, mint: USDC_DEVNET_MINT, perPeriod: 50_000n, periodSeconds: 3_600n, expiresAt: BigInt(unixTimestamp) + 3_600n, nonce: 0n };
+      await sendInstructions(rpc, owner, await grantInstructions({ ...terms, ...(authority.exists ? { existingInitId: authority.data.initId } : {}) }));
+    };
+    const revoke = async (agent: Address, closeAuthority?: { subscriptionAuthority: Address; ownerToken: Address; mint: Address }) =>
+      sendInstructions(rpc, owner, revokeInstructions({ owner, delegation: await delegationOf(pair(agent)), ...(closeAuthority ? { closeAuthority } : {}) }));
+    const delegate = async () => {
+      const found = (await fetchToken(rpc, ownerToken, { commitment: "confirmed" })).data.delegate;
+      return isSome(found) ? found.value : undefined;
+    };
+    for (const agent of agents) await grant(agent);
+    expect(await delegate()).toBe(subscriptionAuthority);
+
+    await sendInstructions(rpc, owner, [
+      getCloseAccountInstruction({ account: ownerToken, destination: owner.address, owner }),
+      getCreateAssociatedTokenIdempotentInstruction({ payer: owner, ata: ownerToken, owner: owner.address, mint: USDC_DEVNET_MINT }),
+    ]);
+    expect(await delegate()).toBeUndefined();
+    await expect(grant(agents[0])).rejects.toThrow();
+
+    await revoke(agents[0]);
+    await revoke(agents[1], { subscriptionAuthority, ownerToken, mint: USDC_DEVNET_MINT });
+    for (const agent of agents) await grant(agent);
+
+    expect(await delegate()).toBe(subscriptionAuthority);
+    for (const agent of agents) {
+      expect((await fetchMaybeRecurringDelegation(rpc, await delegationOf(pair(agent)), { commitment: "confirmed" })).exists).toBe(true);
+    }
   });
 
   it("finds and revokes what a held key granted, as the devnet clean-up does", async () => {

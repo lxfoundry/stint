@@ -1546,8 +1546,9 @@ pays, the money goes to the accounts fixed at open (section 4.3). The facilitato
   shares does not, the command says that, and not that the wallet was paid: past its deadline, the share may have gone to
   the other party.
 - **An account that is created again has no delegate,** so it no longer funds an allowance (section 10.1). The command says
-  so, and how to restore the allowance: revoke it with `--close-authority`, then grant it again. A grant alone does not set
-  the approval while the owner's Subscription Authority exists.
+  so, and how to restore the allowances: revoke each one, the last with `--close-authority`, then grant them again. A grant
+  alone does not set the approval while the owner's Subscription Authority exists, and is refused while the agent's
+  delegation does.
 - **`--replace-frozen`** closes the wallet's own frozen account, creates it again and claims, in one transaction, as
   section 4.3 requires. It needs the wallet's own keypair and an empty account with no other close authority. It is never done
   without the option, since it takes the account out of a freeze.
