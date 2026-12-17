@@ -555,6 +555,13 @@ describe("verifyPayment (spec §5.4)", () => {
       expect(node.simulated).toBe(0);
     });
 
+    it("refuses as unknown_session a top-up the program refuses because a close ended the session since it was read", async () => {
+      await withSession();
+      // 6010 is the program's SessionEnded.
+      node.simulation = { err: { InstructionError: [1n, { Custom: 6010n }] }, logs: ["Program log: AnchorError: SessionEnded"] };
+      expect(await verifyPayment(ctx, await topUpPayload(), topUpOffer)).toMatchObject({ ok: false, reason: "unknown_session" });
+    });
+
     it("refuses as session_expired a top-up the program refuses because the session has run out on the chain's clock", async () => {
       await withSession();
       // Instruction 1 is `top_up`; 6003 is the program's SessionExpired. Kit's RPC returns both numbers as bigints.

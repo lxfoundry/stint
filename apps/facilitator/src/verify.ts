@@ -10,6 +10,7 @@ import {
   type TransactionError,
 } from "@solana/kit";
 import {
+  STINT_ERROR__SESSION_ENDED,
   STINT_ERROR__SESSION_EXPIRED,
   STINT_PROGRAM_ADDRESS,
   fetchMaybeSession,
@@ -214,6 +215,8 @@ export async function simulate(
     // Only `top_up` raises it, from `paid_until` on (spec §4.3): the chain's clock had reached the end, though the
     // facilitator's had not.
     if (customErrorOf(tx, value.err, STINT_PROGRAM_ADDRESS) === STINT_ERROR__SESSION_EXPIRED) return refuse("session_expired", message);
+    // Another close landed after the session was read: the answer is the one that read would give now.
+    if (customErrorOf(tx, value.err, STINT_PROGRAM_ADDRESS) === STINT_ERROR__SESSION_ENDED) return refuse("unknown_session", message);
     // The chain has processed this very message (S16): the payment may have landed, and this facilitator holds no record
     // of it, or it would not be verifying it (spec §5.5, "Already processed, with no record").
     if (value.err === "AlreadyProcessed") return refuse("already_processed", message);
