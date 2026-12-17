@@ -78,7 +78,7 @@ Leaves out:
 |---|---|
 | `packages/x402/src/payouts.ts`, `src/transactions.ts` | `readPayoutAccounts`; `claimInstruction`, `buildClaimTransaction` |
 | `apps/facilitator/src/sweeper.ts`, `src/settle.ts`, `src/server.ts` | The pass that recovers rent, its report and its interval |
-| `packages/client/src/claim.ts` | New: finds ended sessions and plans a claim |
+| `packages/client/src/claim.ts`, `src/owner-close.ts` | New: finds ended sessions and plans a claim, with the owner's close's tests of an address |
 | `packages/client/src/command.ts` | New: what the two commands share, moved from `allowance-command.ts` |
 | `packages/client/src/claim-command.ts`, `src/cli.ts` | New: `stint claim` |
 | `packages/client/src/allowance-command.ts`, `src/tools.ts` | Point to `stint claim` when a refund waits, or may wait |
@@ -565,7 +565,7 @@ pnpm --filter @lxfoundry/stint-x402 test
 pnpm --filter @lxfoundry/stint-facilitator test
 ```
 
-Expected: FAIL, 3 of 131 tests in the scheme package (`readPayoutAccounts` is not a function) and 13 of 191 in the
+Expected: FAIL, 3 of 131 tests in the scheme package (`readPayoutAccounts` is not a function) and 13 of 192 in the
 facilitator (`recoverOnce` is not a function, or no pass runs).
 
 - [ ] **Step 3: The reads and the claim transaction**
@@ -1026,7 +1026,7 @@ pnpm --filter @lxfoundry/stint-x402 test
 pnpm --filter @lxfoundry/stint-facilitator test
 ```
 
-Expected: PASS, 131 tests in the scheme package and 191 in the facilitator.
+Expected: PASS, 131 tests in the scheme package and 192 in the facilitator.
 
 - [ ] **Step 6: Commit (commit level)**
 
@@ -1043,7 +1043,7 @@ git commit -m "Recover the rent of ended sessions that a claim can close"
 
 **Files:**
 - Create: `packages/client/src/claim.ts`
-- Modify: `packages/client/src/index.ts`
+- Modify: `packages/client/src/{index,owner-close}.ts`
 - Test: `packages/client/test/claim.test.ts`, `e2e/test/claim.test.ts` (new);
   `packages/client/test/{accounts-rpc,sessions}.ts`
 
@@ -1059,7 +1059,8 @@ git commit -m "Recover the rent of ended sessions that a claim can close"
     while the vault is frozen, and is empty with `forfeits` when a claim could pay the wallet's or the payer's share to the other
     party,
     which `DEADLINE_MARGIN_SECONDS` (300) before the deadline already counts as; `undefined` means that no ended session is
-    at the address.
+    at the address. It throws for an account that is not a session.
+- `owner-close.ts` exports its two tests of an address, `isClosedAddress` and `isSession`.
 
 - [ ] **Step 1: Let the test doubles hold token accounts and ended sessions**
 
@@ -1238,6 +1239,14 @@ describe("planning a claim", () => {
     accounts.set(session, await sessionAccount({ authority: buyer.address, refundOwner: buyer.address, receiver: seller.address, endedAt: ENDED_AT }));
     await setToken(session, 20_000n);
     await setToken(seller.address);
+  });
+
+  it("refuses an account that is not a session, and takes an address that only holds lamports for a closed session", async () => {
+    accounts.set(session, tokenAccount(buyer.address, 0n, AccountState.Initialized));
+    await expect(plan()).rejects.toThrow(`${session} is not a session: it is an account of TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`);
+
+    accounts.set(session, { owner: "11111111111111111111111111111111" as Address, data: new Uint8Array() });
+    expect(await plan()).toBeUndefined();
   });
 
   it("recreates the wallet's closed account and claims, in that order, and says what that pays", async () => {
@@ -1529,6 +1538,7 @@ import {
   getCreateAssociatedTokenIdempotentInstruction,
 } from "@solana-program/token";
 import {
+  fetchEncodedAccount,
   getBase58Decoder,
   getBase64Encoder,
   type Address,
@@ -1542,7 +1552,7 @@ import {
   SESSION_DISCRIMINATOR,
   STINT_PROGRAM_ADDRESS,
   claimDeadline,
-  fetchMaybeSession,
+  decodeSession,
   getSessionDecoder,
   getSessionSize,
   hasEnded,
@@ -1551,7 +1561,7 @@ import {
   type TokenState,
 } from "@lxfoundry/stint-program-client";
 import { claimInstruction, readPayoutAccounts } from "@lxfoundry/stint-x402";
-import { SESSION_REFUND_OWNER_OFFSET } from "./owner-close.js";
+import { SESSION_REFUND_OWNER_OFFSET, isClosedAddress, isSession } from "./owner-close.js";
 
 /** Where a session account stores `receiver` and `rent_payer` (`programs/stint/src/state.rs`). */
 export const SESSION_RECEIVER_OFFSET = 82n;
@@ -1649,7 +1659,8 @@ export interface ClaimOptions {
 
 /**
  * The claim of what waits in an ended session, as the program would judge it at `now` (spec §4.3), or undefined when no
- * ended session is at the address: the last share may have been paid since it was listed. Nothing is signed or sent.
+ * ended session is at the address: the last share may have been paid since it was listed. An account that is not a session
+ * throws. Nothing is signed or sent.
  *
  * A claim pays whoever the program says, so one that lands past a deadline can pay a share to the other party. The plan never
  * risks the wallet's own share, nor the payer's, who may name the other party as the wallet: it has no instructions from
@@ -1660,9 +1671,12 @@ export interface ClaimOptions {
  */
 export async function planClaim(rpc: Rpc<SolanaRpcApi>, options: ClaimOptions): Promise<ClaimPlan | undefined> {
   const { session, payer, wallet, replaceFrozen, now } = options;
-  const read = await fetchMaybeSession(rpc, session, { commitment: "confirmed" });
-  if (!read.exists || !hasEnded(read.data)) return undefined;
-  const stored = read.data;
+  const read = await fetchEncodedAccount(rpc, session, { commitment: "confirmed" });
+  // `!read.exists` only narrows the type for what follows: `isClosedAddress` covers it.
+  if (!read.exists || isClosedAddress(read)) return undefined;
+  if (!isSession(read)) throw new Error(`${session} is not a session: it is an account of ${read.programAddress}`);
+  const stored = decodeSession(read).data;
+  if (!hasEnded(stored)) return undefined;
   const accounts = await readPayoutAccounts(rpc, session, stored);
   const parties: ClaimPlan["accounts"] = {
     buyer: { owner: stored.refundOwner, account: accounts.refundTo, state: accounts.refund },
@@ -1739,6 +1753,28 @@ function whyNotReplaced(owed: boolean, payer: Address, wallet: Address, held: bi
 }
 ```
 
+In `packages/client/src/owner-close.ts`:
+
+```diff
+--- a/packages/client/src/owner-close.ts
++++ b/packages/client/src/owner-close.ts
+@@ -61,12 +61,12 @@ type ExistingAccount = Extract<MaybeEncodedAccount, { readonly exists: true }>;
+  * Whether `account` is what a close leaves at a session's address: no account, or, once lamports are sent there (S12), an
+  * account of the System Program with no data.
+  */
+-function isClosedAddress(account: MaybeEncodedAccount): boolean {
++export function isClosedAddress(account: MaybeEncodedAccount): boolean {
+   return !account.exists || (account.programAddress === SYSTEM_PROGRAM_ADDRESS && account.data.length === 0);
+ }
+ 
+ /** Whether `account` holds a session, running or ended: an account of the program with a session's bytes. */
+-function isSession(account: ExistingAccount): boolean {
++export function isSession(account: ExistingAccount): boolean {
+   return account.programAddress === STINT_PROGRAM_ADDRESS && isSessionData(account.data);
+ }
+ 
+```
+
 In `packages/client/src/index.ts`:
 
 ```diff
@@ -1760,7 +1796,7 @@ pnpm --filter @lxfoundry/stint-client test
 pnpm --filter @lxfoundry/stint-e2e test claim
 ```
 
-Expected: PASS, 215 tests in the client and 2 in the end-to-end file.
+Expected: PASS, 226 tests in the client and 2 in the end-to-end file.
 
 - [ ] **Step 6: Commit (commit level)**
 
@@ -2019,10 +2055,60 @@ describe("stint claim (spec §9.8)", () => {
     };
 
     expect(await run(["--keypair", "/k/buyer.json"], { send })).toBe(0);
-    expect(printed).toEqual([
+    expect(printed.slice(0, 2)).toEqual([
       `nothing waits any more in session ${session}: the claim reported an error, but it landed, or another one did`,
       "Check that the share arrived: past its deadline, another claim can have paid it to the other party",
     ]);
+  });
+
+  it("says which share no longer waits after a claim that reported an error, when the other one still does", async () => {
+    const session = await newAddress();
+    const receiver = await newAddress();
+    const fields = { authority: await newAddress(), refundOwner: key.address, receiver, startedAt: ENDED_AT - 10n, endedAt: ENDED_AT, receiverWaiting: 10_000n };
+    accounts.set(session, await sessionAccount(fields));
+    await setToken(session, 30_000n);
+    await setToken(receiver, 0n, AccountState.Frozen);
+    const send = async () => {
+      await setToken(session, 10_000n); // the buyer has been paid
+      throw new Error("the confirmation timed out");
+    };
+
+    expect(await run(["--keypair", "/k/buyer.json"], { send })).toBe(0);
+    expect(printed[0]).toBe(`the buyer's share no longer waits in session ${session}: the claim reported an error, but it landed, or another one did`);
+    expect(output()).toContain("Check that the share arrived");
+  });
+
+  it("warns that an account it created again no longer funds an allowance, and only then", async () => {
+    await addWaiting();
+    expect(await run(["--keypair", "/k/buyer.json"])).toBe(0);
+    expect(output()).toMatch(/has no delegate: if it funds an agent's allowance, run `stint allowance revoke` with --close-authority, then grant the allowance again/);
+
+    printed = [];
+    await setToken(key.address); // the account is there: the claim creates none
+    expect(await run(["--keypair", "/k/buyer.json"])).toBe(0);
+    expect(output()).toContain("claimed: ");
+    expect(output()).not.toContain("delegate");
+  });
+
+  it("lists for a wallet without its keypair, and sends nothing for one", async () => {
+    const session = await addWaiting();
+    const wallet = key.address;
+    key = { json: "not a key", address: wallet };
+
+    expect(await run(["--list", "--wallet", wallet])).toBe(0);
+    expect(printed[0]).toBe(`waiting: session ${session}`);
+
+    expect(await run(["--wallet", wallet])).toBe(2);
+    expect(await run(["--list"])).toBe(2);
+    expect(output()).toMatch(/--keypair is required, except for --list with --wallet/);
+    expect(sent).toEqual([]);
+  });
+
+  it("says when --session names an account that is not a session", async () => {
+    await setToken(key.address);
+    const account = await associatedTokenAddress(key.address, USDC_DEVNET.mint);
+    expect(await run(["--keypair", "/k/buyer.json", "--session", account])).toBe(1);
+    expect(output()).toContain(`${account} is not a session`);
   });
 
   it("replaces the keypair's empty frozen account only with --replace-frozen, in the claim's transaction", async () => {
@@ -2177,6 +2263,15 @@ In `packages/client/test/allowance-command.test.ts`:
        );
        expect(h.printed).toContain("8000 base units wait for the seller, because a token account is closed or frozen");
      });
+@@ -312,7 +308,7 @@ describe("stint allowance (spec §10.1)", () => {
+       const code = await runAllowanceCommand(["close", "--keypair", "/k/owner.json", "--agent", agent, "--session", gone], h.deps(owner.json));
+       expect(code).toBe(0);
+       expect(h.sent).toHaveLength(0);
+-      expect(h.printed).toContain(`already closed: session ${gone}`);
++      expect(h.printed).toContain(`already closed: session ${gone}. If a refund is missing, \`stint claim --list\` shows whether it waits`);
+     });
+ 
+     it("reports a session that is gone after a failed send as closed, without saying who closed it", async () => {
 ```
 
 - [ ] **Step 2: Run them to verify they fail**
@@ -2261,9 +2356,9 @@ export function describeFailure(error: unknown): string[] {
  } from "@solana/kit";
  import {
    allowanceAccounts,
-@@ -16,20 +14,9 @@ import {
- } from "@lxfoundry/stint-subscriptions-client";
- import { USDC_DEVNET, fetchClosedEvent, redactUrls, waitingOf } from "@lxfoundry/stint-x402";
+@@ -17,20 +15,9 @@ import {
+ import type { ClosedEvent } from "@lxfoundry/stint-program-client";
+ import { USDC_DEVNET, fetchClosedEvent, findClose, redactUrls, waitingOf } from "@lxfoundry/stint-x402";
  import { readAllowance } from "./allowance.js";
 -import { parseKeyFile } from "./keypair.js";
 +import { DEVNET_GENESIS_HASH, describeFailure, readKeypair, type CommandDeps } from "./command.js";
@@ -2283,7 +2378,7 @@ export function describeFailure(error: unknown): string[] {
  const USAGE = [
    "stint allowance grant  --keypair <owner keypair file> --agent <address> --per-period <base units> --period <seconds> --expires <ISO 8601 date> [--nonce <n>]",
    "stint allowance revoke --keypair <owner keypair file> --agent <address> [--nonce <n>] [--close-authority]",
-@@ -42,42 +29,6 @@ const USAGE = [
+@@ -43,42 +30,6 @@ const USAGE = [
  /** The longest period the program accepts: a year (its `MAX_DELEGATION_PERIOD_SECS`). */
  const MAX_PERIOD_SECONDS = 31_536_000n;
  
@@ -2326,7 +2421,7 @@ export function describeFailure(error: unknown): string[] {
  /**
   * `stint allowance grant | revoke | status | close` (spec §10.1). Devnet only: it checks the node's genesis hash before it sends
   * anything. The owner signs and pays the fee and the rent of the grant's accounts. Returns the exit code; problems are
-@@ -210,7 +161,10 @@ async function closedMeanwhile(rpc: Rpc<SolanaRpcApi>, session: Address): Promis
+@@ -211,7 +162,10 @@ async function closedMeanwhile(rpc: Rpc<SolanaRpcApi>, session: Address): Promis
    }
  }
  
@@ -2335,10 +2430,10 @@ export function describeFailure(error: unknown): string[] {
 + * Says what a close left waiting, if anything (spec §4.3). A read that fails says nothing: the close has landed, and
 + * `stint claim --list` finds the share.
 + */
- async function printWaiting(deps: CommandDeps, signature: string): Promise<void> {
-   const event = await fetchClosedEvent(deps.rpc, signature, { attempts: 5, delayMs: 400 }).catch(() => undefined);
+ async function printWaiting(deps: CommandDeps, close: Promise<ClosedEvent | undefined>): Promise<void> {
+   const event = await close.catch(() => undefined);
    const waiting = event && waitingOf(event);
-@@ -218,7 +172,7 @@ async function printWaiting(deps: CommandDeps, signature: string): Promise<void>
+@@ -219,7 +173,7 @@ async function printWaiting(deps: CommandDeps, close: Promise<ClosedEvent | unde
    if (waiting.refund !== "0") {
      // What a session that ended at or after `paid_until` leaves has no deadline.
      const from = event.at < event.paidUntil ? `from ${new Date(waiting.until * 1000).toISOString()} on` : "at any time";
@@ -2347,6 +2442,15 @@ export function describeFailure(error: unknown): string[] {
    }
    if (waiting.receiver !== "0") deps.print(`${waiting.receiver} base units wait for the seller, because a token account is closed or frozen`);
  }
+@@ -260,7 +214,7 @@ async function closeSessions(deps: CommandDeps, owner: KeyPairSigner, agent: Add
+     } catch (error) {
+       // Another close came first (the gate's, the sweeper's or the agent's): nothing is left to do.
+       if (error instanceof OwnerCloseError && error.reason === "closed") {
+-        deps.print(`already closed: session ${target}`);
++        deps.print(`already closed: session ${target}. If a refund is missing, \`stint claim --list\` shows whether it waits`);
+         continue;
+       }
+       // The close reported an error and the session is over: this run's own transaction may have landed (a confirmation
 ```
 
 - [ ] **Step 4: The command**
@@ -2356,7 +2460,7 @@ Create `packages/client/src/claim-command.ts`:
 ```ts
 import { parseArgs } from "node:util";
 import { fetchSysvarClock } from "@solana/sysvars";
-import { isAddress, type Address } from "@solana/kit";
+import { createNoopSigner, isAddress, type Address } from "@solana/kit";
 import { redactUrls } from "@lxfoundry/stint-x402";
 import { findWaitingSessions, planClaim, type ClaimPlan, type Party, type WaitingShare } from "./claim.js";
 import { DEVNET_GENESIS_HASH, describeFailure, readKeypair, type CommandDeps } from "./command.js";
@@ -2365,7 +2469,7 @@ const USAGE = [
   "stint claim --keypair <keypair file> [--wallet <address>] [--session <address>] [--list] [--replace-frozen]",
   "Pays what a closed session still owes, because a token account was closed or frozen. The keypair pays the fee, and the deposit of an account created again.",
   "--wallet: the buyer, the seller or the rent payer to claim for; by default the keypair's own address.",
-  "--list: prints what waits, and sends nothing.",
+  "--list: prints what waits, and sends nothing. With --wallet, it needs no --keypair.",
   "--replace-frozen: closes the keypair's own frozen account, which must be empty, and creates it again, in the claim's transaction.",
   "The node is STINT_RPC_URL, an http or https URL.",
   "Give the keypair file's absolute path: the command runs in packages/client.",
@@ -2437,7 +2541,8 @@ export async function runClaimCommand(argv: readonly string[], deps: CommandDeps
     return 2;
   }
   const problems: string[] = [];
-  if (values.keypair === undefined) problems.push("--keypair is required");
+  // A list signs nothing, so the address alone is enough for it.
+  if (values.keypair === undefined && !(values.list && values.wallet !== undefined)) problems.push("--keypair is required, except for --list with --wallet");
   for (const name of ["wallet", "session"] as const) {
     if (values[name] !== undefined && !isAddress(values[name])) problems.push(`--${name} must be an address`);
   }
@@ -2451,7 +2556,7 @@ export async function runClaimCommand(argv: readonly string[], deps: CommandDeps
       deps.print(`The node reports genesis hash ${genesis}, which is not devnet's: nothing is sent`);
       return 1;
     }
-    const payer = await readKeypair(deps, values.keypair!);
+    const payer = values.keypair === undefined ? createNoopSigner(values.wallet as Address) : await readKeypair(deps, values.keypair);
     const wallet = (values.wallet as Address | undefined) ?? payer.address;
     let sessions: Address[];
     if (values.session !== undefined) {
@@ -2472,6 +2577,8 @@ export async function runClaimCommand(argv: readonly string[], deps: CommandDeps
     const printNotReplaced = ({ notReplaced }: ClaimPlan) => {
       if (notReplaced !== undefined) deps.print(`  the wallet's frozen account is not replaced: ${notReplaced}`);
     };
+    const printDelegateGone = () =>
+      deps.print("An account created again has no delegate: if it funds an agent's allowance, run `stint allowance revoke` with --close-authority, then grant the allowance again");
     let failed = 0;
     for (const session of sessions) {
       try {
@@ -2497,19 +2604,25 @@ export async function runClaimCommand(argv: readonly string[], deps: CommandDeps
           signature = await deps.send(payer, plan.instructions);
         } catch (error) {
           // A claim can land without its confirmation being seen, and anyone can send one.
-          const over = await planClaim(deps.rpc, { session, payer, wallet, now }).then((left) => left === undefined, () => false);
-          if (!over) throw error;
+          const waited = plan.shares.map(({ party }) => party);
+          const left = await planClaim(deps.rpc, { session, payer, wallet, now }).then((after) => after?.shares.map(({ party }) => party) ?? [], () => waited);
+          const gone = waited.filter((party) => !left.includes(party));
+          if (gone.length === 0 && left.length > 0) throw error;
           // Not "claimed": past the deadline, another claim can have paid the wallet's share to the other party.
-          deps.print(`nothing waits any more in session ${session}: the claim reported an error, but it landed, or another one did`);
+          const what = left.length === 0 ? "nothing waits any more" : `the ${gone.join("'s share and the ")}'s share no longer waits`;
+          deps.print(`${what} in session ${session}: the claim reported an error, but it landed, or another one did`);
           deps.print("Check that the share arrived: past its deadline, another claim can have paid it to the other party");
+          if (plan.instructions.length > 1) printDelegateGone();
           continue;
         }
         if (plan.vaultFrozen) {
           deps.print(`created: the wallet's token account, for session ${session}. The session's vault is frozen: claim again once the token's issuer has thawed it`);
           deps.print("Keep the account open: while it can receive, the other party cannot be paid the share");
+          printDelegateGone();
         } else {
           deps.print(`claimed: session ${session}: ${describePaid(plan)}`);
           printNotReplaced(plan);
+          if (plan.instructions.length > 1) printDelegateGone();
         }
         deps.print(`transaction ${signature}`);
       } catch (error) {
@@ -2560,7 +2673,7 @@ In `packages/client/src/cli.ts`:
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run the command of Step 2. Expected: PASS, 232 tests.
+Run the command of Step 2. Expected: PASS, 247 tests.
 
 - [ ] **Step 6: Commit (commit level)**
 
@@ -2591,8 +2704,8 @@ In `packages/client/test/tools.test.ts`:
 ```diff
 --- a/packages/client/test/tools.test.ts
 +++ b/packages/client/test/tools.test.ts
-@@ -122,7 +122,7 @@ describe("session tools (spec §9.5)", () => {
-     expect(await tools.stint_close_session.run({ sessionId: opened.sessionId })).toEqual({ transaction: "sig" });
+@@ -125,7 +125,7 @@ describe("session tools (spec §9.5)", () => {
+     });
    });
  
 -  it("tells the agent that its refund waits, who can claim it and until when, and that a seller's share needs nothing from it", async () => {
@@ -2600,7 +2713,7 @@ In `packages/client/test/tools.test.ts`:
      const buyer = await generateKeyPairSigner();
      const testGate = (gate = await startTestGate(buyer.address));
      const client = createStintClient({
-@@ -141,7 +141,7 @@ describe("session tools (spec §9.5)", () => {
+@@ -144,7 +144,7 @@ describe("session tools (spec §9.5)", () => {
          refund: "22000",
          receiver: "0",
          until: "2027-02-14T08:00:08.000Z",
@@ -2609,7 +2722,7 @@ In `packages/client/test/tools.test.ts`:
        },
      });
  
-@@ -158,6 +158,20 @@ describe("session tools (spec §9.5)", () => {
+@@ -161,6 +161,20 @@ describe("session tools (spec §9.5)", () => {
      expect(waiting).toEqual({ refund: "22000", receiver: "0", note: expect.stringMatching(/claim them instead, after a time, or at once if/) });
    });
  
@@ -2645,7 +2758,7 @@ In `packages/client/src/tools.ts`:
 ```diff
 --- a/packages/client/src/tools.ts
 +++ b/packages/client/src/tools.ts
-@@ -146,11 +146,14 @@ function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOut
+@@ -152,14 +152,17 @@ function describeWaiting({ refund, receiver, until }: WaitingShares): WaitingOut
    const date = Number.isNaN(time.getTime()) ? undefined : time.toISOString();
    const note =
      refund > 0n
@@ -2655,13 +2768,17 @@ In `packages/client/src/tools.ts`:
    return { refund: refund.toString(), receiver: receiver.toString(), ...(date === undefined ? {} : { until: date }), note };
  }
  
+ /** What a close's answer says when it has no amounts. */
+ const AMOUNTS_UNKNOWN =
+-  "The session is closed, but its amounts could not be read. If no refund reaches the account the deposit came from, a token account is closed or frozen and the refund waits: the owner of that account can claim it.";
++  "The session is closed, but its amounts could not be read. If no refund reaches the account the deposit came from, a token account is closed or frozen and the refund waits: the owner of that account collects it with `stint claim`.";
++
 +/** What a tool adds when it can only say that another party closed the session. */
 +const REFUND_MAY_WAIT = "If a refund is missing, `stint claim --list` shows the owner of the account the deposit came from whether it waits";
-+
+ 
  /** The close codes a gate sends only once the session is over on chain (spec §7.4), and what a tool says about each. */
  const ENDED_BY_GATE: ReadonlyMap<number, string> = new Map([
-   [4402, "The session has ended: the paid time ran out (4402)"],
-@@ -428,8 +431,10 @@ export function createSessionTools(client: StintClient): SessionTools {
+@@ -443,8 +446,10 @@ export function createSessionTools(client: StintClient): SessionTools {
            const state = get(input.sessionId);
            // A close of the buyer's own in flight is answered with its receipt, even when the gate's 4410 arrives before it.
            const ended = state.closing ? undefined : endedByGate(state);
@@ -2678,7 +2795,7 @@ In `packages/client/src/tools.ts`:
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `pnpm --filter @lxfoundry/stint-client test`. Expected: PASS, 234 tests.
+Run: `pnpm --filter @lxfoundry/stint-client test`. Expected: PASS, 249 tests.
 
 - [ ] **Step 5: Commit (commit level)**
 
@@ -2733,7 +2850,7 @@ In `README.md`:
  
  The end-to-end report is written to `e2e/report/report.md`; after a run with `--only`, it lists only the
  scenarios named.
-@@ -293,6 +294,31 @@ What an owner needs to know:
+@@ -293,6 +294,33 @@ What an owner needs to know:
  runs in Claude Desktop, with the allowance extension, or in Claude Code; the owner grants from a terminal with the
  repository in both cases.
  
@@ -2745,12 +2862,14 @@ In `README.md`:
 +devnet only:
 +
 +    export STINT_RPC_URL=https://api.devnet.solana.com
-+    pnpm stint claim --keypair "$HOME/.config/stint/owner.json" --list   # what waits, why, and until when
++    pnpm stint claim --list --wallet <address>                           # what waits, why, and until when; needs no key
 +    pnpm stint claim --keypair "$HOME/.config/stint/owner.json"          # collects it
 +    pnpm stint claim --keypair "$HOME/.config/stint/payer.json" --wallet <address>   # pays for another wallet's claim
 +
 +- The keypair pays the fee. If the wallet's account is closed, the same transaction creates it again, and the keypair
 +  pays its rent deposit too. Whoever pays, the share goes to the wallet it is owed to.
++- An account that is created again has no delegate, so it no longer funds an agent's allowance. To restore the allowance,
++  revoke it with `--close-authority`, then grant it again (see [Allowance funding](#allowance-funding)).
 +- The command finds the sessions by listing the program's accounts, which some providers' free tiers refuse:
 +  `--session <address>` names one instead.
 +- A frozen account is thawed by the token's issuer, and only by it. If yours is frozen and empty, `--replace-frozen`
@@ -2819,11 +2938,11 @@ it here, and Step 6 runs it for real.
 - [ ] **Step 6: Devnet (the operator)**
 
 The program is the one that part 2 deployed: there is nothing to upgrade. Run `pnpm e2e:devnet` once: every required
-scenario that applies passes, and the clean-ups report no problem. Then try the command with a keypair that nothing is
+scenario that applies passes, and the clean-ups report no problem. Then try the command with a wallet that nothing is
 owed to:
 
 ```bash
-STINT_RPC_URL=https://api.devnet.solana.com pnpm stint claim --keypair <keypair> --list
+STINT_RPC_URL=https://api.devnet.solana.com pnpm stint claim --list --wallet <its address>
 ```
 
 Expected: `nothing waits for <its address>`, and exit code 0.
@@ -2832,6 +2951,8 @@ Expected: `nothing waits for <its address>`, and exit code 0.
 
 - [ ] `pnpm stint claim` finds the ended sessions of a wallet, says what waits, why and until when, and collects it, with a
       closed account recreated in the same transaction.
+- [ ] `--list --wallet` needs no keypair, and an account that was created again comes with the warning that it no longer
+      funds an allowance.
 - [ ] `--replace-frozen` replaces the wallet's own empty frozen account in the claim's transaction, and nothing does so
       without the option.
 - [ ] When an account of the other party blocks a share past its deadline, the command names it, and the `--wallet` to use.
