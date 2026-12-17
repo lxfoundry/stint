@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { ClosedEvent } from "@lxfoundry/stint-program-client";
 import { NOW_MS, helpers, startHarness, type Harness } from "./harness.js";
 
 /** The `Closed` event's `waits_until`, in Unix seconds. */
@@ -85,5 +86,17 @@ describe("a close that leaves a share waiting in the vault (spec §4.3, §7.3)",
     expect(h.calls.settle).toHaveLength(sent + 1);
     expect(h.timers.pending).toEqual([]);
     expect(h.logs).toContainEqual({ event: "waiting", session, refund: "0", receiver: "8000", until: WAITS_UNTIL });
+  });
+
+  it("logs what another party's close left waiting, when only the end timer's re-read finds the session closed", async () => {
+    const { session } = await open();
+    h.fail.settleClose = true; // the sweeper's close came first, and no notification told the gate
+    h.sessions.delete(session);
+    h.closes.set(session, { ...h.closedEvent, session, receiverWaiting: 8_000n, waitsUntil: BigInt(WAITS_UNTIL) } as ClosedEvent);
+
+    h.timers.fire(h.timers.pending.find((timer) => timer.dueMs === END_DUE)!);
+
+    await expect.poll(() => h.calls.teardown).toEqual(["expired"]);
+    await expect.poll(() => h.logs).toContainEqual({ event: "waiting", session, refund: "0", receiver: "8000", until: WAITS_UNTIL });
   });
 });

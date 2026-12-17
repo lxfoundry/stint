@@ -528,6 +528,12 @@ export function createGate<U>(config: GateConfig<U>): Gate {
       if (tracked.closing) return false;
       if (!sameSession(tracked, stored)) {
         await end(tracked, "expired", CLOSE_CODES.PAID_TIME_ENDED);
+        // Not waited for: the session is over, and only the log is left to write.
+        if (config.chain.lastClose) {
+          void lookUpClose(tracked.info.session, config.chain.lastClose.bind(config.chain))
+            .then((event) => event && logWaiting(tracked.info.session, event))
+            .catch(logError);
+        }
         return true;
       }
       const until = paidUntil(stored);
@@ -615,7 +621,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
 
   /**
    * Logs what a close left waiting (spec §4.3). The seller's own share can be in it, and go to the buyer once its deadline
-   * has passed: nothing else tells the seller.
+   * has passed: the log is how the seller learns of it.
    */
   function logWaiting(session: Address, closed: ClosedEvent): void {
     const waiting = waitingOf(closed);
