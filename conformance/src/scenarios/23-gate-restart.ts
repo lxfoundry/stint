@@ -75,6 +75,7 @@ async function reconnectedAndToppedUp(context: ScenarioContext, connected: Opene
 /**
  * The session nobody connects to: the restored gate closes it with `Standard` once `idleCloseSeconds` have passed from the
  * restore, which follows the restart by its listing, its wait on a node's lag and its reads, and before its `paidUntil`.
+ * The close is found after it is made: the check below bounds how early it came, not how late.
  */
 async function closedForIdleness(context: ScenarioContext, idle: Opened, restartedAt: number): Promise<void> {
   const found = await awaitClose(
@@ -85,8 +86,13 @@ async function closedForIdleness(context: ScenarioContext, idle: Opened, restart
     "the restored gate closes the session nobody connects to before its paid_until",
     closePollMs(context.target),
   );
-  // The monotonic clock: the wall clock can step back meanwhile.
-  expectTrue(performance.now() - restartedAt >= (IDLE_CLOSE_SECONDS - 1) * 1_000, "the gate waited idleCloseSeconds from the restart before closing");
+  // The monotonic clock: the wall clock, and the local chain's with it, can step back meanwhile. `restartedAt` comes before
+  // the gate starts, and its idle timer after the restore's wait on a node's lag: 100 ms is for a timer's rounding.
+  const lagMs = context.readRetry.attempts * context.readRetry.delayMs;
+  expectTrue(
+    performance.now() - restartedAt >= lagMs + IDLE_CLOSE_SECONDS * 1_000 - 100,
+    "the gate waited idleCloseSeconds from the restore, after its wait on a node's lag, before closing",
+  );
   const { event } = found;
   expectEqual(event.kind, CloseKind.Standard, "the session is closed with Standard");
   expectEqual(event.closedBy, idle.stored.receiverAuthorizer, "the gate closed it, as the session's receiver authorizer");
