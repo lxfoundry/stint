@@ -1156,9 +1156,57 @@ gone (section 4.1): "gone" covers both.
 
   The chain's clock decides every amount and can differ from both (S15); `AtExpiry` makes an
   early gate harmless.
-- **Restarts.** On start, the gate lists the open sessions whose `receiver_authorizer` is its key
-  (a program-account query filtered on that field), keeps those that pass check 4 of section 7.2
-  (the mint included), and restores their timers.
+- **Restarts.** The gate keeps its sessions in memory. When it starts, it restores from the chain
+  the sessions it should be tracking, in the background: it serves its routes meanwhile. A gate
+  whose receiver authorizer other running gates share turns this off (`restoreSessions: false`,
+  section 7.8). One pass of the restore:
+  1. **Lists** the running sessions whose `receiver_authorizer` is the gate's key: a
+     program-account query filtered on the account's size, its discriminator, that field and
+     `ended_at = 0`. Some providers refuse that query, so the gate can send it to another endpoint,
+     a scan endpoint, whose answer it does not take on trust. The scan endpoint is asked for an
+     answer no older than the slot the gate's own node has reached (`minContextSlot`), and refuses
+     otherwise: a listing that lags would leave out a running session.
+  2. **Checks** them. It keeps the listed sessions that pass check 4 of section 7.2 (the mint
+     included), waits its bound on a node's lag, as a connect that adopts a session does, then
+     reads each again at `confirmed` from its own node. It keeps those that are still running,
+     still pass check 4, and are not a session it has ended. A listed session that its own node
+     does not show is not restored, and the pass is not complete. A session it tracks by then (an
+     open settled, or a connect adopted it) is left as it is.
+  3. **Restores** each session still paid for as an open session is tracked (the row "Open
+     settled"): the resource is found again with `locate()` when the adapter has one, and
+     started with `provision()` otherwise (section 7.6); the gate subscribes to the account, sets
+     the end timer, and starts the idle timer for `idleCloseSeconds` from the restore, since how
+     long the session has gone without a connection is not known. A `locate()` that fails is a
+     resource outage, as a `provision()` that fails is. A retried open or a connect joins the
+     restore of its session, as it joins a provisioning.
+  4. **Closes** each session whose `paid_until` has passed on the session clock as the end timer
+     closes one (`AtExpiry`, retried the same way), without its resource: neither `locate()` nor
+     `provision()` is called. Until it ends, a connect is answered `402` (check 5), and a top-up
+     `503 resource_unavailable` before any payment. A top-up made on-chain meanwhile leaves the
+     session running without a resource, refusing connects with `503`, so the idle timer closes it.
+     `teardown` runs once the session ends, so that a resource the earlier process left is cleaned
+     up.
+
+  Until the first pass has ended, a close, a top-up, an admin command (section 7.7) or an outage
+  report (section 7.6) for a session the gate does not track waits for it, for 10 s more than the pass's wait on a node's
+  lag at most, then is answered as for any session the gate does not track. A connect does not wait: it adopts the session (the row
+  "Connect for a session this gate does not track").
+
+  A pass fails when the listing or one of the reads fails, or is not complete. The failure is logged and the pass is
+  run again on the waits of the end timer's retries (`endRetrySeconds` for 30 s, then twice the
+  previous wait, up to 60 s), each pass listing anew. The gate gives up `maxSeconds` after it
+  started: a session on its terms that was running before then has run out of paid time by then,
+  and the sweeper settles those that have expired (section 6.4). A gate that stops ends its
+  restore, and restores nothing more.
+
+  Once a pass has listed and read every session, the gate calls the adapter's `reconcile()`
+  (section 7.6), once, with every session it tracks then, after the sessions still provisioning
+  have been provisioned.
+
+  What the gate held only in memory is lost: when each session's last connection dropped, whether
+  a session was in outage, the `jti` cache (a token seen before the restart can be replayed within
+  its lifetime, as on a failover: section 7.8), and the sessions it ended. A session in outage is
+  restored as any other.
 - **The gate never writes into the resource's data stream.** Clients learn the remaining time from
   `paidUntil` and the status endpoint.
 - **One live connection per session** by default, configurable. A connection over the limit
@@ -1198,12 +1246,31 @@ interface ResourceAdapter {
   provision(session: SessionInfo): Promise<Upstream>;             // e.g. start a browser
   attach(session: SessionInfo, socket: WebSocket, upstream: Upstream): void;
   teardown(session: SessionInfo, reason: EndReason): Promise<void>;
-  locate?(session: SessionInfo): Promise<Upstream>;                // stateful resources only
+  locate?(session: SessionInfo): Promise<Upstream>;                // a resource that outlives the gate
+  reconcile?(sessions: readonly SessionInfo[]): Promise<void>;     // after a restart
 }
 ```
 
-`provision` is called once, when the open settles; `attach` on each accepted connection;
-`teardown` once, when the session ends, whatever the cause.
+`provision` is called once, when the open settles (or a connect adopts the session, when the
+adapter has no `locate`); `attach` on each accepted connection; `teardown` once, when the session ends, whatever the cause. These hold
+for one process of the gate. After a restart, the gate restores the sessions still running
+(section 7.3):
+- **`locate`**, for a resource that outlives the gate's process, returns the upstream that the
+  session already has, starting one if the resource holds none. The gate calls it in place of
+  `provision` when it restores a session, and when a connect adopts one (section 7.3), which is
+  how a session reaches another instance after a failover (section 7.8). A `locate` that throws
+  is a resource outage, as a `provision` that throws is.
+- Without `locate`, the gate calls `provision` again for a restored session: a resource that
+  outlives the gate's process and has no `locate` must accept a second `provision` for the same
+  session.
+- **`reconcile`** is called once after a restart, when the gate has listed and read every running
+  session. It names every session the gate tracks then. The resource ends whatever it holds for
+  any other session, such as one closed while the gate was stopped, for which `teardown` never
+  ran. Opens and connects go on meanwhile: a session provisioned or located since the call began
+  is not in the list, and the resource keeps it. A `reconcile` that throws is logged. A gate
+  whose passes fail until it gives up never calls it.
+- A session restored after the end of its paid time gets neither: only its `teardown` runs, once
+  it ends.
 
 A `provision` that throws is a resource outage (section 7.3): `teardown` still runs once, when the
 session ends. In middleware mode the gate also offers `reportOutage(session)`, which the
@@ -1297,6 +1364,13 @@ The chain is the only shared state.
 or HSM. Assertion keys are per instance and published as a JWKS.
 
 **Stateful resources** use `locate()` to find a session's upstream again after a reconnect.
+
+**Restarts with several instances.** The restore after a restart (section 7.3) assumes that no other
+running gate holds the same sessions: an instance that starts while another serves them would restore
+them too, and close as idle those whose buyers stay connected to the other one. A gate run as
+several instances turns the restore off (`restoreSessions: false`): a session is then adopted when
+its buyer connects, and the sessions of an instance that stops without coming back are left to the
+idle timer of the instance the buyer reconnects to, or else to the sweeper.
 
 ## 8. Example resource: Solana account stream
 
@@ -1979,7 +2053,7 @@ section 12.2.
 | 20 | A session opened directly on-chain with the gate's terms but another mint (S5) | — | `403` on connect; not adopted |
 | 21 | The buyer closes its refund account, then asks the gate to close its session | — | The close is answered `200`: the receiver is paid, and the refund waits, with the amounts of a close at that moment. The connection is dropped with `4410`. A claim that recreates the account first, in the same transaction, refunds the buyer; the session and the vault are closed, and the rent returns to the rent payer |
 | 22 | The example agent's task, scripted (section 12.2) | Stack | `stint_receive` returns the payment to the watched account (on `devnet`, with a `slot` at or after the payment's); `paid` and `refunded` equal the balance changes recorded in the session's close; the session account is closed and the rent payer's balance rises by exactly what the session account and the vault held, read from the close's own metadata |
-| 23 | The gate restarts with a session open | Stack | Timers restored from the chain; the session is not closed early, and settles at `paidUntil` as in scenario 3 |
+| 23 | The gate restarts with a session open: one session connected, to which the buyer reconnects after the restart, then tops it up through the gate; a second, opened just before the restart, to which nobody connects | Stack | Timers restored from the chain. A top-up asked for without a payment is answered `402` once the gate has restored the first session, and the paid top-up `200`; the first session is not closed early, and settles at its new `paidUntil` as in scenario 3. The gate closes the second with `Standard` once `idleCloseSeconds` have passed from the restore, before its `paidUntil`, and the buyer is refunded the rest |
 | 24 | The gate is unreachable when the buyer closes | Stack | The client's fallback (section 9.3) closes through `closeUrl`; refund as in scenario 1 |
 | 25 | The gate and the facilitator are unreachable when the buyer closes | Stack | With SOL on the authority: a unilateral close, refunded as in scenario 1. Without: the session runs to expiry |
 | 26 | An expired session that nobody closes (the gate is stopped) | Stack | The sweeper closes it with `AtExpiry`: the receiver is paid, the rent returns to the rent payer |
