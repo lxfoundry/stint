@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { createSolanaRpcSubscriptions, type Address, type Rpc, type SolanaRpcApi } from "@solana/kit";
+import { createSolanaRpc, createSolanaRpcSubscriptions, type Address, type Rpc, type SolanaRpcApi } from "@solana/kit";
 import type { AdminCloseAnswer, GateStartOptions } from "@lxfoundry/stint-conformance";
 import { STINT_PROGRAM_ADDRESS } from "@lxfoundry/stint-program-client";
 import { createStreamAdapter, startStream, type RunningStream, type StreamConfig } from "@lxfoundry/stint-example-stream";
@@ -43,7 +43,10 @@ export interface ServicesOptions {
   readonly readRetry?: RetryOptions;
   /** Milliseconds between the facilitator's sweeps. Default `TEST_SWEEPER_INTERVAL_MS`. */
   readonly sweeperIntervalMs?: number;
-  /** An endpoint that lists the program's accounts for the sweeper, if `rpcUrl` refuses that (a provider's free tier may). Default `rpcUrl`. */
+  /**
+   * An endpoint that lists the program's accounts for the sweeper and the gate's restore, if `rpcUrl` refuses that (a
+   * provider's free tier may). Default `rpcUrl`.
+   */
   readonly scanRpcUrl?: string;
 }
 
@@ -68,7 +71,8 @@ export interface Services {
    */
   stopGate(): Promise<void>;
   /**
-   * Starts the gate again on the port it had. The new gate has no memory of earlier sessions. `options` hold for that gate only:
+   * Starts the gate again on the port it had. The new gate restores from the chain the sessions that name its receiver
+   * authorizer (spec §7.3, "Restarts"), as it starts. `options` hold for that gate only:
    * the next start without them brings up an ordinary one. Safe to repeat when the calls are
    * made one after another, not for two that overlap: they race for the port. It does nothing once `stop()` has been called: a
    * gate started then would be one that nothing stops.
@@ -197,8 +201,13 @@ export async function startServices(options: ServicesOptions): Promise<Services>
         maxTimeoutSeconds: options.maxTimeoutSeconds,
         readRetry: options.readRetry,
         facilitator: createFacilitatorClient(latestFacilitator.url, facilitatorApiKey),
-        // The gate follows each session's account over the node's WebSocket (spec §7.3).
-        chain: createRpcChain(options.rpc, createSolanaRpcSubscriptions(options.rpcWsUrl)),
+        // The gate follows each session's account over the node's WebSocket (spec §7.3), and lists the sessions it restores
+        // on the scan endpoint, when there is one.
+        chain: createRpcChain(
+          options.rpc,
+          createSolanaRpcSubscriptions(options.rpcWsUrl),
+          options.scanRpcUrl ? createSolanaRpc(options.scanRpcUrl) : undefined,
+        ),
       },
     };
     let running: RunningStream | undefined = await startStream(streamConfig);

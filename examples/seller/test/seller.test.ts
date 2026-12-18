@@ -1,9 +1,10 @@
 import { generateKeyPairSigner } from "@solana/kit";
 import { startStream, type RunningStream } from "@lxfoundry/stint-example-stream";
 import type { FacilitatorClient, GateChain } from "@lxfoundry/stint-gate";
-import { HEADERS, SOLANA_DEVNET, decodePaymentRequiredHeader, readElapsedRequirements } from "@lxfoundry/stint-x402";
+import { STINT_PROGRAM_ADDRESS } from "@lxfoundry/stint-program-client";
+import { HEADERS, SOLANA_DEVNET, USDC_DEVNET, decodePaymentRequiredHeader, readElapsedRequirements } from "@lxfoundry/stint-x402";
 import { afterEach, describe, expect, it } from "vitest";
-import { IDLE_CLOSE_SECONDS, SELLER_TERMS, sellerGateSettings } from "../src/seller.js";
+import { IDLE_CLOSE_SECONDS, SELLER_TERMS, sellerGateSettings, sellerTerms } from "../src/seller.js";
 
 const PROGRAM = "5iCYPqLjCWw5KzQTU6NBUhR2hxg5SWGmS1ctUn3qESvr";
 
@@ -72,5 +73,18 @@ describe("the seller's offer", () => {
     });
     expect(SELLER_TERMS).toEqual({ rate: 1_000n, minSeconds: 5, maxSeconds: 1000 });
     expect(IDLE_CLOSE_SECONDS).toBe(30);
+  });
+
+  it("names the terms its gate offers for the start-up close, which leaves the sessions on them to the gate", async () => {
+    const seller = (await generateKeyPairSigner()).address;
+    const receiverAuthorizer = await generateKeyPairSigner();
+
+    expect(sellerTerms({ seller, receiverAuthorizer })).toEqual({
+      programId: STINT_PROGRAM_ADDRESS,
+      asset: USDC_DEVNET.mint,
+      payTo: seller,
+      receiverAuthorizer: receiverAuthorizer.address,
+      terms: SELLER_TERMS,
+    });
   });
 });

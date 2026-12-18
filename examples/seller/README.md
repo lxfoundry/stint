@@ -21,7 +21,7 @@ platform's checks.
 | `STINT_SELLER_SEED` | 64 hexadecimal characters (`openssl rand -hex 32`), or a recovery phrase of 12 to 24 words in quotes. Every key of the deployment derives from it, by this example's own rule, so a phrase does not give the addresses a wallet shows for it. Required; secret |
 | `STINT_SELLER_RPC_URL` | A devnet RPC endpoint, http or https. Required; it may carry an API key, so treat it as a secret |
 | `STINT_SELLER_WS_URL` | Its WebSocket endpoint. Default: the RPC URL with `ws` for `http`. It may carry an API key too |
-| `STINT_SELLER_SCAN_RPC_URL` | An endpoint that answers `getProgramAccounts`, for the start-up and the sweeper, if the RPC URL's provider refuses it, such as `https://api.devnet.solana.com`. Default: the RPC URL |
+| `STINT_SELLER_SCAN_RPC_URL` | An endpoint that answers `getProgramAccounts`, for the start-up, the gate's restore and the sweeper, if the RPC URL's provider refuses it, such as `https://api.devnet.solana.com`. Default: the RPC URL |
 | `PORT` | The stream's port. Default 8080 |
 | `HOST` | The stream's address. Default `0.0.0.0` |
 | `PUBLIC_ORIGIN` | The origin buyers reach the stream at, such as `https://stint-demo.lxfoundry.ai`. Required: session tokens are checked against it |
@@ -43,9 +43,9 @@ Five keys derive from the seed, by this example's own rule:
 | 4 | seller | The USDC that buyers pay |
 
 Use a seed made for this deployment: not the devnet harness's `STINT_DEVNET_SEED`, nor another deployment's. At each
-start the process closes the open sessions of this deployment that are still paid for (those whose rent payer and
-receiver authorizer are its own), so two processes on one seed would close each other's sessions and spend from the
-same keys. The harness's seed also controls the harness's funding key: a copy of it on a server is a copy of that key,
+start the process takes over the open sessions of this deployment (see [In operation](#in-operation)): its gate restores
+those that name its receiver authorizer, and closes the ones that nobody connects to. Two processes on one seed would
+close each other's sessions, and spend from the same keys. The harness's seed also controls the harness's funding key: a copy of it on a server is a copy of that key,
 even though this example derives other addresses from it.
 
 Make a seed and print the addresses (in WSL, from the repository root):
@@ -63,8 +63,8 @@ both are empty), and look at its balance before each deploy (for example `solana
 
 The start-up's own check is smaller. It keeps 0.01 SOL beyond what it sends, and only when it has something to send: a
 restart that finds the two keys full and the seller's USDC account in place checks nothing. Yet the start-up closes each
-session an earlier process left open, and the funding key pays the fee of each close: two signatures, 10,000 lamports.
-0.05 SOL pays for thousands of them.
+session an earlier process left open on terms that the gate no longer offers, after a change of price for example, and
+the funding key pays the fee of each close: two signatures, 10,000 lamports. 0.05 SOL pays for thousands of them.
 
 A close the key cannot pay for is not retried. Its session is listed under `failed` in the `start_clean_up` line, and it
 runs to the end of its paid time, when the sweeper closes it: the seller is paid in full, and the buyer is not refunded
@@ -72,9 +72,9 @@ the unused time.
 
 ## Running it locally
 
-Run it locally on a seed of its own, never the deployment's: its start-up closes the open sessions of its seed's rent
-payer, and on the deployment's seed that would close the live deployment's sessions, refunding their buyers and
-dropping their connections. Make the local seed once, fund its funding key as above, and run it with Kora 2.0.5 on the
+Run it locally on a seed of its own, never the deployment's: it takes over the open sessions of its seed's keys, and on
+the deployment's seed it would close the live deployment's sessions, as idle or as on other terms, refunding their
+buyers and dropping their connections. Make the local seed once, fund its funding key as above, and run it with Kora 2.0.5 on the
 `PATH` (`cargo install kora-cli --version 2.0.5 --locked`, or `KORA_BIN`):
 
     (umask 077; mkdir -p ~/.config/stint; openssl rand -hex 32 > ~/.config/stint/seller-seed-local)
@@ -89,8 +89,10 @@ It logs one JSON line per event on stdout, `at` first, with every URL cut to its
 
     {"at":"2026-01-01T12:00:00.000Z","event":"start_clean_up","closed":[],"failed":[]}
     {"at":"2026-01-01T12:00:09.000Z","event":"ready","url":"http://127.0.0.1:8080","origin":"http://127.0.0.1:8080","seller":"<the seller's address>"}
+    {"at":"2026-01-01T12:00:09.400Z","event":"restored","sessions":0}
 
-`ready` comes once the stream listens. Then:
+`ready` comes once the stream listens, and `restored` once its gate has restored the sessions an earlier process left
+open (a `restore` line for each). Then:
 
     curl -s http://127.0.0.1:8080/health                                   # {"ok":true}
     curl -si -X POST 'http://127.0.0.1:8080/sessions?seconds=100' | head -1  # HTTP/1.1 402 Payment Required
@@ -146,14 +148,19 @@ From the repository root, with `flyctl` signed in:
 ## In operation
 
 - The machine runs all the time: `fly.toml` turns off Fly.io's automatic stop and start, and keeps one machine.
-- The gate keeps its sessions in memory. A deploy or a restart drops every open connection and every session the gate
-  knew. The new process's start-up then closes each session the old one left open while it is still paid for: the
-  seller is paid for the time used and the buyer gets the rest back. A session whose paid time has run out by then is
-  the sweeper's. Keep the margin on the funding key for those closes (above).
+- The gate keeps its sessions in memory, so a deploy or a restart drops every open connection. As it starts, the new
+  process's gate restores from the chain the sessions that name its receiver authorizer and that it still sells: their
+  buyers reconnect, and go on to the end of their paid time; a session that nobody reconnects to is closed
+  `idleCloseSeconds` (30 s) after the restore, and its buyer gets the rest back. A session whose paid time ran out
+  meanwhile is closed at once, or by the sweeper. Each is logged (`restore`), then the count (`restored`).
+- Before that, the start-up closes each session that the old process left open on terms the gate no longer offers,
+  after a change of price for example, while it is still paid for: the seller is paid for the time used and the buyer
+  gets the rest back. Keep the margin on the funding key for those closes (above).
 - The stream listens only after that start-up, which `fly.toml` allows 90 s. A buyer's close made before it fails to
-  connect, and the start-up's close ends the session on the chain, where the buyer's client can see it. After it
-  listens, a close for a session the new gate does not know answers `404`: such a session, the sweeper's or one whose
-  close failed, ends at its paid time.
+  connect. Once it listens, a close of a session that the gate has yet to restore waits for the restore, 20 s at most:
+  10 s beyond the 10 s that the gate gives a node to catch up.
+  If the gate cannot list the sessions (a `restore_failed` line: set `STINT_SELLER_SCAN_RPC_URL` if the provider refuses
+  `getProgramAccounts`), it tries again, and a buyer who reconnects is served all the same.
 - The facilitator is not public. The `closeUrl` in the offers names its internal address, `http://127.0.0.1:<port>/close`:
   a client that falls back on the sponsored close would call that address on the buyer's own machine, so that
   fallback does not apply to this deployment. The gate's close is the path.

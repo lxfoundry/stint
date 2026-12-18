@@ -12,7 +12,7 @@ import { startStream, type StreamConfig } from "@lxfoundry/stint-example-stream"
 import { startFacilitator } from "@lxfoundry/stint-facilitator";
 import { createFacilitatorClient, createRpcChain } from "@lxfoundry/stint-gate";
 import { STINT_PROGRAM_ADDRESS } from "@lxfoundry/stint-program-client";
-import { SOLANA_DEVNET, USDC_DEVNET, associatedTokenAddress, redactUrls, type RetryOptions, type Terms } from "@lxfoundry/stint-x402";
+import { SOLANA_DEVNET, USDC_DEVNET, associatedTokenAddress, redactUrls, type RetryOptions, type SellerTerms, type Terms } from "@lxfoundry/stint-x402";
 import { assertDevnet, assertProgramDeployed, closeLeftSessions, ensureTokenAccount, fundingNeeded, lamportsToSend, topUpSol } from "./chain.js";
 import type { SellerConfig } from "./config.js";
 import { deriveSellerKeys, type SellerKeys } from "./keys.js";
@@ -54,6 +54,18 @@ export function sellerGateSettings(keys: { readonly seller: Address; readonly re
     idleCloseSeconds: IDLE_CLOSE_SECONDS,
     maxTimeoutSeconds: MAX_TIMEOUT_SECONDS,
     readRetry: READ_RETRY,
+  };
+}
+
+/** What the gate sells, as its check of a session's terms takes it (spec §7.2, check 4), from its settings. */
+export function sellerTerms(keys: { readonly seller: Address; readonly receiverAuthorizer: KeyPairSigner }): SellerTerms {
+  const settings = sellerGateSettings(keys);
+  return {
+    programId: STINT_PROGRAM_ADDRESS,
+    asset: settings.asset.mint,
+    payTo: settings.payTo,
+    receiverAuthorizer: settings.receiverAuthorizer.address,
+    terms: settings.terms,
   };
 }
 
@@ -109,7 +121,8 @@ async function fundStack(rpc: Rpc<SolanaRpcApi>, keys: SellerKeys): Promise<void
 /**
  * The example seller (spec §6, §7, §8): Kora behind its API key, the facilitator with its sweeper on 127.0.0.1, and
  * the stream with its gate on `config.host:config.port`, announcing `config.publicOrigin`. It starts only on devnet,
- * with the program deployed, once its keys hold their SOL and the sessions an earlier process left open are closed.
+ * with the program deployed, once its keys hold their SOL and the sessions an earlier process left open on terms the gate
+ * no longer offers are closed. The gate restores the others as it starts (spec §7.3).
  */
 export async function startSeller(config: SellerConfig, log: Log = jsonLog): Promise<RunningSeller> {
   const rpc = createSolanaRpc(config.rpcUrl);
@@ -120,10 +133,13 @@ export async function startSeller(config: SellerConfig, log: Log = jsonLog): Pro
   if (scanRpc !== rpc) await assertDevnet(scanRpc);
   await assertProgramDeployed(rpc);
   await fundStack(rpc, keys);
-  const cleaned = await closeLeftSessions(rpc, scanRpc, keys.funding.signer, {
-    rentPayer: keys.rentPayer.signer.address,
-    receiverAuthorizer: keys.receiverAuthorizer.signer,
-  });
+  const cleaned = await closeLeftSessions(
+    rpc,
+    scanRpc,
+    keys.funding.signer,
+    { rentPayer: keys.rentPayer.signer.address, receiverAuthorizer: keys.receiverAuthorizer.signer },
+    sellerTerms({ seller: keys.seller.signer.address, receiverAuthorizer: keys.receiverAuthorizer.signer }),
+  );
   log({ event: "start_clean_up", closed: cleaned.closed, failed: cleaned.failed });
 
   // Filled as each service starts, the last started first: the stops run in that order.
@@ -180,8 +196,9 @@ export async function startSeller(config: SellerConfig, log: Log = jsonLog): Pro
       gate: {
         ...sellerGateSettings({ seller: keys.seller.signer.address, receiverAuthorizer: keys.receiverAuthorizer.signer }),
         facilitator: createFacilitatorClient(facilitator.url, facilitatorApiKey),
-        // The gate follows each session's account over the node's WebSocket (spec §7.3).
-        chain: createRpcChain(rpc, createSolanaRpcSubscriptions(config.wsUrl)),
+        // The gate follows each session's account over the node's WebSocket (spec §7.3), and lists the sessions it
+        // restores on the scan endpoint.
+        chain: createRpcChain(rpc, createSolanaRpcSubscriptions(config.wsUrl), scanRpc),
         log,
       },
     });
