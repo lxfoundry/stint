@@ -60,7 +60,8 @@ export interface StackControl {
   /** Stops the gate and its connections. The facilitator, its sweeper and Kora keep running. */
   stopGate(): Promise<void>;
   /**
-   * Starts the gate again on the port it had, so that `gateUrl` stays valid. The new gate has no memory of earlier sessions.
+   * Starts the gate again on the port it had, so that `gateUrl` stays valid. The new gate restores from the chain the
+   * sessions that are still running on its terms (spec §7.3, "Restarts"); it has no other memory of earlier sessions.
    * `options` hold for that gate only: the next start without them brings up an ordinary one.
    */
   startGate(options?: GateStartOptions): Promise<void>;

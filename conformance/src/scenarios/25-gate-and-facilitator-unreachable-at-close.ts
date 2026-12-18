@@ -34,8 +34,8 @@ export async function whileGateAndFacilitatorStopped<T>(stack: StackControl, wor
  * Scenario 25 (spec §12.7): the gate and the facilitator cannot be reached when the buyer closes. With SOL on the
  * authority, and a node, the client's close fallback (spec §9.3) ends with a close of its own on the chain: refunded as
  * in scenario 1. Without SOL, nothing can close the session before its paid time runs out: the client says so, and the
- * session runs to expiry. Once the facilitator is back, its sweeper closes it with `AtExpiry`, and the receiver is paid
- * the whole deposit.
+ * session runs to expiry. Once the gate and the facilitator are back, the restarted gate, which restores the session
+ * (spec §7.3, "Restarts"), or the sweeper closes it with `AtExpiry`, and the receiver is paid the whole deposit.
  */
 export async function gateAndFacilitatorUnreachableAtClose(context: ScenarioContext): Promise<void> {
   const stack = context.stack;
@@ -91,9 +91,10 @@ export async function gateAndFacilitatorUnreachableAtClose(context: ScenarioCont
     stranded.id,
     context.readRetry,
     Math.max(0, paidUntilMs - Date.now()) + 30_000,
-    "the sweeper closes the session without SOL within 30 s of paid_until",
+    "the restarted gate or the sweeper closes the session without SOL within 30 s of paid_until",
     closePollMs(context.target),
   );
+  // The restored gate's idle close would come later: idleCloseSeconds after the restore, which is after paid_until.
   expectEqual(found.event.kind, CloseKind.AtExpiry, "the session without SOL ran to expiry, and was closed with AtExpiry");
   expectEqual(found.event.claimed + found.event.owed, storedStranded.deposited, "the whole deposit is charged");
   expectEqual(found.event.refunded + found.event.redirected, 0n, "nothing is refunded");

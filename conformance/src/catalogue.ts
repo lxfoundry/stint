@@ -19,6 +19,7 @@ import { verifyValidOpen } from "./scenarios/19-verify-valid-open.js";
 import { otherMintRefused } from "./scenarios/20-other-mint.js";
 import { refundAccountClosed } from "./scenarios/21-refund-account-closed.js";
 import { exampleAgentTask } from "./scenarios/22-example-agent-task.js";
+import { gateRestart } from "./scenarios/23-gate-restart.js";
 import { gateUnreachableAtClose } from "./scenarios/24-gate-unreachable-at-close.js";
 import { gateAndFacilitatorUnreachableAtClose } from "./scenarios/25-gate-and-facilitator-unreachable-at-close.js";
 import { expiredSessionNobodyCloses } from "./scenarios/26-expired-session-nobody-closes.js";
@@ -75,7 +76,7 @@ export const catalogue: readonly Scenario[] = [
   required(20, "Session opened on-chain with the gate's terms but another mint", otherMintRefused),
   required(21, "Refund account closed, then the session: the refund waits for a claim", refundAccountClosed),
   required(22, "The example agent's task, scripted", exampleAgentTask, ["stack"]),
-  pending(23, "The gate restarts with a session open", ["stack"], "ownStack"),
+  required(23, "The gate restarts with a session open", gateRestart, ["stack"], "ownStack"),
   required(24, "The gate is unreachable when the buyer closes", gateUnreachableAtClose, ["stack"], "ownStack"),
   required(25, "The gate and the facilitator are unreachable when the buyer closes", gateAndFacilitatorUnreachableAtClose, ["stack"], "ownStack"),
   required(26, "An expired session that nobody closes", expiredSessionNobodyCloses, ["stack"], "ownStack"),
