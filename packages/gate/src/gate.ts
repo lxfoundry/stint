@@ -291,6 +291,9 @@ export function createGate<U>(config: GateConfig<U>): Gate {
   let nextPass: (() => void) | undefined;
   /** Clears the bounds of the restore's calls under way: a stopped gate arms nothing. */
   const callBounds = new Set<() => void>();
+  /** Resolves when the gate stops: a request waiting for the restore's first pass is answered then. */
+  let markStopped!: () => void;
+  const whenStopped = new Promise<void>((resolve) => (markStopped = resolve));
   const wss = new WebSocketServer({ noServer: true, maxPayload: config.maxMessageBytes ?? 64 * 1024 });
   const sessions = new Map<Address, Tracked<U>>();
   /** Sessions being provisioned, so a retried open waits for the first instead of provisioning again. */
@@ -1202,12 +1205,13 @@ export function createGate<U>(config: GateConfig<U>): Gate {
   /**
    * The session this gate tracks at `session`. While the first pass of the restore runs, a session the gate does not
    * track yet may be one that it restores: the caller waits for that pass, `RESTORE_WAIT_MS` more than the pass's wait
-   * for a node's lag at most (spec §7.3, "Restarts"). A connect does not wait: it adopts the session.
+   * for a node's lag at most (spec §7.3, "Restarts"), or until the gate stops. A connect does not wait: it adopts the
+   * session.
    */
   async function tracking(session: Address): Promise<Tracked<U> | undefined> {
     const tracked = sessions.get(session);
-    if (tracked || !firstPass) return tracked;
-    await within(firstPass, RESTORE_WAIT_MS + readRetry.attempts * readRetry.delayMs);
+    if (tracked || !firstPass || stopped) return tracked;
+    await within(Promise.race([firstPass, whenStopped]), RESTORE_WAIT_MS + readRetry.attempts * readRetry.delayMs);
     return sessions.get(session);
   }
 
@@ -1258,18 +1262,21 @@ export function createGate<U>(config: GateConfig<U>): Gate {
   }
 
   /**
-   * One pass of the restore. Lists the running sessions that name the gate's receiver authorizer, keeps those on its
-   * terms (check 4 of spec §7.2, the mint included), then, once a node has had the time the gate gives it to catch up
-   * (`readRetry`), as for a connect that adopts a session, reads each again on its own node: the listing may come from
-   * another endpoint, which is not taken on trust, or from a node that lags. A session still running, still on its terms,
-   * that the gate has not ended, is tracked: restored, or, if its paid time has run out on the session clock, closed
-   * without its resource. A session the gate tracks when it is listed is not read again, and a gate that stops tracks
-   * nothing more. Resolves once every session restored is tracked: true when the listing and every read succeeded, false
-   * when a read failed or did not answer, or its own node did not show a session listed. A listing that fails, or does
+   * One pass of the restore. Lists the running sessions that name the gate's receiver authorizer, asking again within
+   * `readRetry` an endpoint that has not reached the slot of the gate's own node yet, keeps those on its terms (check 4
+   * of spec §7.2, the mint included), then, once a node has had the time the gate gives it to catch up (`readRetry`)
+   * after the listing answered, as for a connect that adopts a session, reads each again on its own node: the listing
+   * may come from another endpoint, which is not taken on trust, or from a node that lags. A session still running,
+   * still on its terms, that the gate has not ended, is tracked: restored, or, if its paid time has run out on the
+   * session clock, closed without its resource. A session the gate tracks when it is listed, or by the time it is read
+   * again, is left as it is, and a gate that stops tracks nothing more. Resolves once every session restored is tracked:
+   * true when the listing and every read succeeded, false when a read failed or did not answer, or its own node did not
+   * show a session listed. A listing that fails, that the endpoint still refuses once `readRetry` is spent, or that does
    * not answer within `RESTORE_CALL_MS`, rejects.
    */
   async function restorePass(list: NonNullable<GateChain["listSessions"]>): Promise<boolean> {
-    const listed = await bounded(upstream(() => list(config.receiverAuthorizer.address)), "the listing");
+    const listed = await bounded(readUntilFound(() => upstream(() => list(config.receiverAuthorizer.address)), readRetry), "the listing");
+    if (!listed) throw new Error("the listing's endpoint has not reached the slot of the gate's node");
     const candidates = listed.filter(({ address, stored }) => sessionMatches(stored, seller) && !sessions.has(address) && !provisioning.has(address));
     if (candidates.length > 0) await sleep(readRetry.attempts * readRetry.delayMs);
     let complete = true;
@@ -1293,9 +1300,10 @@ export function createGate<U>(config: GateConfig<U>): Gate {
         log({ event: "restore_failed", session: address, error: "not found on the gate's node" });
         continue;
       }
+      // A session tracked meanwhile, through an open settled again or a connect that adopted it, is left as it is: it is not
+      // one the restore brought back.
+      if (sessions.has(address) || provisioning.has(address)) continue;
       if (!sessionMatches(stored, seller) || hasEnded(address, stored.startedAt)) continue;
-      // A session tracked meanwhile, through an open settled again or a connect that adopted it, is left as it is: `track`
-      // joins it.
       const expired = Number(paidUntil(stored)) * 1000 <= sessionClock();
       log({ event: "restore", session: address, expired });
       restored.push(track(address, stored, expired ? "expired" : "existing"));
@@ -1411,6 +1419,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
     },
     async close() {
       stopped = true;
+      markStopped();
       nextPass?.();
       for (const clear of callBounds) clear();
       callBounds.clear();

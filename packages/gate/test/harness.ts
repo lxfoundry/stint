@@ -150,9 +150,10 @@ export interface Harness {
   onSettleClose?: () => void;
   /**
    * How many reads the fake chain answers with nothing before the real answer, and the reads made. A read after a
-   * settlement that answers nothing is a node that does not show the settlement's transaction yet.
+   * settlement that answers nothing is a node that does not show the settlement's transaction yet; a listing that answers
+   * nothing, an endpoint that has not reached the slot of the gate's own node yet.
    */
-  missing: { session: number; closedEvent: number; after: number };
+  missing: { session: number; closedEvent: number; after: number; list: number };
   reads: { session: number; closedEvent: number; lastClose: number; after: number; list: number };
   /** Rejections that escaped `handleRequest`: the gate must contain its own errors. */
   escaped: unknown[];
@@ -232,7 +233,7 @@ export async function startHarness(
       reconcile: false,
     },
     hold: {},
-    missing: { session: 0, closedEvent: 0, after: 0 },
+    missing: { session: 0, closedEvent: 0, after: 0, list: 0 },
     reads: { session: 0, closedEvent: 0, lastClose: 0, after: 0, list: 0 },
     escaped: [],
     clock,
@@ -256,10 +257,11 @@ export async function startHarness(
     },
     // A held listing is counted when it starts, and lists the chain as it is when it is released.
     listSessions: async (receiverAuthorizer) => {
-      harness.reads.list++;
+      const behind = harness.reads.list++ < harness.missing.list;
       await harness.hold.list;
       // A node that refuses program-account queries, quoting its URL, which can carry a key.
       if (harness.fail.list) throw new Error("HTTP error (400) from https://rpc.example.com/v2/key-123");
+      if (behind) return undefined;
       const listed = harness.listed
         ? [...harness.listed]
         : [...harness.sessions].filter(([, stored]) => stored.receiverAuthorizer === receiverAuthorizer && stored.endedAt === 0n);

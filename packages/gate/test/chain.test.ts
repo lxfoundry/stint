@@ -203,8 +203,8 @@ describe("the RPC chain's listing of running sessions (spec §7.3, \"Restarts\")
     const listed = await createRpcChain(rpc).listSessions!(authorizer);
 
     expect(listed).toHaveLength(1);
-    expect(listed[0]!.address).toBe(first);
-    expect(listed[0]!.stored).toMatchObject({ authority: args.authority, receiverAuthorizer: authorizer, deposited: 30_000n });
+    expect(listed![0]!.address).toBe(first);
+    expect(listed![0]!.stored).toMatchObject({ authority: args.authority, receiverAuthorizer: authorizer, deposited: 30_000n });
   });
 
   it("lists on the scan endpoint when it is given one, no earlier than the slot of the chain's own RPC, and on its own RPC otherwise", async () => {
@@ -223,6 +223,20 @@ describe("the RPC chain's listing of running sessions (spec §7.3, \"Restarts\")
     expect([own.calls.length, scan.calls.length]).toEqual([1, 1]);
     expect(slots).toHaveLength(1);
     expect(own.calls[0]![1]).not.toHaveProperty("minContextSlot");
+  });
+
+  it("answers nothing yet when the scan endpoint has not reached the slot of the chain's own RPC", async () => {
+    const own = rpcListing([]);
+    const ownRpc = { ...own.rpc, getSlot: () => ({ send: async () => 9_000n }) } as unknown as Rpc<SolanaRpcApi>;
+    const behind = {
+      getProgramAccounts: () => ({
+        send: async () => {
+          throw new SolanaError(SOLANA_ERROR__JSON_RPC__SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED, { contextSlot: 8_998n });
+        },
+      }),
+    } as unknown as Rpc<SolanaRpcApi>;
+
+    expect(await createRpcChain(ownRpc, undefined, behind).listSessions!((await generateKeyPairSigner()).address)).toBeUndefined();
   });
 
   it("still rejects when the endpoint refuses the query", async () => {

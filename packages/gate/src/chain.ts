@@ -61,10 +61,11 @@ export interface GateChain {
    * The running sessions whose `receiver_authorizer` is `receiverAuthorizer` (spec §7.3, "Restarts"), at `confirmed`: a
    * program-account query filtered on the account's size, its discriminator, that field and `ended_at = 0`. An account
    * listed that does not hold a running session is left out. The endpoint that answers may be a third party's, so the
-   * gate checks the terms of what is listed, and reads each session again on its own node. Optional: a gate whose chain
-   * cannot list restores nothing after a restart.
+   * gate checks the terms of what is listed, and reads each session again on its own node. Undefined when that endpoint
+   * has not reached yet the slot of the gate's own node: the gate asks again. Optional: a gate whose chain cannot list
+   * restores nothing after a restart.
    */
-  listSessions?(receiverAuthorizer: Address): Promise<readonly ListedSession[]>;
+  listSessions?(receiverAuthorizer: Address): Promise<readonly ListedSession[] | undefined>;
   /**
    * Follows the account at `session` at `confirmed` (spec §7.3): `onChange` receives the session after each change to the
    * account, or undefined once the address holds no Stint session; `onError` receives a subscription that failed or ended,
@@ -129,7 +130,8 @@ export function createRpcChain(
     lastClose: async (session, notCloses) => (await findClose(rpc, session, undefined, notCloses))?.event,
     async listSessions(receiverAuthorizer) {
       // A scan endpoint is another node, which may lag behind the gate's own: it answers only once it has reached the slot
-      // the gate's node is at, or refuses, so that the listing leaves out no session that the gate's node shows.
+      // the gate's node is at, or refuses, so that the listing leaves out no session that the gate's node shows. A refusal
+      // answers nothing yet, as a read after a settlement does: the gate asks again.
       const minContextSlot = scanRpc === rpc ? undefined : await rpc.getSlot({ commitment: "confirmed" }).send();
       const accounts = await scanRpc
         .getProgramAccounts(STINT_PROGRAM_ADDRESS, {
@@ -144,7 +146,12 @@ export function createRpcChain(
             { memcmp: { offset: ENDED_AT_OFFSET, bytes: RUNNING, encoding: "base58" } },
           ],
         })
-        .send();
+        .send()
+        .catch((error: unknown) => {
+          if (isSolanaError(error, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED)) return undefined;
+          throw error;
+        });
+      if (!accounts) return undefined;
       const listed: ListedSession[] = [];
       for (const { pubkey, account } of accounts) {
         // Not taken on trust: an account that does not hold a running session of the program is left out. Typed as possibly

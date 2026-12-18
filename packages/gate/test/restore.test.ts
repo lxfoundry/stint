@@ -267,6 +267,27 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
     socket!.close();
   });
 
+  it("leaves to a connect that adopts it while the restore waits for a node's lag a session it listed, and does not count it as restored", async () => {
+    const list = holder();
+    const [session] = await restart(
+      1,
+      { before: (harness) => void (harness.hold.list = list.promise) },
+      { readRetry: { attempts: 1, delayMs: 1_000 } },
+    );
+    // The connect waits for a node's lag too, from before the listing answers: it adopts the session before the restore
+    // reads it again.
+    const connected = connect(session!, await token(session!, "connect"));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    list.release();
+    const { socket } = await connected;
+    await restored();
+
+    expect(h.logs).toContainEqual({ event: "restored", sessions: 0 });
+    expect(h.logs).not.toContainEqual(expect.objectContaining({ event: "restore" }));
+    expect(h.calls.provision.map((info) => info.session)).toEqual([session]);
+    socket!.close();
+  });
+
   it("lets a connect join the restore of its session: one provision", async () => {
     const provision = holder();
     const [session] = await restart(1, { before: (harness) => void (harness.hold.provision = provision.promise) });
@@ -345,6 +366,32 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
     expect(h.calls.provision.map((info) => info.session)).toEqual([session]);
   });
 
+  it("asks again, within its wait for a node's lag, for a listing that an endpoint behind its own node refuses", async () => {
+    const [session] = await restart(
+      1,
+      { before: (harness) => void (harness.missing.list = 2) },
+      { readRetry: { attempts: 3, delayMs: 200 } },
+    );
+    await restored();
+
+    expect(h.reads.list).toBe(3);
+    expect(h.logs).not.toContainEqual(expect.objectContaining({ event: "restore_failed" }));
+    expect(h.calls.provision.map((info) => info.session)).toEqual([session]);
+  });
+
+  it("fails a pass whose listing an endpoint behind its own node still refuses once that wait is over, and runs it again", async () => {
+    const [session] = await restart(1, { before: (harness) => void (harness.missing.list = 2) }, { readRetry: { attempts: 2, delayMs: 0 } });
+    await until(() => h.logs.some((entry) => entry.event === "restore_failed"), "the failed pass");
+
+    expect(h.logs).toContainEqual({ event: "restore_failed", error: "the listing's endpoint has not reached the slot of the gate's node" });
+    expect(h.timers.pending.map((timer) => timer.delayMs)).toEqual([RETRY_MS]);
+    h.timers.fire(h.timers.pending[0]!);
+    await restored();
+
+    expect(h.reads.list).toBe(3);
+    expect(h.calls.provision.map((info) => info.session)).toEqual([session]);
+  });
+
   it("fails a pass whose listing does not answer within 30 s, and runs it again", async () => {
     const [session] = await restart(1, { before: (harness) => void (harness.hold.list = new Promise<void>(() => {})) });
     await until(() => h.timers.pending.some((timer) => timer.delayMs === CALL_MS), "the listing's bound");
@@ -401,6 +448,36 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
     expect(h.logs).toContainEqual({ event: "restore_given_up" });
     expect(h.reads.list).toBe(1);
     expect(h.timers.pending).toEqual([]);
+  });
+
+  it("gives the restore up maxSeconds after the gate started, however late its first pass failed", async () => {
+    await restart(1, { before: (harness) => void (harness.hold.list = new Promise<void>(() => {})) });
+    await until(() => h.timers.pending.some((timer) => timer.delayMs === CALL_MS), "the listing's bound");
+    // The first pass fails once its listing's bound has run out: 30 s after the start.
+    h.timers.fire(h.timers.pending.find((timer) => timer.delayMs === CALL_MS)!);
+    await until(() => h.logs.some((entry) => entry.event === "restore_failed"), "the failed pass");
+
+    h.clock.now = NOW_MS + 120_000;
+    h.timers.fire(h.timers.pending[0]!, { advance: false });
+
+    expect(h.logs).toContainEqual({ event: "restore_given_up" });
+    expect(h.reads.list).toBe(1);
+  });
+
+  it("waits twice as long before each pass from 30 s after the first failure on, until it gives up", async () => {
+    await restart(1, { before: (harness) => void (harness.fail.list = true) });
+    const waits: number[] = [];
+    for (let failures = 1; failures <= 14; failures++) {
+      await until(() => h.logs.filter((entry) => entry.event === "restore_failed").length === failures, `failure ${failures}`);
+      const next = h.timers.pending.find((timer) => timer.delayMs !== CALL_MS)!;
+      waits.push(next.delayMs);
+      h.timers.fire(next);
+    }
+
+    // Each wait moves the session clock on: the 11th failure comes 30 s after the first, and the last wait ends 120 s after the start.
+    expect(waits).toEqual([...Array<number>(10).fill(RETRY_MS), 6_000, 12_000, 24_000, 48_000]);
+    expect(h.logs).toContainEqual({ event: "restore_given_up" });
+    expect(h.reads.list).toBe(14);
   });
 
   it("runs a pass again when a read fails, and reconciles once, when a pass has read every session", async () => {
@@ -468,6 +545,32 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
     expect(h.calls.reconcile[0]!.map((info) => info.session).sort()).toEqual([restoredOne, opened].sort());
   });
 
+  it("does not reconcile once it has stopped while the sessions being provisioned were", async () => {
+    const list = holder();
+    const provision = holder();
+    const { prepareOpen, send } = helpers(() => h);
+    await restart(1, {
+      locate: true,
+      reconcile: true,
+      before: (harness) => {
+        harness.hold.list = list.promise;
+        harness.hold.provision = provision.promise;
+      },
+    });
+    const { payload } = await prepareOpen();
+    const answer = send(payload);
+    await until(() => h.calls.provision.length === 1, "the open's provision");
+    list.release();
+    await restored();
+
+    await h.gate.close();
+    provision.release();
+    await answer;
+    await settleDown();
+
+    expect(h.calls.reconcile).toEqual([]);
+  });
+
   it("reconciles with every session it tracks then, one adopted during the restore included, and logs a reconcile that fails", async () => {
     const list = holder();
     const [restoredOne, adopted] = await restart(2, {
@@ -518,6 +621,19 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
     expect(h.timers.pending).toEqual([]);
   });
 
+  it("answers at once, once it has stopped, a request for a session it does not track, one that waited for the first pass included", async () => {
+    const [held, later] = await restart(2, { before: (harness) => void (harness.hold.list = new Promise<void>(() => {})) });
+    const outage = h.gate.reportOutage(held!);
+    await settleDown();
+    const started = performance.now();
+
+    await h.gate.close();
+
+    expect(await outage).toBe("unknown");
+    expect(await h.gate.closeByResource(later!)).toEqual({ status: "unknown" });
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it("tracks nothing that it reads once it has stopped", async () => {
     const read = holder();
     await restart(1, { before: (harness) => void (harness.hold.readSession = read.promise) });
@@ -535,7 +651,8 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
 
   it("arms no pass to come once it has stopped", async () => {
     await restart(1, { before: (harness) => void (harness.fail.list = true) });
-    await until(() => h.timers.pending.length === 1, "the next pass");
+    // The next pass's timer, not the listing's bound.
+    await until(() => h.timers.pending.some((timer) => timer.delayMs === RETRY_MS), "the next pass");
 
     await h.gate.close();
 
