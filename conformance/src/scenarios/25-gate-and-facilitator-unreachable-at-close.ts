@@ -34,8 +34,8 @@ export async function whileGateAndFacilitatorStopped<T>(stack: StackControl, wor
  * Scenario 25 (spec §12.7): the gate and the facilitator cannot be reached when the buyer closes. With SOL on the
  * authority, and a node, the client's close fallback (spec §9.3) ends with a close of its own on the chain: refunded as
  * in scenario 1. Without SOL, nothing can close the session before its paid time runs out: the client says so, and the
- * session runs to expiry. Once the facilitator is back, its sweeper closes it with `AtExpiry`, and the receiver is paid
- * the whole deposit.
+ * session runs to expiry. Once the gate and the facilitator are back, the restarted gate, which restores the session
+ * (spec §7.3, "Restarts"), or the sweeper closes it with `AtExpiry`, and the receiver is paid the whole deposit.
  */
 export async function gateAndFacilitatorUnreachableAtClose(context: ScenarioContext): Promise<void> {
   const stack = context.stack;
@@ -69,6 +69,15 @@ export async function gateAndFacilitatorUnreachableAtClose(context: ScenarioCont
   });
   payingSocket.terminate();
   strandedSocket.terminate();
+  // The gate is back. It closes the session it restores for want of a connection idleCloseSeconds (10 s for the test offer)
+  // after the restore at the soonest, and restores it once it has waited its bound on a node's lag: that must come after
+  // paid_until, for the session to run to expiry. The gate's clock is the wall clock, as this check's.
+  const paidUntilMs = stranded.paidUntil * 1_000;
+  const lagMs = context.readRetry.attempts * context.readRetry.delayMs;
+  expectTrue(
+    Date.now() + lagMs + 10_000 > paidUntilMs,
+    "the gate restarted at least idleCloseSeconds, beyond its wait on a node's lag, before paid_until: its idle close could come first",
+  );
 
   // With SOL: the client's own close, its fee paid by the buyer.
   const { receipt } = outcome;
@@ -85,13 +94,12 @@ export async function gateAndFacilitatorUnreachableAtClose(context: ScenarioCont
     `the client says that the session without SOL runs to the end of its paid time (${String(refusal)})`,
   );
   expectTrue(outcome.strandedOpen, "the session without SOL is still open once every step has failed");
-  const paidUntilMs = stranded.paidUntil * 1_000;
   const found = await awaitClose(
     context.rpc,
     stranded.id,
     context.readRetry,
     Math.max(0, paidUntilMs - Date.now()) + 30_000,
-    "the sweeper closes the session without SOL within 30 s of paid_until",
+    "the restarted gate or the sweeper closes the session without SOL within 30 s of paid_until",
     closePollMs(context.target),
   );
   expectEqual(found.event.kind, CloseKind.AtExpiry, "the session without SOL ran to expiry, and was closed with AtExpiry");

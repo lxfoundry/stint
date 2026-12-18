@@ -33,7 +33,7 @@ import {
   paidUntil,
   type Session,
 } from "@lxfoundry/stint-program-client";
-import { associatedTokenAddress, redactUrls } from "@lxfoundry/stint-x402";
+import { associatedTokenAddress, redactUrls, sessionMatches, type SellerTerms } from "@lxfoundry/stint-x402";
 import { fetchSysvarClock } from "@solana/sysvars";
 
 /** Devnet's genesis hash: the network identifier `solana:EtWT…` is its first 32 characters (spec §5.1). */
@@ -122,19 +122,26 @@ export interface ListedSession {
 
 /**
  * The sessions a start-up closes: those this deployment opened (its rent payer) for its gate (its receiver authorizer)
- * whose paid time has not run out. The receiver authorizer may close them before `paid_until` (spec §4.3); from then on
- * the sweeper closes them, as it closes any expired session naming the facilitator's rent payer (spec §6.4). A session
- * that a close has ended is not open any more, though its account stays while a share waits (spec §4.3).
+ * whose paid time has not run out, on terms that the gate no longer offers (`offered`), such as an earlier price. The
+ * gate restores the others when it starts (spec §7.3), and their buyers reconnect; it would refuse these. The receiver
+ * authorizer may close them before `paid_until` (spec §4.3); from then on the sweeper closes them, as it closes any
+ * expired session naming the facilitator's rent payer (spec §6.4). A session that a close has ended is not open any
+ * more, though its account stays while a share waits (spec §4.3).
  */
 export function closableAtStart(
   sessions: readonly ListedSession[],
   keys: { readonly rentPayer: Address; readonly receiverAuthorizer: Address },
   nowSeconds: bigint,
+  offered: SellerTerms,
 ): Address[] {
   return sessions
     .filter(
       ({ stored }) =>
-        !hasEnded(stored) && stored.rentPayer === keys.rentPayer && stored.receiverAuthorizer === keys.receiverAuthorizer && paidUntil(stored) > nowSeconds,
+        !hasEnded(stored) &&
+        stored.rentPayer === keys.rentPayer &&
+        stored.receiverAuthorizer === keys.receiverAuthorizer &&
+        paidUntil(stored) > nowSeconds &&
+        !sessionMatches(stored, offered),
     )
     .map(({ address }) => address);
 }
@@ -168,25 +175,27 @@ async function chainNow(rpc: Rpc<SolanaRpcApi>): Promise<bigint> {
 }
 
 /**
- * Closes the sessions an earlier process left open (`closableAtStart`, on the chain's clock), each with a `Standard`
- * close signed by the receiver authorizer, its fee paid by the funding key: the seller is paid for the time used, the
- * buyer refunded the rest. Each is read again on `rpc` first, since `scanRpc` may be another node. A share whose account
- * is closed waits in the vault for its owner's claim (spec §4.3), so nothing is created for anyone. A close that fails is
- * reported, and the session is left to the sweeper at its paid time. Never throws for one session.
+ * Closes the sessions an earlier process left open on terms that the gate no longer offers (`closableAtStart`, on the
+ * chain's clock), each with a `Standard` close signed by the receiver authorizer, its fee paid by the funding key: the
+ * seller is paid for the time used, the buyer refunded the rest. Each is read again on `rpc` first, since `scanRpc` may
+ * be another node. A share whose account is closed waits in the vault for its owner's claim (spec §4.3), so nothing is
+ * created for anyone. A close that fails is reported, and the session is left to the sweeper at its paid time. Never
+ * throws for one session.
  */
 export async function closeLeftSessions(
   rpc: Rpc<SolanaRpcApi>,
   scanRpc: Rpc<SolanaRpcApi>,
   funding: KeyPairSigner,
   keys: { readonly rentPayer: Address; readonly receiverAuthorizer: KeyPairSigner },
+  offered: SellerTerms,
 ): Promise<CleanUpReport> {
   const mine = { rentPayer: keys.rentPayer, receiverAuthorizer: keys.receiverAuthorizer.address };
   const report: { closed: Address[]; failed: { session: Address; error: string }[] } = { closed: [], failed: [] };
-  for (const session of closableAtStart(await listSessionsOf(scanRpc, keys.rentPayer), mine, await chainNow(rpc))) {
+  for (const session of closableAtStart(await listSessionsOf(scanRpc, keys.rentPayer), mine, await chainNow(rpc), offered)) {
     try {
       const current = await fetchMaybeSession(rpc, session, { commitment: "confirmed" });
       // Read just before the close is built: one read as expired is the sweeper's, and one read as ended is over.
-      if (!current.exists || closableAtStart([{ address: session, stored: current.data }], mine, await chainNow(rpc)).length === 0) continue;
+      if (!current.exists || closableAtStart([{ address: session, stored: current.data }], mine, await chainNow(rpc), offered).length === 0) continue;
       const stored = current.data;
       await sendInstructions(rpc, funding, [
         getCloseInstruction({

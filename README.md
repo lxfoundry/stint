@@ -127,7 +127,9 @@ payment sent twice is settled once and answered twice. The gate refuses a sessio
 another audience or purpose, or was used before, and adopts a session opened directly on-chain on the seller's terms
 when its buyer connects; one in another mint is refused. When the resource fails, or cannot start for
 a session just paid for, the gate closes the session without the minimum charge, so the buyer pays only for the time
-served. A resource can also end a session through the gate's private admin port, with the same waiver. The [plans](docs/plans/README.md) record how each stage was
+served. A resource can also end a session through the gate's private admin port, with the same waiver. A gate that
+restarts restores from the chain the sessions still running on its terms, with their timers, and closes those whose paid
+time ran out meanwhile. The [plans](docs/plans/README.md) record how each stage was
 built.
 
 A close always ends the session, and the charge stops there. If a party's USDC account is closed or frozen at that
@@ -146,7 +148,6 @@ the [Production release](https://github.com/lxfoundry/stint/milestone/1) milesto
 | Area | What is missing | Scenario | Issue |
 |---|---|---|---|
 | Scale and restarts | Run a seller's gate as several instances | 11 | [#35](https://github.com/lxfoundry/stint/issues/35) |
-| Scale and restarts | Restore a gate's sessions and timers after a restart | 23 | [#36](https://github.com/lxfoundry/stint/issues/36) |
 | Scale and restarts | A client state store, and recovery of leftover sessions at start-up | 29 | [#37](https://github.com/lxfoundry/stint/issues/37) |
 | Scale and restarts | Follow a payment whose settlement is pending, in the gate and in the client | 33 | [#38](https://github.com/lxfoundry/stint/issues/38) |
 | Test harness | Move the network's time forward in the local harness | 31 | [#39](https://github.com/lxfoundry/stint/issues/39) |
@@ -385,7 +386,7 @@ watch: it plays no part in any scenario, and the fees that runs spend are the on
 come back to it, apart from the rent, paid once for a seed, of scenario 20's second mint and of the seller's account
 for it.
 
-Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 30, 32, 34, 35 and 36 pass on devnet.
+Scenarios 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 30, 32, 34, 35 and 36 pass on devnet.
 
 A run checks that the endpoint is devnet and that the program is deployed, then cleans up: it closes
 every session that the seed's keys have open, revokes the allowances they granted, and returns what they hold to

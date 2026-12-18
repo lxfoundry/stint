@@ -30,7 +30,7 @@ import {
   type Session,
   type SessionArgs,
 } from "@lxfoundry/stint-program-client";
-import { associatedTokenAddress } from "@lxfoundry/stint-x402";
+import { associatedTokenAddress, type SellerTerms } from "@lxfoundry/stint-x402";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEVNET_GENESIS_HASH,
@@ -94,18 +94,38 @@ describe("the SOL the stack's keys are given", () => {
   });
 });
 
+/**
+ * What the deployment's gate sells now, for `receiverAuthorizer`: 2,000 base units a second, so that a session of the
+ * fixtures, at 1,000, is on terms it no longer offers, unless `terms` say otherwise.
+ */
+const offeredBy = (receiverAuthorizer: Address, terms: Partial<SellerTerms["terms"]> = {}): SellerTerms => ({
+  programId: STINT_PROGRAM_ADDRESS,
+  asset: MINT,
+  payTo: RECEIVER,
+  receiverAuthorizer,
+  terms: { rate: 2_000n, minSeconds: 5, maxSeconds: 300, ...terms },
+});
+
 describe("the sessions the start-up closes", () => {
-  it("closes the deployment's own sessions that are still paid for, and leaves the rest to the sweeper or their owner", () => {
+  const mine = { rentPayer: RENT_PAYER, receiverAuthorizer: AUTHORIZER };
+
+  it("closes the deployment's own sessions that are still paid for on terms it no longer offers, and leaves the rest to the sweeper or their owner", () => {
     const sessions = [listed(A), listed(B, { startedAt: 900n }), listed(C, { rentPayer: OTHER }), listed(D, { receiverAuthorizer: OTHER })];
-    expect(closableAtStart(sessions, { rentPayer: RENT_PAYER, receiverAuthorizer: AUTHORIZER }, 1_050n)).toEqual([A]);
+    expect(closableAtStart(sessions, mine, 1_050n, offeredBy(AUTHORIZER))).toEqual([A]);
+  });
+
+  it("leaves alone a session on the terms the gate offers, which the gate restores", () => {
+    const onTerms = listed(A, { mint: MINT, receiver: RECEIVER, minSeconds: 5, maxSeconds: 300 });
+    expect(closableAtStart([onTerms], mine, 1_050n, offeredBy(AUTHORIZER, { rate: 1_000n }))).toEqual([]);
+    expect(closableAtStart([onTerms], mine, 1_050n, offeredBy(AUTHORIZER))).toEqual([A]);
   });
 
   it("leaves alone a session that a close has ended, whose account stays while a share waits", () => {
-    expect(closableAtStart([listed(A, { endedAt: 1_040n })], { rentPayer: RENT_PAYER, receiverAuthorizer: AUTHORIZER }, 1_050n)).toEqual([]);
+    expect(closableAtStart([listed(A, { endedAt: 1_040n })], mine, 1_050n, offeredBy(AUTHORIZER))).toEqual([]);
   });
 
   it("leaves a session alone from its paid_until on", () => {
-    expect(closableAtStart([listed(A)], { rentPayer: RENT_PAYER, receiverAuthorizer: AUTHORIZER }, 1_100n)).toEqual([]);
+    expect(closableAtStart([listed(A)], mine, 1_100n, offeredBy(AUTHORIZER))).toEqual([]);
   });
 });
 
@@ -304,7 +324,9 @@ describe("the start-up close", () => {
     const scan = await fakeNode({ getProgramAccounts: () => listing([[SECOND, stored]]) });
     const node = await fakeNode(chainAnswers(new Map([[SECOND, stored]]), [1_050n]));
 
-    await expect(closeLeftSessions(node.rpc, scan.rpc, funding, { rentPayer: RENT_PAYER, receiverAuthorizer: authorizer })).resolves.toEqual({ closed: [SECOND], failed: [] });
+    await expect(
+      closeLeftSessions(node.rpc, scan.rpc, funding, { rentPayer: RENT_PAYER, receiverAuthorizer: authorizer }, offeredBy(authorizer.address)),
+    ).resolves.toEqual({ closed: [SECOND], failed: [] });
 
     // The sessions are listed on the scan node; each is read again, and closed, on the other.
     expect(scan.asked.map(({ method }) => method)).toEqual(["getProgramAccounts"]);
@@ -337,7 +359,21 @@ describe("the start-up close", () => {
     // Paid for at the listing, on the chain's clock; at 1,100, when it is read again, it is the sweeper's.
     const node = await fakeNode(chainAnswers(new Map([[SECOND, expired]]), [1_050n, 1_100n]));
 
-    await expect(closeLeftSessions(node.rpc, scan.rpc, funding, { rentPayer: RENT_PAYER, receiverAuthorizer: authorizer })).resolves.toEqual({ closed: [], failed: [] });
+    await expect(
+      closeLeftSessions(node.rpc, scan.rpc, funding, { rentPayer: RENT_PAYER, receiverAuthorizer: authorizer }, offeredBy(authorizer.address)),
+    ).resolves.toEqual({ closed: [], failed: [] });
+    expect(node.asked.map(({ method }) => method)).not.toContain("sendTransaction");
+  });
+
+  it("leaves a session on the terms the gate offers to the gate's restore, and sends nothing for it", async () => {
+    const { funding, authorizer } = await signers();
+    const stored = sessionBytes(RENT_PAYER, authorizer.address);
+    const scan = await fakeNode({ getProgramAccounts: () => listing([[SECOND, stored]]) });
+    const node = await fakeNode(chainAnswers(new Map([[SECOND, stored]]), [1_050n]));
+
+    await expect(
+      closeLeftSessions(node.rpc, scan.rpc, funding, { rentPayer: RENT_PAYER, receiverAuthorizer: authorizer }, offeredBy(authorizer.address, { rate: 1_000n })),
+    ).resolves.toEqual({ closed: [], failed: [] });
     expect(node.asked.map(({ method }) => method)).not.toContain("sendTransaction");
   });
 
@@ -360,7 +396,7 @@ describe("the start-up close", () => {
       },
     });
 
-    const report = await closeLeftSessions(node.rpc, scan.rpc, funding, { rentPayer: RENT_PAYER, receiverAuthorizer: authorizer });
+    const report = await closeLeftSessions(node.rpc, scan.rpc, funding, { rentPayer: RENT_PAYER, receiverAuthorizer: authorizer }, offeredBy(authorizer.address));
 
     expect(report.closed).toEqual([SECOND]);
     expect(report.failed).toEqual([{ session: FIRST, error: expect.stringContaining("https://rpc.example.invalid") }]);

@@ -1,5 +1,5 @@
-# The example seller as one always-on machine. The gate keeps sessions in memory, so the app runs one machine,
-# which Fly.io neither stops when idle nor starts a second of.
+# The example seller as one always-on machine. The gate keeps sessions in memory, and restores them from the chain when
+# it starts, so the app runs one machine, which Fly.io neither stops when idle nor starts a second of.
 # Deploy from the repository root (examples/seller/README.md):
 #   fly deploy . --config examples/seller/fly.toml --dockerfile examples/seller/Dockerfile --ignorefile examples/seller/Dockerfile.dockerignore --ha=false
 # --ha=false: a first deploy otherwise adds a spare machine, and two machines are two processes on one seed.
@@ -21,7 +21,7 @@ kill_timeout = 20
 
 [deploy]
   # One machine replaced by its successor. Not bluegreen or canary: those run two machines at once, two processes on
-  # one seed, each closing the other's sessions at its start-up.
+  # one seed, each restoring the other's sessions and closing as idle those whose buyers stay connected to the other.
   strategy = "rolling"
 
 [env]
@@ -37,7 +37,8 @@ kill_timeout = 20
   min_machines_running = 1
 
   [[http_service.checks]]
-    # The start-up funds the keys and closes the sessions an earlier machine left before the stream listens.
+    # The start-up funds the keys, and closes the sessions an earlier machine left on terms it no longer sells, before
+    # the stream listens.
     grace_period = "90s"
     interval = "15s"
     timeout = "5s"

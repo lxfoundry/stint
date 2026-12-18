@@ -3,9 +3,11 @@ import {
   containsBytes,
   fetchEncodedAccount,
   isSolanaError,
+  getBase58Decoder,
   parseBase64RpcAccount,
   signature as toSignature,
   type Address,
+  type Base58EncodedBytes,
   type MaybeEncodedAccount,
   type Rpc,
   type RpcSubscriptions,
@@ -22,6 +24,12 @@ import {
   type Session,
 } from "@lxfoundry/stint-program-client";
 import { fetchClosedEvent, findClose } from "@lxfoundry/stint-x402";
+
+/** A running session that the chain lists, with its address. */
+export interface ListedSession {
+  readonly address: Address;
+  readonly stored: Session;
+}
 
 /** The chain reads the gate needs, so tests can replace them. */
 export interface GateChain {
@@ -50,6 +58,15 @@ export interface GateChain {
    */
   lastClose?(session: Address, notCloses?: Set<string>): Promise<ClosedEvent | undefined>;
   /**
+   * The running sessions whose `receiver_authorizer` is `receiverAuthorizer` (spec §7.3, "Restarts"), at `confirmed`: a
+   * program-account query filtered on the account's size, its discriminator, that field and `ended_at = 0`. An account
+   * listed that does not hold a running session is left out. The endpoint that answers may be a third party's, so the
+   * gate checks the terms of what is listed, and reads each session again on its own node. Undefined when that endpoint
+   * has not reached yet the slot of the gate's own node: the gate asks again. Optional: a gate whose chain cannot list
+   * restores nothing after a restart.
+   */
+  listSessions?(receiverAuthorizer: Address): Promise<readonly ListedSession[] | undefined>;
+  /**
    * Follows the account at `session` at `confirmed` (spec §7.3): `onChange` receives the session after each change to the
    * account, or undefined once the address holds no Stint session; `onError` receives a subscription that failed or ended,
    * after which nothing more is reported. Returns what ends the subscription. Optional: a gate whose chain cannot follow an
@@ -57,6 +74,19 @@ export interface GateChain {
    */
   watchSession?(session: Address, onChange: (stored: Session | undefined) => void, onError: (error: unknown) => void): () => void;
 }
+
+/**
+ * Where a session account stores `receiver_authorizer`: discriminator 8, version 1, bump 1, authority 32, seed 8, mint 32
+ * and receiver 32 come first (`programs/stint/src/state.rs`).
+ */
+const RECEIVER_AUTHORIZER_OFFSET = 114n;
+/**
+ * Where it stores `ended_at`: after the receiver authorizer come the refund owner 32, the rent payer 32, the rate 8, the two
+ * durations 4 each, the start 8, the deposit 8 and the claims 8.
+ */
+const ENDED_AT_OFFSET = 250n;
+/** `ended_at` of a running session, 8 bytes of zero, in base58. */
+const RUNNING = "11111111" as Base58EncodedBytes;
 
 /**
  * The running session an account holds, or undefined: no account, a wallet, an account of another program, a closed one, or
@@ -69,8 +99,15 @@ function sessionIn(account: MaybeEncodedAccount): Session | undefined {
   return hasEnded(stored) ? undefined : stored;
 }
 
-/** The chain over an RPC client and, to follow session accounts, an RPC subscriptions client. */
-export function createRpcChain(rpc: Rpc<SolanaRpcApi>, subscriptions?: RpcSubscriptions<SolanaRpcSubscriptionsApi>): GateChain {
+/**
+ * The chain over an RPC client and, to follow session accounts, an RPC subscriptions client. `scanRpc` answers the
+ * listing of sessions after a restart, for a node that refuses program-account queries; default `rpc`.
+ */
+export function createRpcChain(
+  rpc: Rpc<SolanaRpcApi>,
+  subscriptions?: RpcSubscriptions<SolanaRpcSubscriptionsApi>,
+  scanRpc: Rpc<SolanaRpcApi> = rpc,
+): GateChain {
   const chain: GateChain = {
     latestBlockhash: async () => (await rpc.getLatestBlockhash({ commitment: "confirmed" }).send()).value,
     // Any address can be asked about: a wallet, or an account of another program, is not a session.
@@ -91,6 +128,39 @@ export function createRpcChain(rpc: Rpc<SolanaRpcApi>, subscriptions?: RpcSubscr
     },
     closedEvent: (signature) => fetchClosedEvent(rpc, signature),
     lastClose: async (session, notCloses) => (await findClose(rpc, session, undefined, notCloses))?.event,
+    async listSessions(receiverAuthorizer) {
+      // A scan endpoint is another node, which may lag behind the gate's own: it answers only once it has reached the slot
+      // the gate's node is at, or refuses, so that the listing leaves out no session that the gate's node shows. A refusal
+      // answers nothing yet, as a read after a settlement does: the gate asks again.
+      const minContextSlot = scanRpc === rpc ? undefined : await rpc.getSlot({ commitment: "confirmed" }).send();
+      const accounts = await scanRpc
+        .getProgramAccounts(STINT_PROGRAM_ADDRESS, {
+          commitment: "confirmed",
+          encoding: "base64",
+          ...(minContextSlot === undefined ? {} : { minContextSlot }),
+          filters: [
+            { dataSize: BigInt(getSessionSize()) },
+            { memcmp: { offset: 0n, bytes: getBase58Decoder().decode(SESSION_DISCRIMINATOR) as Base58EncodedBytes, encoding: "base58" } },
+            { memcmp: { offset: RECEIVER_AUTHORIZER_OFFSET, bytes: receiverAuthorizer as string as Base58EncodedBytes, encoding: "base58" } },
+            // The fourth filter is the last one a node accepts.
+            { memcmp: { offset: ENDED_AT_OFFSET, bytes: RUNNING, encoding: "base58" } },
+          ],
+        })
+        .send()
+        .catch((error: unknown) => {
+          if (isSolanaError(error, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED)) return undefined;
+          throw error;
+        });
+      if (!accounts) return undefined;
+      const listed: ListedSession[] = [];
+      for (const { pubkey, account } of accounts) {
+        // Not taken on trust: an account that does not hold a running session of the program is left out. Typed as possibly
+        // missing, the account parses to a `MaybeEncodedAccount`, as a read's does.
+        const stored = sessionIn(parseBase64RpcAccount(pubkey, account as typeof account | null));
+        if (stored) listed.push({ address: pubkey, stored });
+      }
+      return listed;
+    },
   };
   if (!subscriptions) return chain;
   return {

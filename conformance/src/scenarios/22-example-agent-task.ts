@@ -69,8 +69,8 @@ async function awaitPayment(tools: SessionTools["tools"], sessionId: string, acc
  * close transferred; the session is closed and its rent returned to the rent payer.
  */
 export async function exampleAgentTask(context: ScenarioContext): Promise<void> {
-  const agent = await context.newBuyer(1_000_000n);
-  const payer = await context.newBuyer(500_000n);
+  const agent = await context.newBuyer(100_000n); // the 30 s session costs 30,000
+  const payer = await context.newBuyer(250_000n); // the one payment the agent watches for
   // The watched account exists before the subscription: the node then sends one message per change.
   const watched = await context.newBuyer(0n);
   const client = createStintClient({

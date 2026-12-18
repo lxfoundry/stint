@@ -65,7 +65,7 @@ describe("the gate's lifecycle", () => {
   describe("the idle timer", () => {
     it("is armed for idleCloseSeconds when an open settles, and a repeated open arms nothing", async () => {
       const { payload } = await prepareOpen();
-      expect(h.timers.all).toHaveLength(0);
+      expect(h.timers.pending).toHaveLength(0);
 
       expect((await send(payload)).status).toBe(201);
       expect(h.timers.pending.map((timer) => timer.delayMs)).toContain(IDLE_MS);

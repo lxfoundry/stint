@@ -1,18 +1,19 @@
 import { createStintClient } from "@lxfoundry/stint-client";
 import { findClose } from "@lxfoundry/stint-conformance";
 import { closeLeftSessions } from "@lxfoundry/stint-example-seller";
-import { CloseKind, fetchMaybeSession } from "@lxfoundry/stint-program-client";
-import { associatedTokenAddress, lamportBalances, tokenBalanceChanges } from "@lxfoundry/stint-x402";
+import { CloseKind, STINT_PROGRAM_ADDRESS, fetchMaybeSession } from "@lxfoundry/stint-program-client";
+import { USDC_DEVNET, associatedTokenAddress, lamportBalances, tokenBalanceChanges, type SellerTerms } from "@lxfoundry/stint-x402";
 import { fetchSysvarClock } from "@solana/sysvars";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { fundSol, newHarnessKey } from "../src/fixtures/keys.js";
 import { waitForNewSlot } from "../src/network/surfnet.js";
 import { startLocalStack, type LocalStack } from "../src/targets/local.js";
+import { TEST_TERMS } from "../src/targets/services.js";
 
 // The example seller (`examples/seller`) closes, at its start, the sessions an earlier process of the deployment left
-// open: those whose rent payer and receiver authorizer are its own and whose paid time has not run out, with a `Standard`
-// close its receiver authorizer signs. Here the stack's gate and facilitator are that earlier process: they open the
-// sessions, then stop, as a restart stops them.
+// open on terms that its gate no longer offers: those whose rent payer and receiver authorizer are its own and whose paid
+// time has not run out, with a `Standard` close its receiver authorizer signs. Its gate restores the others. Here the
+// stack's gate and facilitator are that earlier process: they open the sessions, then stop, as a restart stops them.
 
 /** The node is ours: a read right after a write is not answered from behind, but a close lands a moment after it is sent. */
 const READ_RETRY = { attempts: 20, delayMs: 100 };
@@ -28,7 +29,7 @@ describe("the example seller's start-up close, on the local stack", () => {
     await stack?.stop();
   });
 
-  it("closes a session an earlier process left open and paid for, paying the seller for the time used and refunding the buyer the rest, and leaves an expired one to the sweeper", async () => {
+  it("leaves a session an earlier process left open on the gate's terms to the gate; closes one on terms it no longer offers, paying the seller for the time used and refunding the buyer the rest; and leaves an expired one to the sweeper", async () => {
     const context = stack.context();
     const control = context.stack!;
     const rpc = stack.network.rpc;
@@ -65,10 +66,22 @@ describe("the example seller's start-up close, on the local stack", () => {
     fundSol(stack.network, funding.signer.address, 1);
     await waitForNewSlot(rpc);
 
-    const report = await closeLeftSessions(rpc, rpc, funding.signer, {
-      rentPayer: stack.keys.rentPayer.signer.address,
-      receiverAuthorizer: stack.keys.receiverAuthorizer.signer,
+    const keys = { rentPayer: stack.keys.rentPayer.signer.address, receiverAuthorizer: stack.keys.receiverAuthorizer.signer };
+    /** What the stack's gate sells, with `terms` in place of its own. */
+    const offered = (terms: SellerTerms["terms"]): SellerTerms => ({
+      programId: STINT_PROGRAM_ADDRESS,
+      asset: USDC_DEVNET.mint,
+      payTo: stack.keys.seller.signer.address,
+      receiverAuthorizer: stack.keys.receiverAuthorizer.signer.address,
+      terms,
     });
+
+    // On the terms the gate still offers, the session is the gate's to restore: the start-up sends nothing.
+    expect(await closeLeftSessions(rpc, rpc, funding.signer, keys, offered(TEST_TERMS))).toEqual({ closed: [], failed: [] });
+    expect((await fetchMaybeSession(rpc, paidFor.id, { commitment: "confirmed" })).exists).toBe(true);
+
+    // The deployment now sells at twice the rate: the gate would refuse the session, so the start-up closes it.
+    const report = await closeLeftSessions(rpc, rpc, funding.signer, keys, offered({ ...TEST_TERMS, rate: 2n * TEST_TERMS.rate }));
 
     expect(report).toEqual({ closed: [paidFor.id], failed: [] });
     const found = await findClose(rpc, paidFor.id, READ_RETRY);

@@ -1165,7 +1165,9 @@ gone (section 4.1): "gone" covers both.
      `ended_at = 0`. Some providers refuse that query, so the gate can send it to another endpoint,
      a scan endpoint. The scan endpoint is asked for an answer no older than the slot the gate's
      own node has reached (`minContextSlot`), and refuses otherwise: a listing that lags would
-     leave out a running session. The gate checks every session the listing names (step 2), but
+     leave out a running session. A refused listing is asked for again, within the gate's bound
+     on a node's lag (the wait of step 2 starts once it answers); one still refused after that
+     fails the pass. The gate checks every session the listing names (step 2), but
      cannot tell when it leaves one out, and `reconcile()` relies on it being complete: a scan
      endpoint is one the operator trusts to list every running session.
   2. **Checks** them. It keeps the listed sessions that pass check 4 of section 7.2 (the mint
@@ -1190,13 +1192,18 @@ gone (section 4.1): "gone" covers both.
      up.
 
   Until the first pass has ended, a close, a top-up, an admin command (section 7.7) or an outage
-  report (section 7.6) for a session the gate does not track waits for it, for 10 s more than the
-  pass's wait on a node's lag at most, then is answered as for any session the gate does not
-  track. A connect does not wait: it adopts the session (the row "Connect for a session this gate
-  does not track").
+  report (section 7.6) for a session the gate does not track waits for it, for 10 s more than
+  twice the gate's bound on a node's lag at most (the listing can take that bound, and step 2
+  waits it), or until the gate stops, then is answered as for any
+  session the gate does not track. A connect does not wait: it adopts the session (the row
+  "Connect for a session this gate does not track"). Anyone can make a close or a top-up wait
+  this way, by naming any address, so a deployment rate-limits those routes, as it does connects.
 
   A pass fails when the listing or one of the reads fails, or has not answered within 30 s, or
-  when the pass is not complete. The failure is logged and the pass is run again on the waits of
+  when the pass is not complete. A pass waits 30 s at most for the resource of the sessions it
+  restores (`locate()` or `provision()`): one that has not answered by then leaves the pass not
+  complete, and its session's restore goes on, which a retried open or a connect still joins,
+  and which a later pass leaves as it is. The failure is logged and the pass is run again on the waits of
   the end timer's retries (`endRetrySeconds` for 30 s, then twice the
   previous wait, up to 60 s), each pass listing anew. The gate gives up `maxSeconds` after it
   started: a session on its terms that was running before then has run out of paid time by then,

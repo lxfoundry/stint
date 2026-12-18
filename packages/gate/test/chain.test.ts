@@ -2,6 +2,7 @@ import {
   SOLANA_ERROR__JSON_RPC__SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
   SolanaError,
   generateKeyPairSigner,
+  getAddressEncoder,
   getBase58Decoder,
   getBase64Decoder,
   type Address,
@@ -13,6 +14,7 @@ import {
 import {
   CloseKind,
   EVENT_IX_TAG,
+  SESSION_DISCRIMINATOR,
   STINT_PROGRAM_ADDRESS,
   getClosedEventEncoder,
   getSessionEncoder,
@@ -122,6 +124,130 @@ describe("the RPC chain's session read", () => {
       }),
     } as unknown as Rpc<SolanaRpcApi>;
     await expect(createRpcChain(down).readSession(where)).rejects.toThrow(/fetch failed/);
+  });
+});
+
+describe("the RPC chain's listing of running sessions (spec §7.3, \"Restarts\")", () => {
+  const [first, second, third, fourth] = [
+    "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDyLb",
+    "So11111111111111111111111111111111111111112",
+    "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+    "SysvarRent111111111111111111111111111111111",
+  ] as [Address, Address, Address, Address];
+
+  /** An RPC whose `getProgramAccounts` answers with `accounts`, owned by the program unless they say otherwise, and records each call. */
+  function rpcListing(accounts: { address: Address; data: Uint8Array; owner?: Address }[]) {
+    const calls: unknown[][] = [];
+    const rpc = {
+      getProgramAccounts: (...params: unknown[]) => ({
+        send: async () => {
+          calls.push(params);
+          return accounts.map(({ address, data, owner }) => ({
+            pubkey: address,
+            account: {
+              data: [getBase64Decoder().decode(data), "base64"],
+              executable: false,
+              lamports: 3_000_000n,
+              owner: owner ?? STINT_PROGRAM_ADDRESS,
+              space: BigInt(data.length),
+            },
+          }));
+        },
+      }),
+    } as unknown as Rpc<SolanaRpcApi>;
+    return { rpc, calls };
+  }
+
+  it("asks for the program's sessions by size, discriminator, receiver_authorizer and ended_at = 0, where the session's layout keeps those fields", async () => {
+    const authorizer = (await generateKeyPairSigner()).address;
+    const data = new Uint8Array(getSessionEncoder().encode({ ...(await sessionArgs()), receiverAuthorizer: authorizer }));
+    const { rpc, calls } = rpcListing([]);
+
+    await createRpcChain(rpc).listSessions!(authorizer);
+
+    expect(calls).toEqual([
+      [
+        STINT_PROGRAM_ADDRESS,
+        {
+          commitment: "confirmed",
+          encoding: "base64",
+          filters: [
+            { dataSize: BigInt(data.length) },
+            { memcmp: { offset: 0n, bytes: getBase58Decoder().decode(SESSION_DISCRIMINATOR), encoding: "base58" } },
+            { memcmp: { offset: 114n, bytes: authorizer, encoding: "base58" } },
+            { memcmp: { offset: 250n, bytes: "11111111", encoding: "base58" } },
+          ],
+        },
+      ],
+    ]);
+    // The offsets are where the encoded session holds the receiver authorizer and `ended_at`.
+    expect(data.slice(114, 146)).toEqual(new Uint8Array(getAddressEncoder().encode(authorizer)));
+    expect(data.slice(250, 258)).toEqual(new Uint8Array(8));
+    expect(data.length).toBe(274);
+  });
+
+  it("returns the running sessions listed, and leaves out what is not one: an ended session, another program's account, data that is not a session", async () => {
+    const authorizer = (await generateKeyPairSigner()).address;
+    const args = { ...(await sessionArgs()), receiverAuthorizer: authorizer };
+    const running = new Uint8Array(getSessionEncoder().encode(args));
+    const ended = new Uint8Array(getSessionEncoder().encode({ ...args, endedAt: 1_800_000_008n, receiverWaiting: 8_000n }));
+    const notSession = running.slice();
+    notSession.fill(0, 0, 8);
+    const { rpc } = rpcListing([
+      { address: first, data: running },
+      { address: second, data: ended },
+      { address: third, data: running, owner: TOKEN_PROGRAM },
+      { address: fourth, data: notSession },
+    ]);
+
+    const listed = await createRpcChain(rpc).listSessions!(authorizer);
+
+    expect(listed).toHaveLength(1);
+    expect(listed![0]!.address).toBe(first);
+    expect(listed![0]!.stored).toMatchObject({ authority: args.authority, receiverAuthorizer: authorizer, deposited: 30_000n });
+  });
+
+  it("lists on the scan endpoint when it is given one, no earlier than the slot of the chain's own RPC, and on its own RPC otherwise", async () => {
+    const own = rpcListing([]);
+    const slots: unknown[][] = [];
+    const ownRpc = { ...own.rpc, getSlot: (...params: unknown[]) => ({ send: async () => (slots.push(params), 9_000n) }) } as unknown as Rpc<SolanaRpcApi>;
+    const scan = rpcListing([]);
+    const authorizer = (await generateKeyPairSigner()).address;
+
+    await createRpcChain(ownRpc, undefined, scan.rpc).listSessions!(authorizer);
+    expect([own.calls.length, scan.calls.length]).toEqual([0, 1]);
+    expect(slots).toEqual([[{ commitment: "confirmed" }]]);
+    expect(scan.calls[0]![1]).toMatchObject({ commitment: "confirmed", minContextSlot: 9_000n });
+
+    await createRpcChain(ownRpc).listSessions!(authorizer);
+    expect([own.calls.length, scan.calls.length]).toEqual([1, 1]);
+    expect(slots).toHaveLength(1);
+    expect(own.calls[0]![1]).not.toHaveProperty("minContextSlot");
+  });
+
+  it("answers nothing yet when the scan endpoint has not reached the slot of the chain's own RPC", async () => {
+    const own = rpcListing([]);
+    const ownRpc = { ...own.rpc, getSlot: () => ({ send: async () => 9_000n }) } as unknown as Rpc<SolanaRpcApi>;
+    const behind = {
+      getProgramAccounts: () => ({
+        send: async () => {
+          throw new SolanaError(SOLANA_ERROR__JSON_RPC__SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED, { contextSlot: 8_998n });
+        },
+      }),
+    } as unknown as Rpc<SolanaRpcApi>;
+
+    expect(await createRpcChain(ownRpc, undefined, behind).listSessions!((await generateKeyPairSigner()).address)).toBeUndefined();
+  });
+
+  it("still rejects when the endpoint refuses the query", async () => {
+    const refusing = {
+      getProgramAccounts: () => ({
+        send: async () => {
+          throw new Error("HTTP error (400)");
+        },
+      }),
+    } as unknown as Rpc<SolanaRpcApi>;
+    await expect(createRpcChain(refusing).listSessions!((await generateKeyPairSigner()).address)).rejects.toThrow(/HTTP error \(400\)/);
   });
 });
 
