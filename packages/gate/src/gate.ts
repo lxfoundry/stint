@@ -31,6 +31,7 @@ import {
   readElapsedPayload,
   readElapsedRequirements,
   readUntilFound,
+  redactUrls,
   sendJson,
   sessionMatches,
   verifySessionToken,
@@ -46,6 +47,7 @@ import {
   type TokenPurpose,
 } from "@lxfoundry/stint-x402";
 import { WebSocketServer, type WebSocket } from "ws";
+import type { GateChain } from "./chain.js";
 import { CLOSE_CODES, type EndReason, type GateConfig, type OutageOutcome, type ResourceCloseOutcome, type SessionInfo, type Timers } from "./types.js";
 
 export interface Gate {
@@ -68,7 +70,10 @@ export interface Gate {
    * its `teardown` wait for this call. `createAdminServer` serves it on the admin port.
    */
   closeByResource(session: Address): Promise<ResourceCloseOutcome>;
-  /** Stops the gate's timers and subscriptions, and drops every connection. It does not end the sessions: nothing is closed on chain. */
+  /**
+   * Stops the gate's timers and subscriptions, ends its restore, and drops every connection. It does not end the sessions:
+   * nothing is closed on chain.
+   */
   close(): Promise<void>;
 }
 
@@ -80,8 +85,16 @@ interface Tracked<U> {
   /** What the resource is handed. Its `paidUntil` follows the session's, so a connection attached after a top-up gets the new end. */
   info: SessionInfo;
   readonly stored: Session;
-  /** What `provision` returned. Unset when it failed: the session is then in outage and never gets a connection. */
+  /**
+   * What `provision`, or `locate`, returned. Unset when it failed, the session is then in outage and never gets a connection,
+   * or when the session was restored without its resource (`withoutResource`).
+   */
   upstream?: U;
+  /**
+   * Set for a session restored after the end of its paid time (spec §7.3, "Restarts"): its resource was neither found nor
+   * started, so it gets no connection and no top-up, even if a top-up made on-chain extends it.
+   */
+  withoutResource?: true;
   readonly connections: Set<WebSocket>;
   /** The close in flight, or finished with the session ended: every close of the session shares it. */
   closing?: Promise<CloseOutcome>;
@@ -194,6 +207,23 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined
     clearTimeout(timer);
   }
 }
+/**
+ * How long a close, a top-up or a command of the resource for a session the gate does not track waits for the first pass
+ * of the restore (spec §7.3, "Restarts"), beyond the wait for a node's lag (`readRetry`) that the pass makes itself.
+ */
+const RESTORE_WAIT_MS = 10_000;
+/**
+ * How long a listing, or a read, of the restore may take: one that has not answered by then fails the pass, which runs
+ * again (spec §7.3, "Restarts"). An endpoint that never answered would otherwise stall the restore for good.
+ */
+const RESTORE_CALL_MS = 30_000;
+
+/**
+ * How a session comes to be tracked: an open; a restore, or a connect that adopts it, for which the resource may hold the
+ * session already; a restore after its paid time.
+ */
+type Provisioning = "open" | "existing" | "expired";
+
 /** The longest delay `setTimeout` takes: a longer one fires at once. */
 const MAX_TIMER_MS = 2_147_483_647;
 
@@ -251,6 +281,16 @@ export function createGate<U>(config: GateConfig<U>): Gate {
   const endRetryMs = (Number.isFinite(endRetrySeconds) ? Math.max(1, endRetrySeconds) : 2) * 1000;
   /** Set when the gate stops: from then on no timer is armed. */
   let stopped = false;
+  /** When the gate started, on the session clock: the restore gives up `maxSeconds` later (spec §7.3, "Restarts"). */
+  const startedAtMs = sessionClock();
+  /** Set while the first pass of the restore runs: a request for a session the gate does not track waits for it. */
+  let firstPass: Promise<void> | undefined;
+  /** The waits between passes of the restore that failed, from the first failure on. */
+  let restoreRetry: { since: number; delayMs: number } | undefined;
+  /** Cancels the next pass of the restore, while one is armed. */
+  let nextPass: (() => void) | undefined;
+  /** Clears the bounds of the restore's calls under way: a stopped gate arms nothing. */
+  const callBounds = new Set<() => void>();
   const wss = new WebSocketServer({ noServer: true, maxPayload: config.maxMessageBytes ?? 64 * 1024 });
   const sessions = new Map<Address, Tracked<U>>();
   /** Sessions being provisioned, so a retried open waits for the first instead of provisioning again. */
@@ -652,37 +692,45 @@ export function createGate<U>(config: GateConfig<U>): Gate {
    * Provisions the resource and tracks the session: its end timer, its subscription, and its idle timer. A `provision()`
    * that fails is a resource outage (spec §7.3): the session is tracked all the same, without its idle timer, and closed
    * waiving the minimum whatever `closeOnOutage` says, since nothing was served. `open` waits for that close to answer.
+   *
+   * A session that a restore brings back (spec §7.3, "Restarts"), or that a connect adopts, finds its resource with
+   * `locate()` when the adapter has it, and with `provision()` otherwise; a `locate()` that fails is an outage too. One restored after the end of its paid
+   * time gets no resource and no idle timer: its end timer, due at once, closes it.
    */
-  async function provision(session: Address, stored: Session): Promise<Tracked<U>> {
+  async function provision(session: Address, stored: Session, how: Provisioning): Promise<Tracked<U>> {
     const info: SessionInfo = { session, authority: stored.authority, paidUntil: paidUntil(stored) };
     const tracked: Tracked<U> = { info, stored, connections: new Set(), ended: false, paidUntil: info.paidUntil, pending: {} };
     let failed = false;
-    try {
-      tracked.upstream = await config.adapter.provision(info);
-    } catch (error) {
-      failed = true;
-      log({ event: "provision_failed", session, error: error instanceof Error ? error.message : String(error) });
+    if (how === "expired") tracked.withoutResource = true;
+    else {
+      const locate = how === "existing" ? config.adapter.locate?.bind(config.adapter) : undefined;
+      try {
+        tracked.upstream = await (locate ? locate(info) : config.adapter.provision(info));
+      } catch (error) {
+        failed = true;
+        log({ event: "provision_failed", session, error: error instanceof Error ? error.message : String(error) });
+      }
     }
     sessions.set(session, tracked);
     armEnd(tracked);
     // After the timers: the session ends by itself whatever becomes of its subscription.
     follow(tracked);
     if (failed) void startOutage(tracked, OUTAGE_CLOSE);
-    else armIdle(tracked);
+    else if (!tracked.withoutResource) armIdle(tracked);
     return tracked;
   }
 
   /**
    * The session at `session`, tracked once: an open settled again, and a connect that adopts the session, join a
-   * provisioning in flight instead of provisioning again (spec §7.3).
+   * provisioning in flight instead of provisioning again (spec §7.3), the restore's included.
    */
-  function track(session: Address, stored: Session): Promise<Tracked<U>> {
+  function track(session: Address, stored: Session, how: Provisioning = "open"): Promise<Tracked<U>> {
     const tracked = sessions.get(session);
     if (tracked) return Promise.resolve(tracked);
     // No `await` between the lookup and the registration: a retried open, or a second connect, joins this provisioning.
     let pending = provisioning.get(session);
     if (!pending) {
-      pending = provision(session, stored);
+      pending = provision(session, stored, how);
       provisioning.set(session, pending);
       const done = () => void provisioning.delete(session);
       pending.then(done, done);
@@ -785,11 +833,12 @@ export function createGate<U>(config: GateConfig<U>): Gate {
    * the later one.
    */
   async function topUp(request: IncomingMessage, response: ServerResponse, url: URL, session: Address): Promise<void> {
-    const tracked = sessions.get(session);
+    const tracked = await tracking(session);
     // A session that another party closed is over on chain while the gate looks its close up (spec §7.3).
     if (!tracked || tracked.ended || tracked.endingElsewhere) return sendJson(response, 404, { error: "unknown_session" });
-    // A session whose resource has failed is closing: it takes no more payment (spec §7.3).
-    if (tracked.outage) return sendJson(response, 503, { error: "resource_unavailable", session });
+    // A session whose resource has failed is closing, and one restored after its paid time has none: neither takes more
+    // payment (spec §7.3).
+    if (tracked.outage || tracked.withoutResource) return sendJson(response, 503, { error: "resource_unavailable", session });
     if (tracked.muted) return paymentRequired(response, menu, "session_expired");
     const stored = await upstream(() => config.chain.readSession(session));
     if (!sameSession(tracked, stored)) {
@@ -929,7 +978,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
   }
 
   async function closeSession(request: IncomingMessage, response: ServerResponse, session: Address): Promise<void> {
-    const tracked = sessions.get(session);
+    const tracked = await tracking(session);
     if (!tracked) return sendJson(response, 404, { error: "unknown_session" });
     if (!(await authenticate(bearer(request), session, tracked.stored.authority, "close"))) return sendJson(response, 401, { error: "unauthorized" });
     // The session may have ended while the token was checked, or another party may have closed it (spec §7.3).
@@ -1108,7 +1157,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
     // The server keeps an upgrade socket half-open when its peer closes, so a socket that ended is as gone as one destroyed.
     if (socket.destroyed || socket.readableEnded) return undefined;
     if (!sessions.has(session) && !provisioning.has(session)) log({ event: "adopt", session });
-    return track(session, again);
+    return track(session, again, "existing");
   }
 
   async function connect(request: IncomingMessage, socket: Duplex, head: Buffer, url: URL, session: Address): Promise<void> {
@@ -1133,6 +1182,8 @@ export function createGate<U>(config: GateConfig<U>): Gate {
     if (tracked.outage) return refuseUpgrade(socket, 503);
     if (!sessionMatches(tracked.stored, seller)) return refuseUpgrade(socket, 403);
     if (Number(tracked.paidUntil) * 1000 - sessionClock() <= marginMs) return refuseUpgrade(socket, 402);
+    // Restored after its paid time, then extended on-chain: it has no resource to connect to (spec §7.3, "Restarts").
+    if (tracked.withoutResource) return refuseUpgrade(socket, 503);
     wss.handleUpgrade(request, socket, head, (ws) => {
       tracked.connections.add(ws);
       disarm(tracked, "idle");
@@ -1145,6 +1196,140 @@ export function createGate<U>(config: GateConfig<U>): Gate {
       ws.on("error", (error) => log({ event: "error", error: error.message }));
       // Set: a session without an upstream is in outage, and was refused above.
       config.adapter.attach(tracked.info, ws, tracked.upstream as U);
+    });
+  }
+
+  /**
+   * The session this gate tracks at `session`. While the first pass of the restore runs, a session the gate does not
+   * track yet may be one that it restores: the caller waits for that pass, `RESTORE_WAIT_MS` more than the pass's wait
+   * for a node's lag at most (spec §7.3, "Restarts"). A connect does not wait: it adopts the session.
+   */
+  async function tracking(session: Address): Promise<Tracked<U> | undefined> {
+    const tracked = sessions.get(session);
+    if (tracked || !firstPass) return tracked;
+    await within(firstPass, RESTORE_WAIT_MS + readRetry.attempts * readRetry.delayMs);
+    return sessions.get(session);
+  }
+
+  /**
+   * Restores from the chain the sessions this gate should be tracking (spec §7.3, "Restarts"): one pass, then another
+   * while a pass fails, on the waits of the end timer's retries, until one succeeds, the gate stops, or `maxSeconds` have
+   * passed since the gate started. Once a pass succeeds, the adapter reconciles (`reconcile`).
+   */
+  async function restore(list: NonNullable<GateChain["listSessions"]>): Promise<void> {
+    let done = false;
+    try {
+      done = await restorePass(list);
+    } catch (error) {
+      log({ event: "restore_failed", error: redactUrls(error instanceof Error ? error.message : String(error)) });
+    }
+    if (stopped) return;
+    if (done) return void reconcile().catch(logError);
+    const retry = (restoreRetry ??= { since: sessionClock(), delayMs: endRetryMs });
+    const handle = timers.set(() => {
+      nextPass = undefined;
+      if (stopped) return;
+      // A session on the gate's terms that ran before the gate started has run out of paid time by then: the sweeper
+      // settles those that have expired.
+      if (sessionClock() >= startedAtMs + config.terms.maxSeconds * 1000) return log({ event: "restore_given_up" });
+      void restore(list);
+    }, backOff(retry));
+    nextPass = () => timers.clear(handle);
+  }
+
+  /** `call`, which fails once it has gone `RESTORE_CALL_MS` without an answer: `what` names it in the error. */
+  function bounded<T>(call: Promise<T>, what: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const handle = timers.set(() => {
+        callBounds.delete(clear);
+        reject(new Error(`${what} did not answer within ${RESTORE_CALL_MS / 1000} s`));
+      }, RESTORE_CALL_MS);
+      const clear = () => timers.clear(handle);
+      callBounds.add(clear);
+      const settle = () => {
+        clear();
+        callBounds.delete(clear);
+      };
+      call.then(
+        (value) => (settle(), resolve(value)),
+        (error: unknown) => (settle(), reject(error)),
+      );
+    });
+  }
+
+  /**
+   * One pass of the restore. Lists the running sessions that name the gate's receiver authorizer, keeps those on its
+   * terms (check 4 of spec §7.2, the mint included), then, once a node has had the time the gate gives it to catch up
+   * (`readRetry`), as for a connect that adopts a session, reads each again on its own node: the listing may come from
+   * another endpoint, which is not taken on trust, or from a node that lags. A session still running, still on its terms,
+   * that the gate has not ended, is tracked: restored, or, if its paid time has run out on the session clock, closed
+   * without its resource. A session the gate tracks when it is listed is not read again, and a gate that stops tracks
+   * nothing more. Resolves once every session restored is tracked: true when the listing and every read succeeded, false
+   * when a read failed or did not answer, or its own node did not show a session listed. A listing that fails, or does
+   * not answer within `RESTORE_CALL_MS`, rejects.
+   */
+  async function restorePass(list: NonNullable<GateChain["listSessions"]>): Promise<boolean> {
+    const listed = await bounded(upstream(() => list(config.receiverAuthorizer.address)), "the listing");
+    const candidates = listed.filter(({ address, stored }) => sessionMatches(stored, seller) && !sessions.has(address) && !provisioning.has(address));
+    if (candidates.length > 0) await sleep(readRetry.attempts * readRetry.delayMs);
+    let complete = true;
+    const restored: Promise<Tracked<U>>[] = [];
+    for (const { address } of candidates) {
+      if (stopped) break;
+      let stored: Session | undefined;
+      try {
+        stored = await bounded(upstream(() => config.chain.readSession(address)), "the read");
+      } catch (error) {
+        complete = false;
+        log({ event: "restore_failed", session: address, error: redactUrls(error instanceof Error ? error.message : String(error)) });
+        continue;
+      }
+      // No `await` from here to `track`'s registration. A gate stopped meanwhile would set no timer to end the session.
+      if (stopped) break;
+      if (!stored) {
+        // Listed, and not shown by the gate's own node after its lag: that node may lag further. The pass is not complete,
+        // so `reconcile()` waits for one that is; a session closed since is not listed again.
+        complete = false;
+        log({ event: "restore_failed", session: address, error: "not found on the gate's node" });
+        continue;
+      }
+      if (!sessionMatches(stored, seller) || hasEnded(address, stored.startedAt)) continue;
+      // A session tracked meanwhile, through an open settled again or a connect that adopted it, is left as it is: `track`
+      // joins it.
+      const expired = Number(paidUntil(stored)) * 1000 <= sessionClock();
+      log({ event: "restore", session: address, expired });
+      restored.push(track(address, stored, expired ? "expired" : "existing"));
+    }
+    await Promise.allSettled(restored);
+    if (complete) log({ event: "restored", sessions: restored.length });
+    return complete;
+  }
+
+  /**
+   * Hands the resource every session the gate tracks, once a pass of the restore has listed and read them all (spec §7.6),
+   * after the sessions being provisioned then: the resource ends whatever it holds for any other session.
+   */
+  async function reconcile(): Promise<void> {
+    const reconcileWith = config.adapter.reconcile?.bind(config.adapter);
+    if (!reconcileWith) return;
+    // The sessions being provisioned now. One that an open starts later is not waited for, so that a steady flow of opens
+    // cannot put the call off, and the resource keeps it.
+    await Promise.allSettled([...provisioning.values()]);
+    if (stopped) return;
+    try {
+      await reconcileWith([...sessions.values()].map((tracked) => tracked.info));
+    } catch (error) {
+      log({ event: "reconcile_failed", error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  // The restore runs in the background: the gate serves its routes meanwhile (spec §7.3, "Restarts").
+  const listSessions = config.restoreSessions === false ? undefined : config.chain.listSessions?.bind(config.chain);
+  if (listSessions) {
+    const first = restore(listSessions);
+    firstPass = first;
+    void first.finally(() => {
+      if (firstPass === first) firstPass = undefined;
     });
   }
 
@@ -1206,7 +1391,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
       return true;
     },
     async reportOutage(session) {
-      const tracked = sessions.get(session);
+      const tracked = await tracking(session);
       // A stopped gate closes nothing: the sweeper settles the session at its end.
       if (stopped || !tracked || tracked.ended || tracked.endingElsewhere) return "unknown";
       log({ event: "outage", session });
@@ -1216,7 +1401,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
       return tracked.ended ? "closed" : "closing";
     },
     async closeByResource(session) {
-      const tracked = sessions.get(session);
+      const tracked = await tracking(session);
       // A stopped gate closes nothing: the sweeper settles the session at its end.
       if (stopped || !tracked || tracked.ended || tracked.endingElsewhere) return { status: "unknown" };
       log({ event: "resource_close", session });
@@ -1226,6 +1411,9 @@ export function createGate<U>(config: GateConfig<U>): Gate {
     },
     async close() {
       stopped = true;
+      nextPass?.();
+      for (const clear of callBounds) clear();
+      callBounds.clear();
       for (const tracked of sessions.values()) {
         for (const slot of TIMER_SLOTS) disarm(tracked, slot);
         tracked.unwatch?.();

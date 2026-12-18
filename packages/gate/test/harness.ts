@@ -17,7 +17,16 @@ import {
   type VerifyResponse,
 } from "@lxfoundry/stint-x402";
 import { WebSocket } from "ws";
-import { createGate, type EndReason, type Gate, type GateChain, type GateConfig, type SessionInfo, type Timers } from "../src/index.js";
+import {
+  createGate,
+  type EndReason,
+  type Gate,
+  type GateChain,
+  type GateConfig,
+  type ResourceAdapter,
+  type SessionInfo,
+  type Timers,
+} from "../src/index.js";
 
 export const NOW_MS = 1_800_000_000_000;
 
@@ -75,16 +84,28 @@ export class FakeTimers implements Timers {
   }
 }
 
+/** Waits until `condition` holds, for 2 s at most, then fails naming `what`. */
+export async function until(condition: () => boolean, what: string): Promise<void> {
+  for (let tries = 0; tries < 400 && !condition(); tries++) await new Promise((resolve) => setTimeout(resolve, 5));
+  if (!condition()) throw new Error(`timed out waiting for ${what}`);
+}
+
 export interface Harness {
   readonly url: string;
   readonly gate: Gate;
   readonly server: Server;
   readonly buyer: KeyPairSigner;
   readonly authorizer: KeyPairSigner;
+  /** The seller's wallet, the `payTo` of the gate's offers. */
+  readonly seller: Address;
   readonly calls: {
     verify: PaymentPayload[];
     settle: PaymentPayload[];
     provision: SessionInfo[];
+    /** Each `locate`, when the adapter has one (`HarnessOptions.locate`). */
+    locate: SessionInfo[];
+    /** The sessions each `reconcile` named, when the adapter has one (`HarnessOptions.reconcile`). */
+    reconcile: SessionInfo[][];
     attach: SessionInfo[];
     teardown: EndReason[];
     /** The session of each subscription the gate started. */
@@ -95,13 +116,36 @@ export interface Harness {
   verifyAnswer: VerifyResponse;
   settleAnswer: (payload: PaymentPayload) => SettleResponse;
   sessions: Map<Address, Session>;
+  /** What `listSessions` answers, as it is, as an endpoint that is not trusted may; default the running sessions of `sessions` that name the authorizer. */
+  listed?: Map<Address, Session>;
+  /** Sessions whose next read fails, once each. */
+  readonly readFailures: Set<Address>;
   /** The close `lastClose` finds for each session; a session absent here has no close showing. */
   closes: Map<Address, ClosedEvent>;
   /** The `Closed` event of a close the gate settles: a test changes its amounts. */
   closedEvent: ClosedEvent;
   /** Faults and pauses a test switches on. */
-  fail: { supported: boolean; settleClose: boolean; closedEvent: boolean; provision: boolean; teardown: boolean; watch: boolean; lastClose: boolean };
-  hold: { provision?: Promise<void>; settleClose?: Promise<void>; settleTopUp?: Promise<void>; readSession?: Promise<void>; lastClose?: Promise<void> };
+  fail: {
+    supported: boolean;
+    settleClose: boolean;
+    closedEvent: boolean;
+    provision: boolean;
+    teardown: boolean;
+    watch: boolean;
+    lastClose: boolean;
+    list: boolean;
+    locate: boolean;
+    reconcile: boolean;
+  };
+  hold: {
+    provision?: Promise<void>;
+    settleClose?: Promise<void>;
+    settleTopUp?: Promise<void>;
+    readSession?: Promise<void>;
+    lastClose?: Promise<void>;
+    list?: Promise<void>;
+    locate?: Promise<void>;
+  };
   /** Runs inside the fake facilitator's close, after `hold` and before `fail`: a test changes the chain here. */
   onSettleClose?: () => void;
   /**
@@ -109,7 +153,7 @@ export interface Harness {
    * settlement that answers nothing is a node that does not show the settlement's transaction yet.
    */
   missing: { session: number; closedEvent: number; after: number };
-  reads: { session: number; closedEvent: number; lastClose: number; after: number };
+  reads: { session: number; closedEvent: number; lastClose: number; after: number; list: number };
   /** Rejections that escaped `handleRequest`: the gate must contain its own errors. */
   escaped: unknown[];
   /** The gate's session clock and its timers: the timers run only when a test fires them. */
@@ -127,7 +171,22 @@ export interface Harness {
   readonly chain: GateChain;
 }
 
-export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" | "endRetrySeconds" | "readRetry" | "closeOnOutage"> = {}): Promise<Harness> {
+export interface HarnessOptions {
+  /**
+   * Runs once the harness and its fake chain exist, before the gate is created: a test puts sessions on the chain here,
+   * for the gate to restore as it starts, or holds and fails what the restore calls.
+   */
+  readonly before?: (harness: Harness) => void;
+  /** Gives the adapter a `locate`, which records its calls and fails with `fail.locate`. */
+  readonly locate?: boolean;
+  /** Gives the adapter a `reconcile`, which records its calls and fails with `fail.reconcile`. */
+  readonly reconcile?: boolean;
+}
+
+export async function startHarness(
+  timings: Pick<GateConfig, "idleCloseSeconds" | "endRetrySeconds" | "readRetry" | "closeOnOutage" | "restoreSessions"> = {},
+  options: HarnessOptions = {},
+): Promise<Harness> {
   const buyer = await generateKeyPairSigner();
   const authorizer = await generateKeyPairSigner();
   const seller = await generateKeyPairSigner();
@@ -143,10 +202,12 @@ export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" 
     server,
     buyer,
     authorizer,
-    calls: { verify: [], settle: [], provision: [], attach: [], teardown: [], watch: [], readAfter: [] },
+    seller: seller.address,
+    calls: { verify: [], settle: [], provision: [], locate: [], reconcile: [], attach: [], teardown: [], watch: [], readAfter: [] },
     verifyAnswer: { isValid: true },
     settleAnswer: () => ({ success: true, transaction: "sig", network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" }),
     sessions: new Map<Address, Session>(),
+    readFailures: new Set<Address>(),
     closes: new Map<Address, ClosedEvent>(),
     closedEvent: {
       claimed: 0n,
@@ -158,10 +219,21 @@ export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" 
       waitsUntil: 0n,
       kind: CloseKind.Standard,
     },
-    fail: { supported: false, settleClose: false, closedEvent: false, provision: false, teardown: false, watch: false, lastClose: false },
+    fail: {
+      supported: false,
+      settleClose: false,
+      closedEvent: false,
+      provision: false,
+      teardown: false,
+      watch: false,
+      lastClose: false,
+      list: false,
+      locate: false,
+      reconcile: false,
+    },
     hold: {},
     missing: { session: 0, closedEvent: 0, after: 0 },
-    reads: { session: 0, closedEvent: 0, lastClose: 0, after: 0 },
+    reads: { session: 0, closedEvent: 0, lastClose: 0, after: 0, list: 0 },
     escaped: [],
     clock,
     timers: new FakeTimers(clock),
@@ -179,7 +251,19 @@ export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" 
     readSession: async (session) => {
       const missing = harness.reads.session++ < harness.missing.session;
       await harness.hold.readSession;
+      if (harness.readFailures.delete(session)) throw new Error("rpc down");
       return missing ? undefined : harness.sessions.get(session);
+    },
+    // A held listing is counted when it starts, and lists the chain as it is when it is released.
+    listSessions: async (receiverAuthorizer) => {
+      harness.reads.list++;
+      await harness.hold.list;
+      // A node that refuses program-account queries, quoting its URL, which can carry a key.
+      if (harness.fail.list) throw new Error("HTTP error (400) from https://rpc.example.com/v2/key-123");
+      const listed = harness.listed
+        ? [...harness.listed]
+        : [...harness.sessions].filter(([, stored]) => stored.receiverAuthorizer === receiverAuthorizer && stored.endedAt === 0n);
+      return listed.map(([address, stored]) => ({ address, stored }));
     },
     // The fake facilitator credits the chain before its settlement answers, so the chain as it is includes it.
     readSessionAfter: async (session, signature) => {
@@ -209,6 +293,41 @@ export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" 
       };
     },
   };
+  const adapter: ResourceAdapter = {
+    provision: async (info) => {
+      harness.calls.provision.push(info);
+      await harness.hold.provision;
+      if (harness.fail.provision) throw new Error("adapter broke");
+    },
+    attach: (info, socket) => {
+      harness.calls.attach.push(info);
+      harness.attached.push(socket);
+      socket.send(JSON.stringify({ type: "hello" }));
+    },
+    teardown: async (_, reason) => {
+      harness.calls.teardown.push(reason);
+      if (harness.fail.teardown) throw new Error("teardown broke");
+    },
+    ...(options.locate
+      ? {
+          locate: async (info: SessionInfo) => {
+            harness.calls.locate.push(info);
+            await harness.hold.locate;
+            if (harness.fail.locate) throw new Error("the resource lost the session");
+          },
+        }
+      : {}),
+    ...(options.reconcile
+      ? {
+          reconcile: async (sessions: readonly SessionInfo[]) => {
+            harness.calls.reconcile.push([...sessions]);
+            if (harness.fail.reconcile) throw new Error("reconcile broke");
+          },
+        }
+      : {}),
+  };
+  Object.assign(harness, { chain });
+  options.before?.(harness);
   const gate = createGate({
     origin: url,
     network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
@@ -260,22 +379,7 @@ export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" 
       },
     },
     chain,
-    adapter: {
-      provision: async (info) => {
-        harness.calls.provision.push(info);
-        await harness.hold.provision;
-        if (harness.fail.provision) throw new Error("adapter broke");
-      },
-      attach: (info, socket) => {
-        harness.calls.attach.push(info);
-        harness.attached.push(socket);
-        socket.send(JSON.stringify({ type: "hello" }));
-      },
-      teardown: async (_, reason) => {
-        harness.calls.teardown.push(reason);
-        if (harness.fail.teardown) throw new Error("teardown broke");
-      },
-    },
+    adapter,
     tokenClock: () => NOW_MS,
     sessionClock: () => clock.now,
     timers: harness.timers,
@@ -296,7 +400,7 @@ export async function startHarness(timings: Pick<GateConfig, "idleCloseSeconds" 
   server.on("upgrade", (req, socket, head) => {
     if (!gate.handleUpgrade(req, socket, head)) socket.destroy();
   });
-  return Object.assign(harness, { gate, chain });
+  return Object.assign(harness, { gate });
 }
 
 /** The requests and connections the tests make, against whichever harness `get` returns. */

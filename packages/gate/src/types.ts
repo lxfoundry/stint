@@ -30,6 +30,10 @@ export const CLOSE_CODES = { PAID_TIME_ENDED: 4402, SESSION_CLOSED: 4410, RESOUR
  * - `unknown`: this gate does not track the session, the session has ended, or the gate has stopped; it also covers a
  *   session whose `provision()` is still running. A resource that fails while it provisions throws from `provision()`
  *   instead.
+ *
+ * While the first pass of the restore after a restart runs (spec §7.3, "Restarts"), a report for a session the gate does
+ * not track yet waits for that pass, 10 s more than the gate waits for a node's lag (`readRetry`) at most, and so does
+ * `Gate.closeByResource`.
  */
 export type OutageOutcome = "closed" | "closing" | "ignored" | "unknown";
 
@@ -62,7 +66,9 @@ export interface Timers {
 }
 
 /**
- * Spec §7.6. `provision` once when the open settles, `attach` per connection, `teardown` once. At the end of the paid
+ * Spec §7.6. `provision` once when the open settles, `attach` per connection, `teardown` once, in one process of the gate.
+ * After a restart, the gate restores the sessions still running (spec §7.3): with `locate` when the adapter has it, with
+ * `provision` again otherwise, and with neither for a session whose paid time has run out. At the end of the paid
  * time the gate stops forwarding, both ways, by replacing each socket's `send` and `emit`: only sends made through
  * `socket.send` at send time are dropped, so an adapter that captured `send` earlier is not muted. The buyer's
  * frames are withheld from the socket's `message` listeners while the session is muted, dropped and not queued; the
@@ -76,6 +82,23 @@ export interface ResourceAdapter<U = unknown> {
   provision(session: SessionInfo): Promise<U>;
   attach(session: SessionInfo, socket: WebSocket, upstream: U): void;
   teardown(session: SessionInfo, reason: EndReason): Promise<void>;
+  /**
+   * For a resource that outlives the gate's process: the upstream that the session already has, started now if the
+   * resource holds none. The gate calls it in place of `provision` when it restores a session after a restart, and when a
+   * connect adopts a session it does not track (spec §7.3), as after a failover. One that throws is a resource outage, as
+   * a `provision` that throws is. It must not wait for the gate's answer about the same session (`reportOutage`,
+   * `closeByResource`): during the restore's first pass, that answer waits for the pass, until the pass's bound.
+   */
+  locate?(session: SessionInfo): Promise<U>;
+  /**
+   * Called once after a restart, when the gate has listed and read every running session: every session the gate tracks
+   * then. The resource ends whatever it holds for any other session, such as one closed while the gate was stopped, for
+   * which `teardown` never ran. A session provisioned or located since the call began is not in the list, and the
+   * resource keeps it. A session that ends meanwhile can be cleaned up twice, by this call and by its `teardown`. The call
+   * relies on the listing being complete: a scan endpoint is one the seller trusts (spec §7.3). One that throws is
+   * logged.
+   */
+  reconcile?(sessions: readonly SessionInfo[]): Promise<void>;
 }
 
 export interface GateConfig<U = unknown> {
@@ -103,6 +126,13 @@ export interface GateConfig<U = unknown> {
    * fails closes the session waiving the minimum whatever this says: nothing was served.
    */
   readonly closeOnOutage?: boolean;
+  /**
+   * Default true (spec §7.3, "Restarts"). When true, and the chain can list sessions (`GateChain.listSessions`), the gate
+   * restores from the chain, as it starts, the running sessions that name its receiver authorizer, and their timers. Set it
+   * to false when other running gates share the receiver authorizer (spec §7.8): this gate would restore their sessions too,
+   * and close as idle those whose buyers stay connected to them.
+   */
+  readonly restoreSessions?: boolean;
   /** Default 60. At most the time an offer's blockhash has left (spec §5.1). */
   readonly maxTimeoutSeconds?: number;
   /** A connect within this many seconds of `paidUntil` is refused (spec §7.2, check 5). Default 2. */
