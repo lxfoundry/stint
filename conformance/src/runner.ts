@@ -19,7 +19,11 @@ function withTimeout<T>(work: Promise<T>, timeoutMs: number | undefined, id: num
  * groups of spec section 12.2 are not built: a scenario's `group` is not acted on. Scenario 26, of
  * the own-stack group, stops and restarts the common gate, which is safe only because no other
  * scenario runs meanwhile. A scenario that times out is not cancelled, so a later scenario may run
- * while its work goes on: after a timed-out scenario 26, it may find the gate stopped.
+ * while its work goes on: after a timed-out scenario 26, it may find the gate stopped. Each gate
+ * that a scenario starts restores the sessions still running on the stack's receiver authorizer,
+ * whichever scenario opened them (spec section 7.3, "Restarts"): scenario 10's closes them for an
+ * outage, and scenario 34's may try to close them early. No scenario relies on a session that
+ * outlives it.
  */
 export async function runScenarios(
   scenarios: readonly Scenario[],

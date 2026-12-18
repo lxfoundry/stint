@@ -41,6 +41,11 @@ export interface ServicesOptions {
   readonly maxTimeoutSeconds?: number;
   /** How the gate and the facilitator re-read what a node does not return yet. */
   readonly readRetry?: RetryOptions;
+  /**
+   * Whether the gate restores from the chain, each time it starts, the sessions that name its receiver authorizer (spec
+   * §7.3, "Restarts"). Default true. A stack that shares its keys with another one that runs turns it off (spec §7.8).
+   */
+  readonly restoreSessions?: boolean;
   /** Milliseconds between the facilitator's sweeps. Default `TEST_SWEEPER_INTERVAL_MS`. */
   readonly sweeperIntervalMs?: number;
   /**
@@ -200,6 +205,7 @@ export async function startServices(options: ServicesOptions): Promise<Services>
         idleCloseSeconds: TEST_IDLE_CLOSE_SECONDS,
         maxTimeoutSeconds: options.maxTimeoutSeconds,
         readRetry: options.readRetry,
+        restoreSessions: options.restoreSessions,
         facilitator: createFacilitatorClient(latestFacilitator.url, facilitatorApiKey),
         // The gate follows each session's account over the node's WebSocket (spec §7.3), and lists the sessions it restores
         // on the scan endpoint, when there is one.

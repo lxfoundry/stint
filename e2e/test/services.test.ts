@@ -11,14 +11,18 @@ describe("the services of a stack, run against the local chain", () => {
   let services: Services;
   const started: Services[] = [];
 
-  /** The services as the targets start them, with a sweeper that runs every second. */
-  async function start(): Promise<Services> {
+  /**
+   * The services as the targets start them, with a sweeper that runs every second. A stack that a test starts beside the
+   * shared one has its keys, the receiver authorizer included, so its gate restores nothing (spec §7.8).
+   */
+  async function start(restoreSessions = true): Promise<Services> {
     const running = await startServices({
       rpc: chain.network.rpc,
       rpcUrl: chain.network.rpcUrl,
       rpcWsUrl: chain.network.wsUrl,
       keys: chain.keys,
       sweeperIntervalMs: 1_000,
+      restoreSessions,
     });
     started.push(running);
     return running;
@@ -70,7 +74,7 @@ describe("the services of a stack, run against the local chain", () => {
   }
 
   it("starts a gate whose session clock runs ahead when asked to, and an ordinary one at the next start", async () => {
-    const own = await start();
+    const own = await start(false);
     const url = own.stream.url;
     await own.stopGate();
     await own.startGate({ sessionClockAheadMs: 20_000 });
@@ -94,7 +98,7 @@ describe("the services of a stack, run against the local chain", () => {
   }
 
   it("starts a gate whose resource cannot start when asked to, and an ordinary one at the next start", async () => {
-    const own = await start();
+    const own = await start(false);
     const url = own.stream.url;
     await own.stopGate();
     await own.startGate({ provisionFails: true });
@@ -153,7 +157,7 @@ describe("the services of a stack, run against the local chain", () => {
   }, 90_000);
 
   it("stops the facilitator and starts it again on the same URL, with the gate and Kora as they were, and stops it with the rest", async () => {
-    const own = await start();
+    const own = await start(false);
     const { kora } = own;
     const url = own.facilitator.url;
     const gateUrl = own.stream.url;
@@ -202,7 +206,7 @@ describe("the services of a stack, run against the local chain", () => {
   });
 
   it("stops the restarted gate with the rest", async () => {
-    const own = await start();
+    const own = await start(false);
     const url = own.stream.url;
     await own.stopGate();
     await own.startGate();
@@ -215,7 +219,7 @@ describe("the services of a stack, run against the local chain", () => {
   }, 60_000);
 
   it("starts no gate, and leaves nothing listening, when the stack stops while the start waits for the port", async () => {
-    const own = await start();
+    const own = await start(false);
     const url = own.stream.url;
     await own.stopGate();
     const holder = createServer();
