@@ -209,12 +209,14 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined
 }
 /**
  * How long a close, a top-up or a command of the resource for a session the gate does not track waits for the first pass
- * of the restore (spec §7.3, "Restarts"), beyond the wait for a node's lag (`readRetry`) that the pass makes itself.
+ * of the restore (spec §7.3, "Restarts"), beyond twice the gate's wait for a node's lag (`readRetry`): the listing can
+ * take it, and the pass waits it again before its reads.
  */
 const RESTORE_WAIT_MS = 10_000;
 /**
- * How long a listing, or a read, of the restore may take: one that has not answered by then fails the pass, which runs
- * again (spec §7.3, "Restarts"). An endpoint that never answered would otherwise stall the restore for good.
+ * How long a listing, or a read, of the restore may take, and how long a pass waits for the resource of the sessions it
+ * restores: one that has not answered by then fails the pass, which runs again (spec §7.3, "Restarts"). An endpoint or a
+ * resource that never answered would otherwise stall the restore, and the requests that wait for its first pass, for good.
  */
 const RESTORE_CALL_MS = 30_000;
 
@@ -1204,14 +1206,14 @@ export function createGate<U>(config: GateConfig<U>): Gate {
 
   /**
    * The session this gate tracks at `session`. While the first pass of the restore runs, a session the gate does not
-   * track yet may be one that it restores: the caller waits for that pass, `RESTORE_WAIT_MS` more than the pass's wait
-   * for a node's lag at most (spec §7.3, "Restarts"), or until the gate stops. A connect does not wait: it adopts the
-   * session.
+   * track yet may be one that it restores: the caller waits for that pass, `RESTORE_WAIT_MS` more than twice the gate's
+   * wait for a node's lag at most (spec §7.3, "Restarts"), or until the gate stops. A connect does not wait: it adopts
+   * the session.
    */
   async function tracking(session: Address): Promise<Tracked<U> | undefined> {
     const tracked = sessions.get(session);
     if (tracked || !firstPass || stopped) return tracked;
-    await within(Promise.race([firstPass, whenStopped]), RESTORE_WAIT_MS + readRetry.attempts * readRetry.delayMs);
+    await within(Promise.race([firstPass, whenStopped]), RESTORE_WAIT_MS + 2 * readRetry.attempts * readRetry.delayMs);
     return sessions.get(session);
   }
 
@@ -1269,9 +1271,10 @@ export function createGate<U>(config: GateConfig<U>): Gate {
    * may come from another endpoint, which is not taken on trust, or from a node that lags. A session still running,
    * still on its terms, that the gate has not ended, is tracked: restored, or, if its paid time has run out on the
    * session clock, closed without its resource. A session the gate tracks when it is listed, or by the time it is read
-   * again, is left as it is, and a gate that stops tracks nothing more. Resolves once every session restored is tracked:
-   * true when the listing and every read succeeded, false when a read failed or did not answer, or its own node did not
-   * show a session listed. A listing that fails, that the endpoint still refuses once `readRetry` is spent, or that does
+   * again, is left as it is, and a gate that stops tracks nothing more. Resolves once every session restored is tracked,
+   * or `RESTORE_CALL_MS` after the reads if the resource of one has not answered by then: true when the listing and every
+   * read succeeded and every session restored is tracked, false when a read failed or did not answer, its own node did
+   * not show a session listed, or a resource did not answer. A listing that fails, that the endpoint still refuses once `readRetry` is spent, or that does
    * not answer within `RESTORE_CALL_MS`, rejects.
    */
   async function restorePass(list: NonNullable<GateChain["listSessions"]>): Promise<boolean> {
@@ -1308,7 +1311,14 @@ export function createGate<U>(config: GateConfig<U>): Gate {
       log({ event: "restore", session: address, expired });
       restored.push(track(address, stored, expired ? "expired" : "existing"));
     }
-    await Promise.allSettled(restored);
+    // A resource that never answered would keep the pass from ending, and requests for the sessions the gate does not
+    // track waiting for the first one. Its session's restore goes on: a later pass leaves it to that restore.
+    try {
+      await bounded(Promise.allSettled(restored), "the resource");
+    } catch (error) {
+      complete = false;
+      log({ event: "restore_failed", error: error instanceof Error ? error.message : String(error) });
+    }
     if (complete) log({ event: "restored", sessions: restored.length });
     return complete;
   }

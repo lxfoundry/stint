@@ -211,6 +211,14 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
     expect(h.calls.attach).toEqual([]);
   });
 
+  it("takes a session whose paid time ends as the gate restores it for one that ran out: no locate", async () => {
+    const [session] = await restart(1, { startMs: 30_000, locate: true });
+    await restored();
+
+    expect(h.logs).toContainEqual({ event: "restore", session, expired: true });
+    expect(h.calls.locate).toEqual([]);
+  });
+
   it("refuses a connect with 503 to such a session that a top-up made on-chain extended, and closes it when idle", async () => {
     const [session] = await restart(1, { startMs: 40_000 });
     await restored();
@@ -323,7 +331,7 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
   });
 
   it(
-    "answers a request for a session it does not track as before once the first pass has run 10 s more than its lag wait",
+    "answers a request for a session it does not track as before once the first pass has run 10 s more than twice its lag wait",
     async () => {
       const [session] = await restart(
         1,
@@ -335,7 +343,8 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
 
       expect((await closeWith(session!)).status).toBe(404);
 
-      expect(performance.now() - started).toBeGreaterThanOrEqual(11_900);
+      // 10 s, and 2 s twice: the listing can take the gate's wait for a node's lag, and the pass waits it again.
+      expect(performance.now() - started).toBeGreaterThanOrEqual(13_900);
     },
     25_000,
   );
@@ -419,6 +428,38 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
     expect(h.logs).toContainEqual({ event: "restore_failed", session, error: "the read did not answer within 30 s" });
     expect(h.timers.pending.map((timer) => timer.delayMs)).toEqual([RETRY_MS]);
     expect(h.calls.reconcile).toEqual([]);
+  });
+
+  it("ends a pass whose resource does not answer within 30 s as not complete: requests stop waiting, and it reconciles once it answers", async () => {
+    const locate = holder();
+    const [session] = await restart(1, { locate: true, reconcile: true, before: (harness) => void (harness.hold.locate = locate.promise) });
+    await until(
+      () => h.calls.locate.length === 1 && h.timers.pending.some((timer) => timer.delayMs === CALL_MS),
+      "the pass's wait for the resource",
+    );
+
+    h.timers.fire(h.timers.pending.find((timer) => timer.delayMs === CALL_MS)!, { advance: false });
+    await until(() => h.logs.some((entry) => entry.event === "restore_failed"), "the pass that is not complete");
+
+    expect(h.logs).toContainEqual({ event: "restore_failed", error: "the resource did not answer within 30 s" });
+    expect(h.logs).not.toContainEqual(expect.objectContaining({ event: "restored" }));
+    expect(h.timers.pending.map((timer) => timer.delayMs)).toEqual([RETRY_MS]);
+    // The first pass has ended: a request for a session the gate does not track is answered at once.
+    const started = performance.now();
+    expect((await closeWith(await address())).status).toBe(404);
+    expect(performance.now() - started).toBeLessThan(1_000);
+
+    // The next pass leaves the session to the restore under way, and reconciles once its resource has answered.
+    h.timers.fire(h.timers.pending[0]!);
+    await restored();
+    await settleDown();
+    expect(h.logs).toContainEqual({ event: "restored", sessions: 0 });
+    expect(h.calls.locate).toHaveLength(1);
+    expect(h.calls.reconcile).toEqual([]);
+    locate.release();
+    await until(() => h.calls.reconcile.length === 1, "the reconcile");
+
+    expect(h.calls.reconcile[0]!.map((info) => info.session)).toEqual([session]);
   });
 
   it("reads the sessions it lists again only once a node has had the time the gate gives it to catch up", async () => {

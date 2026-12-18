@@ -32,7 +32,7 @@ export const CLOSE_CODES = { PAID_TIME_ENDED: 4402, SESSION_CLOSED: 4410, RESOUR
  *   instead.
  *
  * While the first pass of the restore after a restart runs (spec §7.3, "Restarts"), a report for a session the gate does
- * not track yet waits for that pass, 10 s more than the gate waits for a node's lag (`readRetry`) at most, and so does
+ * not track yet waits for that pass, 10 s more than twice the gate's wait for a node's lag (`readRetry`) at most, and so does
  * `Gate.closeByResource`.
  */
 export type OutageOutcome = "closed" | "closing" | "ignored" | "unknown";

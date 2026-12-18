@@ -157,8 +157,8 @@ From the repository root, with `flyctl` signed in:
   after a change of price for example, while it is still paid for: the seller is paid for the time used and the buyer
   gets the rest back. Keep the margin on the funding key for those closes (above).
 - The stream listens only after that start-up, which `fly.toml` allows 90 s. A buyer's close made before it fails to
-  connect. Once it listens, a close of a session that the gate has yet to restore waits for the restore, 20 s at most:
-  10 s beyond the 10 s that the gate gives a node to catch up. Anyone can make a close or a top-up wait this way, by
+  connect. Once it listens, a close of a session that the gate has yet to restore waits for the restore, 30 s at most:
+  10 s beyond twice the 10 s that the gate gives a node to catch up (once for the listing, once before its reads). Anyone can make a close or a top-up wait this way, by
   naming any address: a deployment open to many buyers rate-limits those routes.
   If the gate cannot list the sessions (a `restore_failed` line: set `STINT_SELLER_SCAN_RPC_URL` if the provider refuses
   `getProgramAccounts`), it tries again, and a buyer who reconnects is served all the same.
