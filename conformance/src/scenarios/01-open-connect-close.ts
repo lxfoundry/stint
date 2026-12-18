@@ -12,7 +12,7 @@ import type { ScenarioContext } from "../types.js";
  * transactions (spec §12.2, "Measuring money").
  */
 export async function openConnectCloseEarly(context: ScenarioContext): Promise<void> {
-  const buyer = await context.newBuyer(1_000_000n);
+  const buyer = await context.newBuyer(100_000n); // the 30 s session costs 30,000
   const client = createStintClient({
     signer: buyer.signer,
     policy: { maxRate: 10_000n, maxPerSession: 1_000_000n, budget: { amount: 1_000_000n, periodSeconds: 3_600 } },
