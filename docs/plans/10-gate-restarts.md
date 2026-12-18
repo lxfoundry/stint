@@ -26,8 +26,10 @@ closes those whose paid time ran out meanwhile ([#36](https://github.com/lxfound
   session the gate does not track yet waits for the first pass, 10 s more than its wait on a node's lag at most. A connect
   does not wait: it adopts the session.
 - **A failed pass is run again** on the end timer's retry waits, until `maxSeconds` after the start: by then every session
-  that was running at the restart has run out of paid time, and the sweeper settles it. After a complete pass, the adapter's
-  `reconcile()` hears once which sessions the gate tracks, so that it can stop what no session holds any more.
+  that was running at the restart has run out of paid time, and the sweeper settles it. A listing or a read that has not
+  answered within 30 s fails the pass, so that an endpoint that never answers cannot stall the restore. After a complete
+  pass, the adapter's `reconcile()` hears once which sessions the gate tracks, so that it can stop what no session holds
+  any more.
 - **The example seller closes at start-up only what its gate will not restore:** a session left on other terms.
 
 **Tech Stack:** TypeScript 7.0.2, vitest 5.0.5, `@solana/kit` 8.5.0; Surfpool 1.6.1 and Kora 2.0.5 for the end-to-end
@@ -44,9 +46,12 @@ tests.
   inside WSL. Keep scratch files under the home directory or a git-ignored folder of the repository, not `/tmp`.
 - **A listing is never older than the gate's own node:** a scan endpoint gets `minContextSlot`. A pass that lists a session
   its own node does not show is not complete, and `reconcile()` waits for one that is.
-- **The listing is never trusted.** A listed session is tracked only once the gate's own node has returned it, after the
-  wait on a node's lag, still running, still on the gate's terms (check 4 of section 7.2, the mint included), and not
-  one this gate has ended.
+- **What the listing names is never trusted.** A listed session is tracked only once the gate's own node has returned it,
+  after the wait on a node's lag, still running, still on the gate's terms (check 4 of section 7.2, the mint included),
+  and not one this gate has ended. What it leaves out cannot be checked: `reconcile()` relies on the listing being
+  complete, so a scan endpoint is one the operator trusts (section 7.3).
+- **No call of the restore waits for ever:** a listing or a read that has not answered within 30 s fails the pass. A stop
+  clears those bounds.
 - **A session the gate already tracks is left as it is:** a pass never tracks a session twice, and an open or a connect
   during the pass joins its restore.
 - **A restored session never gets its resource after its paid time:** neither `locate()` nor `provision()` runs for it.
@@ -413,7 +418,7 @@ git commit -m "List a gate's running sessions on the chain"
 
 **Files:**
 - Modify: `packages/gate/src/types.ts`, `packages/gate/src/gate.ts`
-- Test: `packages/gate/test/harness.ts`; `packages/gate/test/restore.test.ts` (new)
+- Test: `packages/gate/test/harness.ts`, `packages/gate/test/lifecycle.test.ts`; `packages/gate/test/restore.test.ts` (new)
 
 **Interfaces:**
 - Consumes: `GateChain.listSessions` and `ListedSession` (Task 1); `sessionMatches` and `redactUrls` from
@@ -424,7 +429,8 @@ git commit -m "List a gate's running sessions on the chain"
   - `ResourceAdapter.reconcile?(sessions: readonly SessionInfo[]): Promise<void>`: called once after a complete pass;
   - `GateConfig.restoreSessions?: boolean`, true by default;
   - the log events `restore` (`{ session, expired }`), `restored` (`{ sessions }`), `restore_failed` (`{ error }`, or
-    `{ session, error }` for a read), `restore_given_up` and `reconcile_failed` (`{ error }`).
+    `{ session, error }` for a read; `the listing did not answer within 30 s`, `the read did not answer within 30 s`,
+    `not found on the gate's node`), `restore_given_up` and `reconcile_failed` (`{ error }`).
 - In the test harness: `startHarness(timings, options)` takes `restoreSessions` among its timings and `HarnessOptions =
   { before?, locate?, reconcile? }`; the harness has `seller`, `listed`, `readFailures`, `calls.locate`,
   `calls.reconcile`, `fail.list`, `fail.locate`, `fail.reconcile`, `hold.list`, `hold.locate`, `reads.list`; `until`
@@ -697,6 +703,23 @@ starts, so that a test can put sessions on the chain that the gate restores. In 
 
 - [ ] **Step 2: Write the failing tests**
 
+The restore's listing now arms a timer, its bound, which it clears when the listing answers: a test of the idle timer that
+counted every timer ever armed counts the pending ones instead. In `packages/gate/test/lifecycle.test.ts`:
+
+```diff
+--- a/packages/gate/test/lifecycle.test.ts
++++ b/packages/gate/test/lifecycle.test.ts
+@@ -65,7 +65,7 @@ describe("the gate's lifecycle", () => {
+   describe("the idle timer", () => {
+     it("is armed for idleCloseSeconds when an open settles, and a repeated open arms nothing", async () => {
+       const { payload } = await prepareOpen();
+-      expect(h.timers.all).toHaveLength(0);
++      expect(h.timers.pending).toHaveLength(0);
+ 
+       expect((await send(payload)).status).toBe(201);
+       expect(h.timers.pending.map((timer) => timer.delayMs)).toContain(IDLE_MS);
+```
+
 Create `packages/gate/test/restore.test.ts`:
 
 ```ts
@@ -709,6 +732,8 @@ import { NOW_MS, closeKindOf, helpers, startHarness, until, type Harness, type H
 /** The harness's `idleCloseSeconds` and `endRetrySeconds`. */
 const IDLE_MS = 10_000;
 const RETRY_MS = 3_000;
+/** How long a listing or a read of the restore may take. */
+const CALL_MS = 30_000;
 /** The end of the paid time of a session on the chain, on the session clock: 30 s from `NOW_MS`. */
 const END_MS = NOW_MS + 30_000;
 
@@ -1045,6 +1070,52 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
     expect(h.calls.provision.map((info) => info.session)).toEqual([session]);
   });
 
+  it("fails a pass whose listing does not answer within 30 s, and runs it again", async () => {
+    const [session] = await restart(1, { before: (harness) => void (harness.hold.list = new Promise<void>(() => {})) });
+    await until(() => h.timers.pending.some((timer) => timer.delayMs === CALL_MS), "the listing's bound");
+
+    // Real time, which the session clock does not follow here: the session is still paid for.
+    h.timers.fire(h.timers.pending.find((timer) => timer.delayMs === CALL_MS)!, { advance: false });
+    await until(() => h.logs.some((entry) => entry.event === "restore_failed"), "the failed pass");
+
+    expect(h.logs).toContainEqual({ event: "restore_failed", error: "the listing did not answer within 30 s" });
+    expect(h.timers.pending.map((timer) => timer.delayMs)).toEqual([RETRY_MS]);
+    h.hold.list = undefined;
+    h.timers.fire(h.timers.pending[0]!);
+    await restored();
+
+    expect(h.calls.provision.map((info) => info.session)).toEqual([session]);
+  });
+
+  it("takes a read that does not answer within 30 s for a pass that is not complete", async () => {
+    const [session] = await restart(1, { reconcile: true, before: (harness) => void (harness.hold.readSession = new Promise<void>(() => {})) });
+    await until(() => h.reads.session === 1, "the read after the listing");
+
+    h.timers.fire(h.timers.pending.find((timer) => timer.delayMs === CALL_MS)!, { advance: false });
+    await until(() => h.logs.some((entry) => entry.event === "restore_failed"), "the pass that is not complete");
+
+    expect(h.logs).toContainEqual({ event: "restore_failed", session, error: "the read did not answer within 30 s" });
+    expect(h.timers.pending.map((timer) => timer.delayMs)).toEqual([RETRY_MS]);
+    expect(h.calls.reconcile).toEqual([]);
+  });
+
+  it("reads the sessions it lists again only once a node has had the time the gate gives it to catch up", async () => {
+    const list = holder();
+    const [session] = await restart(
+      1,
+      { before: (harness) => void (harness.hold.list = list.promise) },
+      { readRetry: { attempts: 1, delayMs: 500 } },
+    );
+    list.release();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // Closed meanwhile: the gate's own node, once it has caught up, no longer shows the account.
+    h.sessions.delete(session!);
+    await until(() => h.logs.some((entry) => entry.event === "restore_failed"), "the pass");
+
+    expect(h.logs).toContainEqual({ event: "restore_failed", session, error: "not found on the gate's node" });
+    expect(h.calls.provision).toEqual([]);
+  });
+
   it("gives the restore up maxSeconds after the gate started", async () => {
     await restart(1, { before: (harness) => void (harness.fail.list = true) });
     await until(() => h.logs.some((entry) => entry.event === "restore_failed"), "the failed pass");
@@ -1178,6 +1249,8 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
     await until(() => h.reads.session === 1, "the read after the listing");
 
     await h.gate.close();
+    // The read's bound is cleared with the rest.
+    expect(h.timers.pending).toEqual([]);
     read.release();
     await settleDown();
 
@@ -1202,7 +1275,7 @@ describe("the gate's restore of its sessions after a restart (spec §7.3, \"Rest
 pnpm --filter @lxfoundry/stint-gate exec vitest run test/restore.test.ts
 ```
 
-Expected: FAIL, 25 of 28 tests. The ones that pass are those where nothing is restored: `restoreSessions: false`, a chain
+Expected: FAIL, 28 of 31 tests. The ones that pass are those where nothing is restored: `restoreSessions: false`, a chain
 without `listSessions`, a gate that stops during the listing.
 
 - [ ] **Step 4: The adapter's and the gate's options**
@@ -1234,7 +1307,7 @@ In `packages/gate/src/types.ts`:
   * time the gate stops forwarding, both ways, by replacing each socket's `send` and `emit`: only sends made through
   * `socket.send` at send time are dropped, so an adapter that captured `send` earlier is not muted. The buyer's
   * frames are withheld from the socket's `message` listeners while the session is muted, dropped and not queued; the
-@@ -76,6 +82,20 @@ export interface ResourceAdapter<U = unknown> {
+@@ -76,6 +82,23 @@ export interface ResourceAdapter<U = unknown> {
    provision(session: SessionInfo): Promise<U>;
    attach(session: SessionInfo, socket: WebSocket, upstream: U): void;
    teardown(session: SessionInfo, reason: EndReason): Promise<void>;
@@ -1242,20 +1315,23 @@ In `packages/gate/src/types.ts`:
 +   * For a resource that outlives the gate's process: the upstream that the session already has, started now if the
 +   * resource holds none. The gate calls it in place of `provision` when it restores a session after a restart, and when a
 +   * connect adopts a session it does not track (spec §7.3), as after a failover. One that throws is a resource outage, as
-+   * a `provision` that throws is.
++   * a `provision` that throws is. It must not wait for the gate's answer about the same session (`reportOutage`,
++   * `closeByResource`): during the restore's first pass, that answer waits for the pass, until the pass's bound.
 +   */
 +  locate?(session: SessionInfo): Promise<U>;
 +  /**
 +   * Called once after a restart, when the gate has listed and read every running session: every session the gate tracks
 +   * then. The resource ends whatever it holds for any other session, such as one closed while the gate was stopped, for
-+   * which `teardown` never ran. A session provisioned after the call is not in the list, and the resource keeps it. One
-+   * that throws is logged.
++   * which `teardown` never ran. A session provisioned or located since the call began is not in the list, and the
++   * resource keeps it. A session that ends meanwhile can be cleaned up twice, by this call and by its `teardown`. The call
++   * relies on the listing being complete: a scan endpoint is one the seller trusts (spec §7.3). One that throws is
++   * logged.
 +   */
 +  reconcile?(sessions: readonly SessionInfo[]): Promise<void>;
  }
  
  export interface GateConfig<U = unknown> {
-@@ -103,6 +123,13 @@ export interface GateConfig<U = unknown> {
+@@ -103,6 +126,13 @@ export interface GateConfig<U = unknown> {
     * fails closes the session waiving the minimum whatever this says: nothing was served.
     */
    readonly closeOnOutage?: boolean;
@@ -1324,7 +1400,7 @@ In `packages/gate/src/gate.ts`:
    readonly connections: Set<WebSocket>;
    /** The close in flight, or finished with the session ended: every close of the session shares it. */
    closing?: Promise<CloseOutcome>;
-@@ -194,6 +207,18 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined
+@@ -194,6 +207,23 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined
      clearTimeout(timer);
    }
  }
@@ -1333,6 +1409,11 @@ In `packages/gate/src/gate.ts`:
 + * of the restore (spec §7.3, "Restarts"), beyond the wait for a node's lag (`readRetry`) that the pass makes itself.
 + */
 +const RESTORE_WAIT_MS = 10_000;
++/**
++ * How long a listing, or a read, of the restore may take: one that has not answered by then fails the pass, which runs
++ * again (spec §7.3, "Restarts"). An endpoint that never answered would otherwise stall the restore for good.
++ */
++const RESTORE_CALL_MS = 30_000;
 +
 +/**
 + * How a session comes to be tracked: an open; a restore, or a connect that adopts it, for which the resource may hold the
@@ -1343,7 +1424,7 @@ In `packages/gate/src/gate.ts`:
  /** The longest delay `setTimeout` takes: a longer one fires at once. */
  const MAX_TIMER_MS = 2_147_483_647;
  
-@@ -251,6 +276,14 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -251,6 +281,16 @@ export function createGate<U>(config: GateConfig<U>): Gate {
    const endRetryMs = (Number.isFinite(endRetrySeconds) ? Math.max(1, endRetrySeconds) : 2) * 1000;
    /** Set when the gate stops: from then on no timer is armed. */
    let stopped = false;
@@ -1355,10 +1436,12 @@ In `packages/gate/src/gate.ts`:
 +  let restoreRetry: { since: number; delayMs: number } | undefined;
 +  /** Cancels the next pass of the restore, while one is armed. */
 +  let nextPass: (() => void) | undefined;
++  /** Clears the bounds of the restore's calls under way: a stopped gate arms nothing. */
++  const callBounds = new Set<() => void>();
    const wss = new WebSocketServer({ noServer: true, maxPayload: config.maxMessageBytes ?? 64 * 1024 });
    const sessions = new Map<Address, Tracked<U>>();
    /** Sessions being provisioned, so a retried open waits for the first instead of provisioning again. */
-@@ -652,37 +685,45 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -652,37 +692,45 @@ export function createGate<U>(config: GateConfig<U>): Gate {
     * Provisions the resource and tracks the session: its end timer, its subscription, and its idle timer. A `provision()`
     * that fails is a resource outage (spec §7.3): the session is tracked all the same, without its idle timer, and closed
     * waiving the minimum whatever `closeOnOutage` says, since nothing was served. `open` waits for that close to answer.
@@ -1414,7 +1497,7 @@ In `packages/gate/src/gate.ts`:
        provisioning.set(session, pending);
        const done = () => void provisioning.delete(session);
        pending.then(done, done);
-@@ -785,11 +826,12 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -785,11 +833,12 @@ export function createGate<U>(config: GateConfig<U>): Gate {
     * the later one.
     */
    async function topUp(request: IncomingMessage, response: ServerResponse, url: URL, session: Address): Promise<void> {
@@ -1430,7 +1513,7 @@ In `packages/gate/src/gate.ts`:
      if (tracked.muted) return paymentRequired(response, menu, "session_expired");
      const stored = await upstream(() => config.chain.readSession(session));
      if (!sameSession(tracked, stored)) {
-@@ -929,7 +971,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -929,7 +978,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
    }
  
    async function closeSession(request: IncomingMessage, response: ServerResponse, session: Address): Promise<void> {
@@ -1439,7 +1522,7 @@ In `packages/gate/src/gate.ts`:
      if (!tracked) return sendJson(response, 404, { error: "unknown_session" });
      if (!(await authenticate(bearer(request), session, tracked.stored.authority, "close"))) return sendJson(response, 401, { error: "unauthorized" });
      // The session may have ended while the token was checked, or another party may have closed it (spec §7.3).
-@@ -1108,7 +1150,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -1108,7 +1157,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
      // The server keeps an upgrade socket half-open when its peer closes, so a socket that ended is as gone as one destroyed.
      if (socket.destroyed || socket.readableEnded) return undefined;
      if (!sessions.has(session) && !provisioning.has(session)) log({ event: "adopt", session });
@@ -1448,7 +1531,7 @@ In `packages/gate/src/gate.ts`:
    }
  
    async function connect(request: IncomingMessage, socket: Duplex, head: Buffer, url: URL, session: Address): Promise<void> {
-@@ -1133,6 +1175,8 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -1133,6 +1182,8 @@ export function createGate<U>(config: GateConfig<U>): Gate {
      if (tracked.outage) return refuseUpgrade(socket, 503);
      if (!sessionMatches(tracked.stored, seller)) return refuseUpgrade(socket, 403);
      if (Number(tracked.paidUntil) * 1000 - sessionClock() <= marginMs) return refuseUpgrade(socket, 402);
@@ -1457,7 +1540,7 @@ In `packages/gate/src/gate.ts`:
      wss.handleUpgrade(request, socket, head, (ws) => {
        tracked.connections.add(ws);
        disarm(tracked, "idle");
-@@ -1148,6 +1192,117 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -1148,6 +1199,140 @@ export function createGate<U>(config: GateConfig<U>): Gate {
      });
    }
  
@@ -1499,6 +1582,26 @@ In `packages/gate/src/gate.ts`:
 +    nextPass = () => timers.clear(handle);
 +  }
 +
++  /** `call`, which fails once it has gone `RESTORE_CALL_MS` without an answer: `what` names it in the error. */
++  function bounded<T>(call: Promise<T>, what: string): Promise<T> {
++    return new Promise<T>((resolve, reject) => {
++      const handle = timers.set(() => {
++        callBounds.delete(clear);
++        reject(new Error(`${what} did not answer within ${RESTORE_CALL_MS / 1000} s`));
++      }, RESTORE_CALL_MS);
++      const clear = () => timers.clear(handle);
++      callBounds.add(clear);
++      const settle = () => {
++        clear();
++        callBounds.delete(clear);
++      };
++      call.then(
++        (value) => (settle(), resolve(value)),
++        (error: unknown) => (settle(), reject(error)),
++      );
++    });
++  }
++
 +  /**
 +   * One pass of the restore. Lists the running sessions that name the gate's receiver authorizer, keeps those on its
 +   * terms (check 4 of spec §7.2, the mint included), then, once a node has had the time the gate gives it to catch up
@@ -1507,10 +1610,11 @@ In `packages/gate/src/gate.ts`:
 +   * that the gate has not ended, is tracked: restored, or, if its paid time has run out on the session clock, closed
 +   * without its resource. A session the gate tracks when it is listed is not read again, and a gate that stops tracks
 +   * nothing more. Resolves once every session restored is tracked: true when the listing and every read succeeded, false
-+   * when a read failed. A listing that fails rejects.
++   * when a read failed or did not answer, or its own node did not show a session listed. A listing that fails, or does
++   * not answer within `RESTORE_CALL_MS`, rejects.
 +   */
 +  async function restorePass(list: NonNullable<GateChain["listSessions"]>): Promise<boolean> {
-+    const listed = await upstream(() => list(config.receiverAuthorizer.address));
++    const listed = await bounded(upstream(() => list(config.receiverAuthorizer.address)), "the listing");
 +    const candidates = listed.filter(({ address, stored }) => sessionMatches(stored, seller) && !sessions.has(address) && !provisioning.has(address));
 +    if (candidates.length > 0) await sleep(readRetry.attempts * readRetry.delayMs);
 +    let complete = true;
@@ -1519,7 +1623,7 @@ In `packages/gate/src/gate.ts`:
 +      if (stopped) break;
 +      let stored: Session | undefined;
 +      try {
-+        stored = await upstream(() => config.chain.readSession(address));
++        stored = await bounded(upstream(() => config.chain.readSession(address)), "the read");
 +      } catch (error) {
 +        complete = false;
 +        log({ event: "restore_failed", session: address, error: redactUrls(error instanceof Error ? error.message : String(error)) });
@@ -1553,7 +1657,9 @@ In `packages/gate/src/gate.ts`:
 +  async function reconcile(): Promise<void> {
 +    const reconcileWith = config.adapter.reconcile?.bind(config.adapter);
 +    if (!reconcileWith) return;
-+    while (provisioning.size > 0) await Promise.allSettled([...provisioning.values()]);
++    // The sessions being provisioned now. One that an open starts later is not waited for, so that a steady flow of opens
++    // cannot put the call off, and the resource keeps it.
++    await Promise.allSettled([...provisioning.values()]);
 +    if (stopped) return;
 +    try {
 +      await reconcileWith([...sessions.values()].map((tracked) => tracked.info));
@@ -1575,7 +1681,7 @@ In `packages/gate/src/gate.ts`:
    return {
      /** Never rejects: a failure is logged and answered, 502 for the facilitator or the chain, 500 otherwise. */
      async handleRequest(request, response) {
-@@ -1206,7 +1361,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -1206,7 +1391,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
        return true;
      },
      async reportOutage(session) {
@@ -1584,7 +1690,7 @@ In `packages/gate/src/gate.ts`:
        // A stopped gate closes nothing: the sweeper settles the session at its end.
        if (stopped || !tracked || tracked.ended || tracked.endingElsewhere) return "unknown";
        log({ event: "outage", session });
-@@ -1216,7 +1371,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -1216,7 +1401,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
        return tracked.ended ? "closed" : "closing";
      },
      async closeByResource(session) {
@@ -1593,11 +1699,13 @@ In `packages/gate/src/gate.ts`:
        // A stopped gate closes nothing: the sweeper settles the session at its end.
        if (stopped || !tracked || tracked.ended || tracked.endingElsewhere) return { status: "unknown" };
        log({ event: "resource_close", session });
-@@ -1226,6 +1381,7 @@ export function createGate<U>(config: GateConfig<U>): Gate {
+@@ -1226,6 +1411,9 @@ export function createGate<U>(config: GateConfig<U>): Gate {
      },
      async close() {
        stopped = true;
 +      nextPass?.();
++      for (const clear of callBounds) clear();
++      callBounds.clear();
        for (const tracked of sessions.values()) {
          for (const slot of TIMER_SLOTS) disarm(tracked, slot);
          tracked.unwatch?.();
@@ -1609,7 +1717,7 @@ In `packages/gate/src/gate.ts`:
 pnpm --filter @lxfoundry/stint-gate test
 ```
 
-Expected: PASS, 264 tests in 12 files. The harness restores by default, so every earlier test of the gate now runs with a
+Expected: PASS, 267 tests in 12 files. The harness restores by default, so every earlier test of the gate now runs with a
 listing that finds nothing, or the session the test put on the chain before the gate started.
 
 - [ ] **Step 7: Commit (commit level)**
@@ -2250,7 +2358,8 @@ git commit -m "Leave a seller's sessions on its terms to its gate's restore"
 
 **Files:**
 - Create: `conformance/src/scenarios/23-gate-restart.ts`
-- Modify: `conformance/src/catalogue.ts`, `conformance/src/types.ts`, `README.md`, `docs/plans/README.md`
+- Modify: `conformance/src/catalogue.ts`, `conformance/src/types.ts`,
+  `conformance/src/scenarios/25-gate-and-facilitator-unreachable-at-close.ts`, `README.md`, `docs/plans/README.md`
 - Test: `conformance/test/catalogue.test.ts`
 
 **Interfaces:**
@@ -2487,9 +2596,49 @@ The catalogue's test pins which scenarios are required. In `conformance/test/cat
 pnpm e2e:local --only=23
 ```
 
-Expected: PASS, 1 required, 0 failed. Before Task 2, the top-up gets `404` and the scenario fails.
+Expected: PASS, 1 required, 0 failed. Before Task 2, the probe gets `404` and the scenario fails.
 
-- [ ] **Step 3: The docs**
+- [ ] **Step 3: The other scenarios that restart the gate**
+
+The scenarios share one stack, and since Task 2 each `startGate()` restores the sessions still running on the run's
+receiver authorizer, whichever scenario opened them. Scenario 10's gate whose resource cannot start closes those it
+restores for an outage, and scenario 34's gate, its session clock ahead, restores them too: neither scenario checks those
+sessions, and `pnpm e2e:local` passes with every scenario. Scenario 25's session without SOL is still running when its
+gate restarts, so the restarted gate's end timer, or the sweeper, closes it with `AtExpiry`: the idle close of the
+restored session would come after its `paidUntil`. Its message no longer names the sweeper alone. In
+`conformance/src/scenarios/25-gate-and-facilitator-unreachable-at-close.ts`:
+
+```diff
+--- a/conformance/src/scenarios/25-gate-and-facilitator-unreachable-at-close.ts
++++ b/conformance/src/scenarios/25-gate-and-facilitator-unreachable-at-close.ts
+@@ -34,8 +34,8 @@ export async function whileGateAndFacilitatorStopped<T>(stack: StackControl, wor
+  * Scenario 25 (spec §12.7): the gate and the facilitator cannot be reached when the buyer closes. With SOL on the
+  * authority, and a node, the client's close fallback (spec §9.3) ends with a close of its own on the chain: refunded as
+  * in scenario 1. Without SOL, nothing can close the session before its paid time runs out: the client says so, and the
+- * session runs to expiry. Once the facilitator is back, its sweeper closes it with `AtExpiry`, and the receiver is paid
+- * the whole deposit.
++ * session runs to expiry. Once the gate and the facilitator are back, the restarted gate, which restores the session
++ * (spec §7.3, "Restarts"), or the sweeper closes it with `AtExpiry`, and the receiver is paid the whole deposit.
+  */
+ export async function gateAndFacilitatorUnreachableAtClose(context: ScenarioContext): Promise<void> {
+   const stack = context.stack;
+@@ -91,9 +91,10 @@ export async function gateAndFacilitatorUnreachableAtClose(context: ScenarioCont
+     stranded.id,
+     context.readRetry,
+     Math.max(0, paidUntilMs - Date.now()) + 30_000,
+-    "the sweeper closes the session without SOL within 30 s of paid_until",
++    "the restarted gate or the sweeper closes the session without SOL within 30 s of paid_until",
+     closePollMs(context.target),
+   );
++  // The restored gate's idle close would come later: idleCloseSeconds after the restore, which is after paid_until.
+   expectEqual(found.event.kind, CloseKind.AtExpiry, "the session without SOL ran to expiry, and was closed with AtExpiry");
+   expectEqual(found.event.claimed + found.event.owed, storedStranded.deposited, "the whole deposit is charged");
+   expectEqual(found.event.refunded + found.event.redirected, 0n, "nothing is refunded");
+```
+
+Run `pnpm e2e:local --only=10,25,34`. Expected: PASS.
+
+- [ ] **Step 4: The docs**
 
 In `README.md`:
 
@@ -2533,7 +2682,7 @@ In `docs/plans/README.md`:
  
 ```
 
-- [ ] **Step 4: Commit (commit level)**
+- [ ] **Step 5: Commit (commit level)**
 
 Run `pnpm typecheck && pnpm test`, then `pnpm e2e:local --only=10,23,24,25,26,34`. Expected: PASS.
 
@@ -2542,7 +2691,7 @@ git add conformance README.md docs/plans/README.md
 git commit -m "Make the gate restart scenario required"
 ```
 
-- [ ] **Step 5: The branch level**
+- [ ] **Step 6: The branch level**
 
 ```bash
 pnpm typecheck && pnpm test
@@ -2552,7 +2701,7 @@ pnpm e2e:local
 
 Expected: PASS. Every required scenario passes on `local`: 32 required, 0 failed.
 
-- [ ] **Step 6: Devnet (the operator)**
+- [ ] **Step 7: Devnet (the operator)**
 
 The program does not change. Run `pnpm e2e:devnet` once: scenario 23 passes with the others, and the clean-ups report no
 problem. Then add 23 to the README's list of the scenarios that pass on devnet, in its own commit.
