@@ -3,4 +3,4 @@ export { MIN_ADMIN_KEY_LENGTH, createAdminServer, type AdminAuth, type AdminServ
 export { CLOSE_CODES } from "./types.js";
 export type { EndReason, GateConfig, OutageOutcome, ResourceAdapter, ResourceCloseOutcome, SessionInfo, Timers } from "./types.js";
 export { createFacilitatorClient, type FacilitatorClient } from "./facilitator.js";
-export { createRpcChain, type GateChain } from "./chain.js";
+export { createRpcChain, type GateChain, type ListedSession } from "./chain.js";
